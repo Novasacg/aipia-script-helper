@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>爱Pia戏剧本辅助</title>
+<script>(function(){try{var t=localStorage.getItem('pia.theme')||'auto';var d=t==='dark'||(t==='auto'&&matchMedia('(prefers-color-scheme: dark)').matches);document.documentElement.setAttribute('data-theme',d?'dark':'light');}catch(e){}})();</script>
+<link rel="stylesheet" href="/css/font-assets.css?v=2">
+<link rel="stylesheet" href="/css/app.css?v=36">
+</head>
+<body>
+<div id="login-gate">
+  <div class="login-card">
+    <h1>爱Pia戏剧本辅助</h1>
+    <p class="hint">请登录(账号向管理员索取)</p>
+    <input id="login-username" type="text" placeholder="账号" autocomplete="username">
+    <input id="login-password" type="password" placeholder="密码" autocomplete="current-password">
+    <button id="login-submit">登录</button>
+    <p id="login-error" class="login-error"></p>
+  </div>
+</div>
+
+<button id="sidebar-toggle" title="菜单">☰</button>
+<div id="sidebar-mask"></div>
+
+<aside id="sidebar">
+  <div class="side-head">
+    <h1>爱Pia戏</h1>
+    <button id="theme-toggle" class="icon-btn" title="主题">🖥️</button>
+    <button id="btn-logout" class="link" title="退出登录">退出</button>
+  </div>
+  <p id="me-status" class="me-status"></p>
+
+  <section>
+    <div class="add-row">
+      <input id="script-url" type="text" placeholder="本号或剧本链接" autocomplete="off">
+      <button id="btn-fetch">查找</button>
+    </div>
+    <p class="hint">快速查找多为公开预览;完整全文用下方书签导入。</p>
+    <details class="disclosure">
+      <summary>上传文件让 AI 整理</summary>
+      <input id="file-input" type="file" accept=".txt,.md,.docx,.pdf">
+      <button id="btn-upload" class="secondary full">✨ AI 分析导入</button>
+      <p class="hint">支持 Word / txt / 文字版 PDF。AI 会把原文整理成「角色:台词」结构,之后可阅读、加标注、做分析。</p>
+    </details>
+    <details class="disclosure">
+      <summary>用书签导入全文</summary>
+      <p class="hint">把下面按钮拖到浏览器书签栏;在已登录的爱Pia戏剧本页点击它即可导入全文。</p>
+      <a id="bookmarklet" class="bookmarklet" href="#">📥 导入爱Pia戏剧本</a>
+    </details>
+  </section>
+
+  <section class="list-box">
+    <h2>我的剧本 <button id="btn-refresh-list" class="link" title="刷新列表">↻</button></h2>
+    <ul id="script-list"><li class="empty">书架为空</li></ul>
+  </section>
+
+  <p id="status" class="status" hidden></p>
+</aside>
+
+<main id="main">
+  <div id="content">
+    <div id="reader-col">
+      <header id="reader-header" hidden>
+        <div class="title-row">
+          <h2 id="reader-title"></h2>
+          <span id="source-badge" class="badge"></span>
+        </div>
+        <p id="reader-desc" class="desc"></p>
+        <div class="roles-row">
+          <span class="hint">我的角色:</span>
+          <div id="role-chips"></div>
+        </div>
+        <div id="ann-controls">
+          <div class="ctrl-actions">
+            <button id="btn-annotate">✨ 生成 AI 标注</button>
+            <button id="btn-reannotate" class="ghost" hidden title="忽略缓存重新生成">重新标注</button>
+            <button id="btn-print" class="ghost" title="用浏览器打印对话框另存为 PDF;导出内容跟随显示开关">🖨 导出 PDF</button>
+          </div>
+          <div class="ctrl-toggles">
+            <label><input type="checkbox" id="toggle-performance" checked> <span class="tag tag-perf">演</span>表演</label>
+            <label><input type="checkbox" id="toggle-scene" checked> <span class="tag tag-scene">景</span>场景</label>
+            <label><input type="checkbox" id="toggle-subtext" checked> <span class="tag tag-sub">心</span>潜台词</label>
+            <label><input type="checkbox" id="toggle-collapse"> 折叠标注</label>
+          </div>
+          <div class="ctrl-fontsize" title="正文字号">
+            <button type="button" id="font-dec" class="fs-btn" title="减小正文字号">A−</button>
+            <span id="font-val" class="fs-val">16</span>
+            <button type="button" id="font-inc" class="fs-btn" title="增大正文字号">A+</button>
+          </div>
+          <button type="button" id="font-bold" class="fs-toggle" title="正文加粗" aria-pressed="false">粗</button>
+          <span id="ann-progress" class="hint" hidden></span>
+        </div>
+      </header>
+      <div id="reader"><div class="empty-state">从左侧添加或选择一个剧本开始</div></div>
+    </div>
+    <aside id="analysis-panel" hidden>
+      <h3>剧本分析</h3>
+      <div id="analysis-body"></div>
+    </aside>
+  </div>
+</main>
+
+<script type="module" src="/js/main.js?v=52"></script>
+</body>
+</html>

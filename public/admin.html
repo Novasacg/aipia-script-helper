@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>管理后台 - 爱Pia戏剧本辅助</title>
+<script>(function(){try{var t=localStorage.getItem('pia.theme')||'auto';var d=t==='dark'||(t==='auto'&&matchMedia('(prefers-color-scheme: dark)').matches);document.documentElement.setAttribute('data-theme',d?'dark':'light');}catch(e){}})();</script>
+<link rel="stylesheet" href="/css/app.css?v=27">
+<link rel="stylesheet" href="/css/admin.css?v=6">
+</head>
+<body class="admin">
+
+<div id="login-gate">
+  <div class="login-card">
+    <h1>⚙️ 管理后台</h1>
+    <p class="hint">请用管理员账号登录</p>
+    <input id="login-username" type="text" placeholder="账号" autocomplete="username">
+    <input id="login-password" type="password" placeholder="密码" autocomplete="current-password">
+    <button id="login-submit">登录</button>
+    <p id="login-error" class="login-error"></p>
+  </div>
+</div>
+
+<div id="panels" hidden>
+  <aside id="admin-nav">
+    <div class="brand">⚙️ 爱Pia戏<br>管理后台</div>
+    <nav>
+      <button class="nav-item active" data-tab="overview">📊 概览</button>
+      <button class="nav-item" data-tab="scripts">📚 剧本审阅</button>
+      <button class="nav-item" data-tab="security">🛡️ 账号安全 <span class="dot"></span></button>
+      <button class="nav-item" data-tab="audit">📜 行为日志</button>
+      <button class="nav-item" data-tab="presets">🧩 AI 模型</button>
+      <button class="nav-item" data-tab="models">🤖 模型与设置</button>
+      <button class="nav-item" data-tab="users">👥 用户管理</button>
+    </nav>
+    <div class="nav-foot">
+      <span id="admin-who"></span>
+      <a href="#" id="theme-toggle">🖥️ 跟随系统</a>
+      <a href="/">← 返回阅读器</a>
+      <a href="#" id="btn-admin-logout">退出登录</a>
+    </div>
+  </aside>
+
+  <main id="admin-content">
+    <div class="inner">
+
+      <!-- 概览 -->
+      <section class="tab-panel" data-tab="overview">
+        <h1 class="page-title">概览</h1>
+        <p class="page-sub">站点数据与今日用量一览。</p>
+        <div class="card">
+          <div id="overview" class="stats-row"></div>
+        </div>
+        <div class="card">
+          <h2>各任务使用的模型</h2>
+          <p class="hint">6 个 AI 任务当前各自生效的模型预设。未配置可用凭据的会标红。</p>
+          <div class="table-wrap">
+            <table id="overview-models">
+              <thead><tr><th>任务</th><th>预设</th><th>模型</th><th>协议</th><th>状态</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="card">
+          <h2>今日用量</h2>
+          <p class="hint">各账号今天已用 / 上限。</p>
+          <div class="table-wrap">
+            <table id="usage-table">
+              <thead><tr><th>用户</th><th>标注</th><th>分析</th><th>文件导入</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 剧本审阅 -->
+      <section class="tab-panel" data-tab="scripts" hidden>
+        <h1 class="page-title">剧本审阅</h1>
+        <p class="page-sub">所有用户缓存的剧本汇总(全局缓存池)。每个用户的列表已相互独立,此处可总览全部并彻底删除。</p>
+        <div class="card">
+          <h2>全部缓存剧本 <span id="admin-script-count" class="badge"></span> <button id="btn-refresh-scripts" class="link" title="刷新">↻</button></h2>
+          <p class="hint">点标题在新标签打开阅读器预览。「彻底删除」会移除原文/标注/分析缓存,并从所有用户书架清除,不可恢复。</p>
+          <div class="table-wrap">
+            <table id="admin-script-table">
+              <thead><tr><th>标题</th><th>本号</th><th>台词</th><th>来源</th><th>抓取时间</th><th>操作</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="card">
+          <h2>迁移:复制给所有用户</h2>
+          <p class="hint">把当前所有缓存剧本复制进每个用户的书架。用于「列表隔离」上线后,让老用户保留原本能看到的全部剧本。可重复执行(已在架上的会跳过)。</p>
+          <div class="card-actions"><button id="btn-migrate-lib" class="ghost">复制现有剧本给所有用户</button></div>
+        </div>
+      </section>
+
+      <!-- 账号安全 -->
+      <section class="tab-panel" data-tab="security" hidden>
+        <h1 class="page-title">账号安全 · 登录地区</h1>
+        <p class="page-sub">同一账号在 2 个及以上地区登录会标红示警(疑似账号外借/共享)。IP 归属地有误差,请结合时间综合判断。</p>
+        <div class="card">
+          <h2>登录地区 <button id="btn-refresh-sec" class="link" title="刷新">↻</button></h2>
+          <div class="filter-bar">
+            <input id="sec-search" type="text" placeholder="搜索账号…">
+            <label><input type="checkbox" id="sec-flagged-only"> 只看疑似共享</label>
+            <button id="sec-sort" class="ghost sort-btn">地区数 ↓</button>
+          </div>
+          <div class="table-wrap">
+            <table id="security-table">
+              <thead><tr><th>账号</th><th>登录地区数</th><th>登录地区(最近在前)</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 行为日志 -->
+      <section class="tab-panel" data-tab="audit" hidden>
+        <h1 class="page-title">行为日志</h1>
+        <p class="page-sub">谁、什么时候、从哪里、做了什么。最近 200 条。</p>
+        <div class="card">
+          <h2>最近活动 <span id="audit-count" class="badge"></span> <button id="btn-refresh-audit" class="link" title="刷新">↻</button></h2>
+          <div class="filter-bar">
+            <input id="audit-search" type="text" placeholder="搜索账号 / 对象…">
+            <select id="audit-action"><option value="">全部动作</option></select>
+            <select id="audit-user"><option value="">全部账号</option></select>
+            <button id="audit-sort" class="ghost sort-btn">时间 ↓</button>
+          </div>
+          <div class="table-wrap">
+            <table id="audit-table">
+              <thead><tr><th>时间</th><th>账号</th><th>动作</th><th>对象</th><th>地区</th><th>IP</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- AI 模型预设 -->
+      <section class="tab-panel" data-tab="presets" hidden>
+        <h1 class="page-title">AI 模型</h1>
+        <p class="page-sub">添加多个大模型预设，再到「模型与设置」分配给各任务；Codex 可使用服务器上的 ChatGPT 订阅登录。</p>
+        <div class="card">
+          <h2 id="preset-form-title">添加预设</h2>
+          <div class="grid2">
+            <label>名称 <input id="p-name" type="text" placeholder="如 DeepSeek-V4"></label>
+            <label>协议
+              <select id="p-provider">
+                <option value="openai">OpenAI 兼容(DeepSeek/MiMo 等)</option>
+                <option value="anthropic">Anthropic(Claude)</option>
+                <option value="codex">Codex 订阅(ChatGPT OAuth)</option>
+              </select>
+            </label>
+            <label>模型名 <input id="p-model" type="text" placeholder="deepseek-v4-pro"></label>
+            <label id="p-baseurl-wrap">Base URL <input id="p-baseurl" type="text" placeholder="https://api.deepseek.com/v1"></label>
+            <label id="p-apikey-wrap">API Key <input id="p-apikey" type="password" placeholder="编辑时留空 = 沿用原 Key"></label>
+          </div>
+          <p class="hint">Codex = codex + gpt-5.5，无需地址和 Key，但须由服务器运行账号先执行 codex login --device-auth。DeepSeek/MiMo 继续使用 OpenAI 兼容协议。</p>
+          <input type="hidden" id="p-id">
+          <div class="card-actions">
+            <button id="btn-save-preset">保存预设</button>
+            <button id="btn-clear-preset" class="ghost">清空表单</button>
+          </div>
+        </div>
+        <div class="card">
+          <h2>已有预设 <span id="preset-count" class="badge"></span></h2>
+          <div class="table-wrap">
+            <table id="preset-table">
+              <thead><tr><th>名称</th><th>协议</th><th>模型</th><th>Key</th><th>操作</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 模型与设置 -->
+      <section class="tab-panel" data-tab="models" hidden>
+        <h1 class="page-title">模型与设置</h1>
+        <p class="page-sub">为每个 AI 任务挑选模型预设;未单独指定的任务用默认预设。预设在「AI 模型」里管理。</p>
+
+        <div class="card">
+          <h2>默认预设</h2>
+          <p class="hint">任务没单独指定时一律用它;选「.env 默认」则回落服务器 .env 配置。</p>
+          <select id="default-preset"></select>
+        </div>
+
+        <div class="card">
+          <h2>各任务使用的模型</h2>
+          <p class="hint">「跟随默认」即用上面的默认预设;也可为单个任务指定不同模型。改动即时保存。</p>
+          <div class="table-wrap">
+            <table id="assign-table">
+              <thead><tr><th>任务</th><th>模型预设</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>全局设置</h2>
+          <div class="grid2">
+            <label>默认每日标注上限(每用户;0 = 不限,留空 = 用 .env)
+              <input id="s-daily" type="number" min="0" placeholder="如 10">
+            </label>
+            <label>每次请求标注的台词行数(留空 = 用 .env)
+              <input id="s-chunk" type="number" min="1" placeholder="如 40">
+            </label>
+            <label>每日文件导入上限(每用户;0 = 不限,留空 = 用 .env)
+              <input id="s-upload-limit" type="number" min="0" placeholder="如 5">
+            </label>
+            <label>每日剧本分析上限(每用户;0 = 不限,留空 = 用 .env)
+              <input id="s-analysis-limit" type="number" min="0" placeholder="如 10">
+            </label>
+          </div>
+          <label class="hint" style="display:flex;align-items:center;gap:6px;margin-top:12px">
+            <input type="checkbox" id="s-moderate" style="flex:none"> 上传文件做违禁内容审核(AI 审核,拦截真正违法违规内容;正常剧情/情感/暧昧不拦)
+          </label>
+          <div class="card-actions"><button id="btn-save-global">保存全局设置</button></div>
+        </div>
+      </section>
+
+      <!-- 用户管理 -->
+      <section class="tab-panel" data-tab="users" hidden>
+        <h1 class="page-title">用户管理</h1>
+        <p class="page-sub">为每位朋友创建账号+密码(发给对方在阅读器登录);可单独设上限、停用、重置密码。</p>
+        <div class="card">
+          <h2>添加用户</h2>
+          <div class="row">
+            <input id="new-user-name" type="text" placeholder="账号(如:xiaoyu)">
+            <input id="new-user-pass" type="text" placeholder="密码(≥6位)">
+            <button id="btn-gen-pass" class="ghost" title="随机生成密码">🎲</button>
+            <input id="new-user-limit" type="number" min="0" placeholder="每日上限(留空=默认)">
+            <label class="hint" style="display:flex;align-items:center;gap:4px"><input type="checkbox" id="new-user-admin" style="flex:none">管理员</label>
+            <button id="btn-add-user">添加</button>
+          </div>
+          <div class="table-wrap" style="margin-top:14px">
+            <table id="user-table">
+              <thead><tr><th>账号</th><th>今日</th><th>每日上限</th><th>状态</th><th>操作</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+    </div>
+  </main>
+</div>
+
+<p id="admin-status" class="status" hidden></p>
+<script type="module" src="/js/admin.js?v=17"></script>
+</body>
+</html>

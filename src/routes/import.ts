@@ -1,0 +1,107 @@
+import { Hono } from "hono";
+import { cors } from "hono/cors";
+import type { AppDeps } from "../app.ts";
+import { clientIp, logEvent } from "../core/audit.ts";
+import { extractArticleId } from "../core/fetcher.ts";
+import { addToLibrary } from "../core/library.ts";
+import { ArticleNotFoundError, ingestPage } from "../core/script-service.ts";
+import { authenticate } from "../core/users.ts";
+
+const ALLOWED_ORIGINS = new Set(["https://www.aipiaxi.com", "https://aipiaxi.com"]);
+// 整页 HTML(含 SPA 框架)体积可观,长剧本 + 中文 UTF-8 易超旧的 5MB;放宽到 40MB(纯文本,内存可承受)
+const MAX_HTML_BYTES = 40 * 1024 * 1024;
+
+/**
+ * 书签脚本导入:在已登录的 aipiaxi 剧本页上执行,POST 当前页面 HTML。
+ * 鉴权用 body.token(书签脚本无法方便地带 Authorization 头),CORS 仅放行 aipiaxi。
+ */
+export function importRoutes(deps: AppDeps): Hono {
+  const app = new Hono();
+  const { store, config } = deps;
+
+  app.use(
+    "*",
+    cors({
+      origin: (origin) => (ALLOWED_ORIGINS.has(origin) ? origin : ""),
+      allowMethods: ["POST", "OPTIONS"],
+      allowHeaders: ["content-type"],
+    }),
+  );
+
+  app.post("/", async (c) => {
+    const origin = c.req.header("origin") ?? "-";
+    const contentLength = Number(c.req.header("content-length") ?? 0);
+    const log = (msg: string) => console.log(`[import] origin=${origin} len=${contentLength} ${msg}`);
+
+    if (contentLength > MAX_HTML_BYTES + 64 * 1024) {
+      log("REJECT 413 content-length 超限");
+      return c.json({ error: "页面过大,无法导入" }, 413);
+    }
+    const body = await c.req.json().catch(() => null);
+    if (!body || typeof body.html !== "string" || !body.html) {
+      log("REJECT 400 缺少 html");
+      return c.json({ error: "缺少页面内容" }, 400);
+    }
+    if (body.html.length > MAX_HTML_BYTES) {
+      log(`REJECT 413 html.length=${body.html.length}`);
+      return c.json({ error: "页面过大,无法导入" }, 413);
+    }
+    const identity = await authenticate(store, config, String(body.token ?? ""));
+    if (!identity) {
+      log(`REJECT 401 token=${body.token ? "有但无效" : "缺失"}`);
+      return c.json({ error: "口令不正确或已被停用" }, 401);
+    }
+    const id = extractArticleId(String(body.url ?? ""));
+    if (!id) {
+      log(`REJECT 400 url=${body.url}`);
+      return c.json({ error: "仅支持 aipiaxi 剧本页(article-detail)" }, 400);
+    }
+
+    try {
+      const doc = await ingestPage(store, {
+        id,
+        url: String(body.url),
+        fullHtml: body.html,
+        source: "bookmarklet",
+      });
+      await addToLibrary(store, identity.slug, id);
+      const dialogueCount = doc.paragraphs.filter((p) => p.type === "dialogue").length;
+      log(`OK id=${id} 段落=${doc.paragraphs.length} 台词=${dialogueCount}`);
+      logEvent(store, {
+        slug: identity.slug,
+        name: identity.name,
+        action: "import-bookmarklet",
+        target: `${doc.title}(${id})`,
+        ip: clientIp(c),
+      }).catch(() => {});
+      return c.json({
+        ok: true,
+        id,
+        title: doc.title,
+        paragraphCount: doc.paragraphs.length,
+        dialogueCount,
+        roles: doc.roles.map((r) => r.name),
+      });
+    } catch (err) {
+      if (err instanceof ArticleNotFoundError) {
+        // 诊断:页面里有哪些关键结构标记,用于判断站点是否改版
+        const h: string = body.html;
+        const markers = [
+          "xj-article",
+          "xj-paragraph",
+          "article-detail",
+          "登录",
+          "请先登录",
+          "付费",
+          "购买",
+        ];
+        const found = markers.map((m) => `${m}:${(h.match(new RegExp(m, "g")) || []).length}`).join(" ");
+        log(`REJECT 422 解析不到正文 id=${id} html.length=${h.length} 标记[${found}]`);
+        return c.json({ error: err.message }, 422);
+      }
+      throw err;
+    }
+  });
+
+  return app;
+}
