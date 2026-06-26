@@ -1,4 +1,5 @@
-import type { LlmProvider } from "../config.ts";
+import type { AppConfig, LlmProvider } from "../config.ts";
+import { createLlmClient } from "./llm.ts";
 
 /** 测试一个供应商凭据 + 拉取它支持的模型列表(管理后台「测试连接 / 拉取模型」共用) */
 export interface ProbeInput {
@@ -130,5 +131,42 @@ export async function probeProvider(input: ProbeInput): Promise<ProbeResult> {
     const raw = err instanceof Error ? err.message : String(err);
     const friendly = /timeout|abort/i.test(raw) ? "请求超时(网络不通或地址无响应)" : raw;
     return { ok: false, models: [], message: `连接失败:${friendly}` };
+  }
+}
+
+const MODEL_PROBE_TIMEOUT_MS = 60_000;
+
+/**
+ * 测试某个具体模型是否真正可用:走与标注完全相同的客户端发一次极小请求,
+ * 能抓出"模型名拼错/该 Key 无此模型/参数不兼容"等供应商级 /models 测不出的问题。
+ * 会消耗极少量 token(平凡提示词 + 单字段输出)。
+ */
+export async function probeModel(config: AppConfig): Promise<{ ok: boolean; message: string }> {
+  const req = {
+    system: "连通性测试。只输出 JSON,不要解释。",
+    jsonNote: '只输出 JSON:{"ok": true}',
+    schema: {
+      type: "object",
+      properties: { ok: { type: "boolean" } },
+      required: ["ok"],
+      additionalProperties: false,
+    },
+    context: "ping",
+    instruction: '返回 {"ok": true}。',
+  };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("测试超时(60 秒未返回)")), MODEL_PROBE_TIMEOUT_MS);
+    });
+    const result = await Promise.race([createLlmClient(config).complete(req), timeout]);
+    return result.truncated
+      ? { ok: true, message: "模型可用(输出被截断,但连接正常)" }
+      : { ok: true, message: "模型可用,连接正常" };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { ok: false, message: msg.slice(0, 240) };
+  } finally {
+    clearTimeout(timer);
   }
 }

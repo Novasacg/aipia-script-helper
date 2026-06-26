@@ -138,6 +138,9 @@ input::placeholder { color: var(--muted); }
   border: 1px solid var(--line-2); border-radius: 10px; padding: 1px 8px; white-space: nowrap;
 }
 .vmodel-ops { display: flex; gap: 4px; }
+.vmodel-probe { flex-basis: 100%; font-size: 12px; margin-top: 2px; color: var(--muted); }
+.vmodel-probe.ok { color: var(--success); }
+.vmodel-probe.err { color: var(--danger); }
 .vmodel-empty { font-size: 13px; color: var(--muted); padding: 12px 15px; }
 
 /* 卡内「加/改模型」内联表单 */

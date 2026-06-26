@@ -3,7 +3,7 @@ import type { AppDeps } from "../app.ts";
 import { activeLlmKey } from "../config.ts";
 import { recentEvents, recordAction, securitySummary } from "../core/audit.ts";
 import { copyAllScriptsToAllUsers } from "../core/library.ts";
-import { probeProvider } from "../core/llm-probe.ts";
+import { probeModel, probeProvider } from "../core/llm-probe.ts";
 import { getUsedToday } from "../core/quota.ts";
 import { deleteScript, listAllScripts, loadScript } from "../core/script-service.ts";
 import {
@@ -16,6 +16,7 @@ import {
   maskKey,
   newProviderId,
   newPresetId,
+  presetToConfig,
   resolvePreset,
   saveSettings,
   TASK_LABELS,
@@ -235,6 +236,27 @@ export function adminRoutes(deps: AppDeps): Hono {
       }
     }
     return c.json(await probeProvider({ provider, baseUrl, apiKey }));
+  });
+
+  // 测试某个具体模型是否真正可用:走与标注相同的客户端发一次极小请求
+  app.post("/preset-probe", async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const id = String(body.id ?? "").trim();
+    const s = await getSettings(store);
+    const preset = s.presets.find((p) => p.id === id);
+    const provider = preset && s.providers.find((p) => p.id === preset.providerId);
+    if (!preset || !provider) return c.json({ ok: false, message: "模型不存在或供应商已删除" }, 400);
+    if (provider.provider !== "codex" && !provider.apiKey) {
+      return c.json({ ok: false, message: "该供应商未配置 API Key" });
+    }
+    const cfg = presetToConfig(config, {
+      ...preset,
+      providerName: provider.name,
+      provider: provider.provider,
+      baseUrl: provider.baseUrl,
+      apiKey: provider.apiKey,
+    });
+    return c.json(await probeModel(cfg));
   });
 
   // 新建或更新模型条目;供应商信息由 providerId 复用
