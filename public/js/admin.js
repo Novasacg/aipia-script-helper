@@ -396,13 +396,34 @@ function buildModelRow(s, m, onEdit) {
 
   const rowOps = document.createElement("div");
   rowOps.className = "vmodel-ops";
+  // 测试结果行(整行换行显示在本模型行下方)
+  const probeLine = document.createElement("span");
+  probeLine.className = "vmodel-probe";
+  probeLine.hidden = true;
+  const btnTest = miniGhost("测试");
+  btnTest.onclick = async () => {
+    probeLine.hidden = false;
+    probeLine.className = "vmodel-probe";
+    probeLine.textContent = "测试中…(会向该模型发一次极小请求)";
+    btnTest.disabled = true;
+    try {
+      const r = await req("/api/admin/preset-probe", { method: "POST", body: { id: m.id } });
+      probeLine.className = "vmodel-probe " + (r.ok ? "ok" : "err");
+      probeLine.textContent = (r.ok ? "✓ " : "✗ ") + r.message;
+    } catch (err) {
+      probeLine.className = "vmodel-probe err";
+      probeLine.textContent = "✗ " + err.message;
+    } finally {
+      btnTest.disabled = false;
+    }
+  };
   const btnEdit = miniGhost("编辑");
   btnEdit.onclick = onEdit;
   const btnDel = miniGhost("删除");
   btnDel.onclick = () => removePreset(m);
-  rowOps.append(btnEdit, btnDel);
+  rowOps.append(btnTest, btnEdit, btnDel);
 
-  row.append(main, tags, rowOps);
+  row.append(main, tags, rowOps, probeLine);
   return row;
 }
 
