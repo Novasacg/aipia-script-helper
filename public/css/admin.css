@@ -72,7 +72,86 @@ input::placeholder { color: var(--muted); }
 .row input { flex: 1; min-width: 150px; }
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 16px; }
 .grid2 label { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--muted); }
+.grid2 label.muted { opacity: 0.55; }
 @media (max-width: 680px) { .grid2 { grid-template-columns: 1fr; } }
+
+/* ===== AI 模型:供应商快捷填充 + 分组卡片 ===== */
+/* 通用 mini 按钮(app.css 的 button 之上缩小;表格内另有 td .mini 覆盖 margin) */
+.mini { padding: 5px 10px; font-size: 12px; }
+
+/* 快捷填充芯片 */
+.quickfill { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 14px; }
+.quickfill-label { font-size: 12px; color: var(--muted); margin-right: 2px; }
+.chip {
+  padding: 4px 11px; font-size: 12px; border-radius: 14px;
+  background: var(--surface-2); border: 1px solid var(--line); color: var(--ink-soft);
+}
+.chip:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+
+/* 测试 / 拉取结果一行(顶部表单与卡内表单共用) */
+.probe-result { font-size: 12px; color: var(--muted); align-self: center; }
+.probe-result.ok { color: var(--success); }
+.probe-result.err { color: var(--danger); }
+
+/* 供应商分组卡 */
+#provider-groups { display: flex; flex-direction: column; gap: 14px; }
+.vgroup { border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--surface-2); overflow: hidden; }
+.vgroup-head {
+  display: flex; justify-content: space-between; align-items: flex-start; gap: 10px;
+  flex-wrap: wrap; padding: 13px 15px; background: var(--surface-3); border-bottom: 1px solid var(--line);
+}
+.vgroup-title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.vgroup-name { font-size: 14px; font-weight: 600; color: var(--ink); }
+.proto-badge {
+  font-size: 11px; padding: 1px 8px; border-radius: 10px;
+  background: var(--accent-soft); color: var(--accent-ink); font-weight: 500;
+}
+/* 文字色按 --ink 混色,深浅主题都保持对比;背景按主题面色混淡 */
+.proto-badge.proto-anthropic { background: color-mix(in srgb, #c8743a 22%, var(--surface)); color: color-mix(in srgb, #c8743a 42%, var(--ink)); }
+.proto-badge.proto-codex { background: color-mix(in srgb, #4a8f6b 24%, var(--surface)); color: color-mix(in srgb, #4a8f6b 46%, var(--ink)); }
+.vgroup-host { font-size: 12px; color: var(--muted); font-family: ui-monospace, Menlo, monospace; word-break: break-all; }
+.vgroup-key { font-size: 12px; color: var(--muted); }
+.vgroup-ops { display: flex; gap: 6px; flex-wrap: wrap; flex: none; }
+.vgroup-ops .mini.accent { color: var(--accent); border-color: var(--accent-border, var(--accent)); }
+.vgroup-probe { font-size: 12px; padding: 8px 15px; border-bottom: 1px solid var(--line-2); color: var(--muted); }
+.vgroup-probe.ok { color: var(--success); }
+.vgroup-probe.err { color: var(--danger); }
+
+/* 卡内模型行 */
+.vmodels { display: flex; flex-direction: column; }
+.vmodel {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 10px 15px; border-bottom: 1px solid var(--line-2);
+}
+.vmodel:last-child { border-bottom: none; }
+.vmodel:hover { background: var(--surface); }
+.vmodel-main { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; flex: 1; min-width: 140px; }
+.vmodel-name { font-size: 13px; font-weight: 500; color: var(--ink); }
+.vmodel-id {
+  font-family: ui-monospace, Menlo, monospace; font-size: 12px; color: var(--ink-soft);
+  background: var(--surface-3); border: 1px solid var(--line-2); border-radius: 5px; padding: 1px 6px;
+}
+.vmodel-tags { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.default-star { font-size: 12px; color: var(--accent); font-weight: 600; white-space: nowrap; }
+.used-tag {
+  font-size: 11px; color: var(--ink-soft); background: var(--surface-3);
+  border: 1px solid var(--line-2); border-radius: 10px; padding: 1px 8px; white-space: nowrap;
+}
+.vmodel-ops { display: flex; gap: 4px; }
+.vmodel-empty { font-size: 13px; color: var(--muted); padding: 12px 15px; }
+
+/* 卡内「加/改模型」内联表单 */
+.vmodel-form { padding: 12px 15px; border-top: 1px solid var(--line); background: var(--surface); }
+.vmodel-form-title { font-size: 12px; color: var(--muted); margin-bottom: 8px; }
+.vmodel-form-row { display: flex; gap: 8px; flex-wrap: wrap; }
+.vmodel-form-row input { flex: 1; min-width: 150px; }
+.vmodel-form-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
+
+/* 窄屏:供应商卡头部改为上下堆叠,操作按钮占满一行,避免标题被挤成竖排 */
+@media (max-width: 560px) {
+  .vgroup-head { flex-direction: column; }
+  .vgroup-ops { width: 100%; }
+}
 
 /* 按钮(基础 button 来自 app.css) */
 button.danger { background: var(--danger); color: #fff; border-color: transparent; }

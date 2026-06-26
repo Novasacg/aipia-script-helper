@@ -55,7 +55,8 @@ async function loadOverview() {
     [o.annotationCount, "标注缓存"],
     [o.analysisCount, "分析缓存"],
     [o.userCount, "用户数"],
-    [o.presetCount, "AI 模型预设"],
+    [o.providerCount ?? 0, "AI 供应商"],
+    [o.presetCount, "AI 模型"],
   ];
   const wrap = $("overview");
   wrap.textContent = "";
@@ -76,7 +77,7 @@ async function loadOverview() {
   mtb.textContent = "";
   for (const m of o.models ?? []) {
     const tr = document.createElement("tr");
-    for (const v of [m.label, m.preset, m.model, m.provider === "anthropic" ? "Anthropic" : "OpenAI 兼容"]) {
+    for (const v of [m.label, m.preset, m.model, PROVIDER_LABEL(m.provider)]) {
       const td = document.createElement("td");
       td.textContent = v;
       tr.append(td);
@@ -106,15 +107,32 @@ async function loadOverview() {
   }
 }
 
-/* ── 模型预设 + 任务分配 + 全局设置 ── */
+/* ── 供应商 + 模型 + 任务分配 + 全局设置 ── */
 const PROVIDER_LABEL = (p) =>
-  p === "anthropic" ? "Anthropic" : p === "codex" ? "Codex 订阅" : "OpenAI 兼容";
+  p === "anthropic" ? "Anthropic" : p === "codex" ? "Codex 订阅" : p === "openai" ? "OpenAI 兼容" : "未配置";
+
+// 常用供应商快捷填充:点一下填好协议 + Base URL,只剩 API Key 要补
+const COMMON_PROVIDERS = [
+  { label: "DeepSeek", name: "DeepSeek", provider: "openai", baseUrl: "https://api.deepseek.com" },
+  { label: "MiMo(小米)", name: "MiMo", provider: "openai", baseUrl: "https://api.xiaomimimo.com/v1" },
+  { label: "Kimi(月之暗面)", name: "Kimi", provider: "openai", baseUrl: "https://api.moonshot.cn/v1" },
+  { label: "智谱 GLM", name: "智谱 GLM", provider: "openai", baseUrl: "https://open.bigmodel.cn/api/paas/v4" },
+  { label: "硅基流动", name: "硅基流动", provider: "openai", baseUrl: "https://api.siliconflow.cn/v1" },
+  { label: "通义千问", name: "通义千问", provider: "openai", baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1" },
+  { label: "OpenRouter", name: "OpenRouter", provider: "openai", baseUrl: "https://openrouter.ai/api/v1" },
+  { label: "Anthropic 官方", name: "Claude", provider: "anthropic", baseUrl: "" },
+  { label: "Codex 订阅", name: "Codex 订阅", provider: "codex", baseUrl: "" },
+];
+
+let settingsCache = null;
 
 async function loadSettings() {
   const s = await req("/api/admin/settings");
-  renderPresetTable(s);
+  settingsCache = s;
+  renderProviderGroups(s);
   renderDefaultPreset(s);
   renderAssignments(s);
+  $("provider-count").textContent = `${(s.providers ?? []).length} 个供应商 · ${s.presets.length} 个模型`;
   $("s-daily").value = s.defaultDailyLimit ?? "";
   $("s-daily").placeholder = `留空 = .env(当前 ${s.envDefaults.dailyLimit === 0 ? "不限" : s.envDefaults.dailyLimit})`;
   $("s-chunk").value = s.chunkSize ?? "";
@@ -126,12 +144,73 @@ async function loadSettings() {
   $("s-moderate").checked = s.moderateUploads !== false;
 }
 
+/* 快捷填充芯片(协议 + Base URL 预设) */
+function renderQuickfill() {
+  const wrap = $("provider-quickfill");
+  if (!wrap) return;
+  wrap.textContent = "";
+  const lab = document.createElement("span");
+  lab.className = "quickfill-label";
+  lab.textContent = "快捷填充";
+  wrap.append(lab);
+  for (const cp of COMMON_PROVIDERS) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "chip";
+    b.textContent = cp.label;
+    b.onclick = () => applyQuickfill(cp);
+    wrap.append(b);
+  }
+}
+
+function applyQuickfill(cp) {
+  $("vendor-provider").value = cp.provider;
+  syncProviderFields();
+  if (!$("vendor-name").value.trim()) $("vendor-name").value = cp.name;
+  if (cp.provider !== "codex") $("vendor-baseurl").value = cp.baseUrl;
+  setProbeResult("");
+  (cp.provider === "codex" ? $("vendor-name") : $("vendor-apikey")).focus();
+}
+
+/* 顶部供应商表单的「测试连接」结果条 */
+// ok: true=绿(✓)、false=红(✗)、null=中性(Codex 这类未真正联网测试的结果)
+function setProbeResult(msg, ok) {
+  const el = $("provider-test-result");
+  if (!el) return;
+  el.textContent = msg || "";
+  el.className = "probe-result" + (ok === true ? " ok" : ok === false ? " err" : "");
+}
+
+async function testProviderForm() {
+  const provider = $("vendor-provider").value;
+  const btn = $("btn-test-provider");
+  setProbeResult("测试中…", true);
+  btn.disabled = true;
+  try {
+    const r = await req("/api/admin/provider-probe", {
+      method: "POST",
+      body: {
+        id: $("vendor-id").value || undefined,
+        provider,
+        baseUrl: $("vendor-baseurl").value.trim(),
+        apiKey: $("vendor-apikey").value.trim(),
+      },
+    });
+    if (provider === "codex") setProbeResult(r.message, null);
+    else setProbeResult((r.ok ? "✓ " : "✗ ") + r.message, r.ok);
+  } catch (err) {
+    setProbeResult("✗ " + err.message, false);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 function presetOptions(s, selected, emptyLabel) {
   const opts = [`<option value="">${emptyLabel}</option>`];
   for (const p of s.presets) {
     const sel = p.id === selected ? " selected" : "";
     opts.push(
-      `<option value="${escapeHtml(p.id)}"${sel}>${escapeHtml(p.name)} · ${escapeHtml(p.model)}</option>`,
+      `<option value="${escapeHtml(p.id)}"${sel}>${escapeHtml(p.name)} · ${escapeHtml(p.model)} · ${escapeHtml(p.providerName)}</option>`,
     );
   }
   return opts.join("");
@@ -144,6 +223,10 @@ function renderDefaultPreset(s) {
 function renderAssignments(s) {
   const tb = $("assign-table").querySelector("tbody");
   tb.textContent = "";
+  if (!s.presets.length) {
+    tb.innerHTML = '<tr><td colspan="2" class="hint">还没有模型,先去「AI 模型」标签添加供应商与模型。</td></tr>';
+    return;
+  }
   for (const t of s.tasks) {
     const tr = document.createElement("tr");
     const tdName = document.createElement("td");
@@ -158,100 +241,333 @@ function renderAssignments(s) {
   }
 }
 
-function renderPresetTable(s) {
-  $("preset-count").textContent = `共 ${s.presets.length} 个`;
-  const tb = $("preset-table").querySelector("tbody");
-  tb.textContent = "";
-  if (!s.presets.length) {
-    tb.innerHTML = '<tr><td colspan="5" class="hint">还没有预设,先在上方添加</td></tr>';
+/* 小工具:ghost mini 按钮 / 填充 datalist / 某模型当前被哪些任务使用 */
+function miniGhost(text) {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = "ghost mini";
+  b.textContent = text;
+  return b;
+}
+
+function setDatalist(dl, models) {
+  dl.textContent = "";
+  for (const id of models) {
+    const o = document.createElement("option");
+    o.value = id;
+    dl.append(o);
+  }
+}
+
+function usedByLabels(s, presetId) {
+  const eff = (key) => s.assignments?.[key] ?? s.defaultPreset ?? null;
+  return (s.tasks ?? []).filter((t) => eff(t.key) === presetId).map((t) => t.label);
+}
+
+/* 供应商分组:每个供应商一张卡,旗下模型嵌在卡内,卡内直接加/改模型 */
+function renderProviderGroups(s) {
+  const wrap = $("provider-groups");
+  wrap.textContent = "";
+  const providers = s.providers ?? [];
+  if (!providers.length) {
+    wrap.innerHTML = '<p class="vmodel-empty">还没有供应商,先在上方添加一个。</p>';
     return;
   }
-  for (const p of s.presets) {
-    const tr = document.createElement("tr");
-    const mk = (txt) => {
-      const td = document.createElement("td");
-      td.textContent = txt;
-      return td;
-    };
-    tr.append(
-      mk(p.name + (p.id === s.defaultPreset ? " ★" : "")),
-      mk(PROVIDER_LABEL(p.provider)),
-      mk(p.model),
-    );
-    const tdKey = document.createElement("td");
-    tdKey.textContent = p.hasKey ? p.apiKeyMasked : "未配置";
-    if (!p.hasKey) tdKey.className = "flag-danger";
-    tr.append(tdKey);
-    const tdOps = document.createElement("td");
-    const btnEdit = document.createElement("button");
-    btnEdit.className = "ghost mini";
-    btnEdit.textContent = "编辑";
-    btnEdit.onclick = () => editPreset(p);
-    const btnDel = document.createElement("button");
-    btnDel.className = "ghost mini";
-    btnDel.textContent = "删除";
-    btnDel.onclick = () => removePreset(p);
-    tdOps.append(btnEdit, btnDel);
-    tr.append(tdOps);
-    tb.append(tr);
+  for (const p of providers) wrap.append(buildProviderCard(s, p));
+}
+
+function buildProviderCard(s, provider) {
+  const models = s.presets.filter((m) => m.providerId === provider.id);
+  const card = document.createElement("div");
+  card.className = "vgroup";
+
+  // 共享 datalist(拉取模型后填进去,本卡的「加模型」输入框可下拉选)
+  const dl = document.createElement("datalist");
+  dl.id = `dl-${provider.id}`;
+  const form = buildModelForm(provider, dl);
+
+  // 头部:名称 · 协议 · 地址 · 凭据 + 操作
+  const head = document.createElement("div");
+  head.className = "vgroup-head";
+
+  const title = document.createElement("div");
+  title.className = "vgroup-title";
+  const name = document.createElement("span");
+  name.className = "vgroup-name";
+  name.textContent = provider.name;
+  const badge = document.createElement("span");
+  badge.className = `proto-badge proto-${provider.provider}`;
+  badge.textContent = PROVIDER_LABEL(provider.provider);
+  const host = document.createElement("span");
+  host.className = "vgroup-host";
+  host.textContent = provider.baseUrl || (provider.provider === "codex" ? "ChatGPT OAuth" : "官方默认");
+  const key = document.createElement("span");
+  key.className = "vgroup-key" + (provider.hasKey ? "" : " flag-danger");
+  key.textContent = provider.hasKey ? provider.apiKeyMasked : "未配置 Key";
+  title.append(name, badge, host, key);
+
+  const ops = document.createElement("div");
+  ops.className = "vgroup-ops";
+  const probeLine = document.createElement("div");
+  probeLine.className = "vgroup-probe";
+  probeLine.hidden = true;
+  const btnTest = miniGhost("测试");
+  btnTest.onclick = async () => {
+    probeLine.hidden = false;
+    probeLine.className = "vgroup-probe";
+    probeLine.textContent = "测试中…";
+    try {
+      const r = await req("/api/admin/provider-probe", {
+        method: "POST",
+        body: { id: provider.id, provider: provider.provider },
+      });
+      const codex = provider.provider === "codex";
+      probeLine.className = "vgroup-probe" + (codex ? "" : r.ok ? " ok" : " err");
+      probeLine.textContent = (codex ? "" : r.ok ? "✓ " : "✗ ") + r.message;
+      if (r.models?.length) setDatalist(dl, r.models);
+    } catch (err) {
+      probeLine.className = "vgroup-probe err";
+      probeLine.textContent = "✗ " + err.message;
+    }
+  };
+  const btnEdit = miniGhost("编辑供应商");
+  btnEdit.onclick = () => editProvider(provider);
+  const btnDel = miniGhost("删除");
+  btnDel.onclick = () => removeProvider(provider);
+  const btnAdd = miniGhost("+ 加模型");
+  btnAdd.classList.add("accent");
+  btnAdd.onclick = () => form.open(null);
+  ops.append(btnTest, btnEdit, btnDel, btnAdd);
+  head.append(title, ops);
+
+  // 模型列表
+  const list = document.createElement("div");
+  list.className = "vmodels";
+  if (!models.length) {
+    const empty = document.createElement("div");
+    empty.className = "vmodel-empty";
+    empty.textContent = "还没有模型,点右上「+ 加模型」添加。";
+    list.append(empty);
+  } else {
+    for (const m of models) list.append(buildModelRow(s, m, () => form.open(m)));
   }
+
+  card.append(head, probeLine, list, dl, form.el);
+  return card;
 }
 
-function clearPresetForm() {
-  $("p-id").value = "";
-  $("p-name").value = "";
-  $("p-provider").value = "openai";
-  $("p-model").value = "";
-  $("p-baseurl").value = "";
-  $("p-apikey").value = "";
-  $("preset-form-title").textContent = "添加预设";
-  syncPresetFields();
+function buildModelRow(s, m, onEdit) {
+  const row = document.createElement("div");
+  row.className = "vmodel";
+
+  const main = document.createElement("div");
+  main.className = "vmodel-main";
+  const nm = document.createElement("span");
+  nm.className = "vmodel-name";
+  nm.textContent = m.name;
+  main.append(nm);
+  if (m.model !== m.name) {
+    const code = document.createElement("code");
+    code.className = "vmodel-id";
+    code.textContent = m.model;
+    main.append(code);
+  }
+
+  const tags = document.createElement("div");
+  tags.className = "vmodel-tags";
+  if (m.id === s.defaultPreset) {
+    const star = document.createElement("span");
+    star.className = "default-star";
+    star.textContent = "★ 默认";
+    tags.append(star);
+  } else {
+    const setDef = miniGhost("设为默认");
+    setDef.classList.add("set-default-btn");
+    setDef.onclick = () => saveDefaultPreset(m.id);
+    tags.append(setDef);
+  }
+  const used = usedByLabels(s, m.id);
+  if (used.length) {
+    const u = document.createElement("span");
+    u.className = "used-tag";
+    u.textContent = "用于 " + used.join("·");
+    tags.append(u);
+  }
+
+  const rowOps = document.createElement("div");
+  rowOps.className = "vmodel-ops";
+  const btnEdit = miniGhost("编辑");
+  btnEdit.onclick = onEdit;
+  const btnDel = miniGhost("删除");
+  btnDel.onclick = () => removePreset(m);
+  rowOps.append(btnEdit, btnDel);
+
+  row.append(main, tags, rowOps);
+  return row;
 }
 
-function syncPresetFields() {
-  const codex = $("p-provider").value === "codex";
-  $("p-baseurl").disabled = codex;
-  $("p-apikey").disabled = codex;
-  $("p-baseurl-wrap").classList.toggle("muted", codex);
-  $("p-apikey-wrap").classList.toggle("muted", codex);
+/* 卡内内联表单:加模型 / 改模型(供应商固定为本卡),含「拉取模型」 */
+function buildModelForm(provider, dl) {
+  const el = document.createElement("div");
+  el.className = "vmodel-form";
+  el.hidden = true;
+
+  const heading = document.createElement("div");
+  heading.className = "vmodel-form-title";
+
+  const fields = document.createElement("div");
+  fields.className = "vmodel-form-row";
+  const idInput = document.createElement("input");
+  idInput.type = "text";
+  idInput.placeholder = "模型 ID,如 deepseek-chat";
+  idInput.setAttribute("list", dl.id);
+  const nameInput = document.createElement("input");
+  nameInput.type = "text";
+  nameInput.placeholder = "显示名称(留空 = 用模型 ID)";
+  fields.append(idInput, nameInput);
+
+  const actions = document.createElement("div");
+  actions.className = "vmodel-form-actions";
+  const btnSave = document.createElement("button");
+  btnSave.type = "button";
+  btnSave.className = "mini";
+  btnSave.textContent = "保存模型";
+  const btnFetch = miniGhost("拉取模型");
+  const btnCancel = miniGhost("取消");
+  const status = document.createElement("span");
+  status.className = "probe-result";
+  actions.append(btnSave, btnFetch, btnCancel, status);
+
+  let editingId = "";
+
+  btnFetch.onclick = async () => {
+    if (provider.provider === "codex") {
+      status.className = "probe-result";
+      status.textContent = "Codex 无模型列表,请手动填写";
+      return;
+    }
+    status.className = "probe-result";
+    status.textContent = "拉取中…";
+    btnFetch.disabled = true;
+    try {
+      const r = await req("/api/admin/provider-probe", {
+        method: "POST",
+        body: { id: provider.id, provider: provider.provider },
+      });
+      if (r.models?.length) {
+        setDatalist(dl, r.models);
+        status.className = "probe-result ok";
+        status.textContent = `已拉取 ${r.models.length} 个,点输入框可下拉选`;
+        idInput.focus();
+      } else {
+        status.className = "probe-result err";
+        status.textContent = r.ok ? "该接口未返回模型列表" : r.message;
+      }
+    } catch (err) {
+      status.className = "probe-result err";
+      status.textContent = err.message;
+    } finally {
+      btnFetch.disabled = false;
+    }
+  };
+
+  btnCancel.onclick = () => {
+    el.hidden = true;
+  };
+
+  btnSave.onclick = async () => {
+    const model = idInput.value.trim();
+    const name = nameInput.value.trim() || model;
+    if (!model) {
+      status.className = "probe-result err";
+      status.textContent = "请填写模型 ID";
+      return;
+    }
+    try {
+      await req("/api/admin/presets", {
+        method: "POST",
+        body: { id: editingId || undefined, providerId: provider.id, model, name },
+      });
+      showStatus("模型已保存");
+      loadSettings();
+      loadOverview();
+    } catch (err) {
+      status.className = "probe-result err";
+      status.textContent = err.message;
+    }
+  };
+
+  el.append(heading, fields, actions);
+
+  function open(preset) {
+    editingId = preset?.id ?? "";
+    idInput.value = preset?.model ?? "";
+    nameInput.value = preset && preset.name !== preset.model ? preset.name : "";
+    heading.textContent = preset ? `编辑模型 · ${provider.name}` : `给「${provider.name}」加模型`;
+    status.textContent = "";
+    status.className = "probe-result";
+    el.hidden = false;
+    el.scrollIntoView({ block: "nearest" });
+    idInput.focus();
+  }
+
+  return { el, open };
+}
+
+function clearProviderForm() {
+  $("vendor-id").value = "";
+  $("vendor-name").value = "";
+  $("vendor-provider").value = "openai";
+  $("vendor-baseurl").value = "";
+  $("vendor-apikey").value = "";
+  $("vendor-apikey").placeholder = "编辑时留空 = 沿用原 Key";
+  $("provider-form-title").textContent = "添加供应商";
+  setProbeResult("");
+  syncProviderFields();
+}
+
+function syncProviderFields() {
+  const codex = $("vendor-provider").value === "codex";
+  $("vendor-baseurl").disabled = codex;
+  $("vendor-apikey").disabled = codex;
+  $("vendor-baseurl-wrap").classList.toggle("muted", codex);
+  $("vendor-apikey-wrap").classList.toggle("muted", codex);
   if (codex) {
-    $("p-baseurl").value = "";
-    $("p-apikey").value = "";
-    if (!$("p-model").value.trim()) $("p-model").value = "gpt-5.5";
+    $("vendor-baseurl").value = "";
+    $("vendor-apikey").value = "";
+    if (!$("vendor-name").value.trim()) $("vendor-name").value = "Codex 订阅";
   }
 }
 
-function editPreset(p) {
-  $("p-id").value = p.id;
-  $("p-name").value = p.name;
-  $("p-provider").value = p.provider;
-  $("p-model").value = p.model;
-  $("p-baseurl").value = p.baseUrl;
-  $("p-apikey").value = "";
-  syncPresetFields();
-  $("preset-form-title").textContent = `编辑预设:${p.name}`;
-  $("p-name").scrollIntoView({ block: "center" });
+function editProvider(p) {
+  $("vendor-id").value = p.id;
+  $("vendor-name").value = p.name;
+  $("vendor-provider").value = p.provider;
+  $("vendor-baseurl").value = p.baseUrl;
+  $("vendor-apikey").value = "";
+  $("vendor-apikey").placeholder = p.hasKey ? `留空 = 沿用原 Key(${p.apiKeyMasked})` : "请填写 API Key";
+  syncProviderFields();
+  setProbeResult("");
+  $("provider-form-title").textContent = `编辑供应商:${p.name}`;
+  $("vendor-name").scrollIntoView({ block: "center" });
 }
 
-async function savePreset() {
-  const name = $("p-name").value.trim();
-  const model = $("p-model").value.trim();
-  if (!name) return showStatus("请填写预设名称");
-  if (!model) return showStatus("请填写模型名");
+async function saveProvider() {
+  const name = $("vendor-name").value.trim();
+  if (!name) return showStatus("请填写供应商名称");
   try {
-    await req("/api/admin/presets", {
+    await req("/api/admin/providers", {
       method: "POST",
       body: {
-        id: $("p-id").value || undefined,
+        id: $("vendor-id").value || undefined,
         name,
-        provider: $("p-provider").value,
-        model,
-        baseUrl: $("p-baseurl").value.trim(),
-        apiKey: $("p-apikey").value.trim(),
+        provider: $("vendor-provider").value,
+        baseUrl: $("vendor-baseurl").value.trim(),
+        apiKey: $("vendor-apikey").value.trim(),
       },
     });
-    showStatus("预设已保存");
-    clearPresetForm();
+    showStatus("供应商已保存");
+    clearProviderForm();
     loadSettings();
     loadOverview();
   } catch (err) {
@@ -259,8 +575,21 @@ async function savePreset() {
   }
 }
 
+async function removeProvider(p) {
+  const suffix = p.modelCount ? `\n它下面的 ${p.modelCount} 个模型也会一起删除,用到它的任务会回落默认 / .env。` : "";
+  if (!confirm(`删除供应商《${p.name}》?${suffix}`)) return;
+  try {
+    await req(`/api/admin/providers/${encodeURIComponent(p.id)}`, { method: "DELETE" });
+    showStatus("已删除供应商");
+    loadSettings();
+    loadOverview();
+  } catch (err) {
+    showStatus(`删除失败:${err.message}`, true);
+  }
+}
+
 async function removePreset(p) {
-  if (!confirm(`删除预设《${p.name}》?用到它的任务会回落默认 / .env。`)) return;
+  if (!confirm(`删除模型《${p.name}》?用到它的任务会回落默认 / .env。`)) return;
   try {
     await req(`/api/admin/presets/${encodeURIComponent(p.id)}`, { method: "DELETE" });
     showStatus("已删除");
@@ -274,7 +603,7 @@ async function removePreset(p) {
 async function saveDefaultPreset(id) {
   try {
     await req("/api/admin/default-preset", { method: "PUT", body: { id: id || null } });
-    showStatus("默认预设已更新");
+    showStatus("默认模型已更新");
     loadSettings();
     loadOverview();
   } catch (err) {
@@ -286,6 +615,7 @@ async function saveAssignment(task, id) {
   try {
     await req("/api/admin/assignments", { method: "PUT", body: { [task]: id || null } });
     showStatus("已更新该任务的模型");
+    loadSettings();
     loadOverview();
   } catch (err) {
     showStatus(`保存失败:${err.message}`, true);
@@ -720,12 +1050,18 @@ function init() {
   $("btn-gen-pass").onclick = () => {
     $("new-user-pass").value = randomPass();
   };
-  $("btn-save-preset").onclick = savePreset;
-  $("btn-clear-preset").onclick = clearPresetForm;
-  $("p-provider").onchange = syncPresetFields;
+  $("btn-save-provider").onclick = saveProvider;
+  $("btn-test-provider").onclick = testProviderForm;
+  $("btn-clear-provider").onclick = clearProviderForm;
+  $("vendor-provider").onchange = () => {
+    syncProviderFields();
+    setProbeResult("");
+  };
   $("default-preset").onchange = () => saveDefaultPreset($("default-preset").value);
   $("btn-save-global").onclick = saveGlobal;
   $("btn-add-user").onclick = addUser;
+  renderQuickfill();
+  syncProviderFields();
 
   // 标签页切换
   const navItems = document.querySelectorAll(".nav-item");
