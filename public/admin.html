@@ -6,7 +6,7 @@
 <title>管理后台 - 爱Pia戏剧本辅助</title>
 <script>(function(){try{var t=localStorage.getItem('pia.theme')||'auto';var d=t==='dark'||(t==='auto'&&matchMedia('(prefers-color-scheme: dark)').matches);document.documentElement.setAttribute('data-theme',d?'dark':'light');}catch(e){}})();</script>
 <link rel="stylesheet" href="/css/app.css?v=27">
-<link rel="stylesheet" href="/css/admin.css?v=6">
+<link rel="stylesheet" href="/css/admin.css?v=8">
 </head>
 <body class="admin">
 
@@ -53,10 +53,10 @@
         </div>
         <div class="card">
           <h2>各任务使用的模型</h2>
-          <p class="hint">6 个 AI 任务当前各自生效的模型预设。未配置可用凭据的会标红。</p>
+          <p class="hint">6 个 AI 任务当前各自生效的模型。未配置可用凭据的会标红。</p>
           <div class="table-wrap">
             <table id="overview-models">
-              <thead><tr><th>任务</th><th>预设</th><th>模型</th><th>协议</th><th>状态</th></tr></thead>
+              <thead><tr><th>任务</th><th>模型</th><th>模型 ID</th><th>协议</th><th>状态</th></tr></thead>
               <tbody></tbody>
             </table>
           </div>
@@ -135,60 +135,58 @@
         </div>
       </section>
 
-      <!-- AI 模型预设 -->
+      <!-- AI 模型:供应商分组 -->
       <section class="tab-panel" data-tab="presets" hidden>
         <h1 class="page-title">AI 模型</h1>
-        <p class="page-sub">添加多个大模型预设，再到「模型与设置」分配给各任务；Codex 可使用服务器上的 ChatGPT 订阅登录。</p>
+        <p class="page-sub">先建供应商(协议·地址·Key),再给它添加可用模型;同一供应商的多个模型共用一套凭据。任务分配在「模型与设置」里完成。</p>
         <div class="card">
-          <h2 id="preset-form-title">添加预设</h2>
+          <h2 id="provider-form-title">添加供应商</h2>
+          <div class="quickfill" id="provider-quickfill"></div>
           <div class="grid2">
-            <label>名称 <input id="p-name" type="text" placeholder="如 DeepSeek-V4"></label>
+            <label>供应商名称 <input id="vendor-name" type="text" placeholder="如 DeepSeek"></label>
             <label>协议
-              <select id="p-provider">
+              <select id="vendor-provider">
                 <option value="openai">OpenAI 兼容(DeepSeek/MiMo 等)</option>
                 <option value="anthropic">Anthropic(Claude)</option>
                 <option value="codex">Codex 订阅(ChatGPT OAuth)</option>
               </select>
             </label>
-            <label>模型名 <input id="p-model" type="text" placeholder="deepseek-v4-pro"></label>
-            <label id="p-baseurl-wrap">Base URL <input id="p-baseurl" type="text" placeholder="https://api.deepseek.com/v1"></label>
-            <label id="p-apikey-wrap">API Key <input id="p-apikey" type="password" placeholder="编辑时留空 = 沿用原 Key"></label>
+            <label id="vendor-baseurl-wrap">Base URL <input id="vendor-baseurl" type="text" placeholder="https://api.deepseek.com/v1"></label>
+            <label id="vendor-apikey-wrap">API Key <input id="vendor-apikey" type="password" placeholder="编辑时留空 = 沿用原 Key"></label>
           </div>
-          <p class="hint">Codex = codex + gpt-5.5，无需地址和 Key，但须由服务器运行账号先执行 codex login --device-auth。DeepSeek/MiMo 继续使用 OpenAI 兼容协议。</p>
-          <input type="hidden" id="p-id">
+          <p class="hint" id="vendor-hint">OpenAI 兼容的 Base URL 通常以 /v1 结尾。Codex 无需地址和 Key,但须由服务器运行账号先执行 codex login --device-auth。</p>
+          <input type="hidden" id="vendor-id">
           <div class="card-actions">
-            <button id="btn-save-preset">保存预设</button>
-            <button id="btn-clear-preset" class="ghost">清空表单</button>
+            <button id="btn-save-provider">保存供应商</button>
+            <button id="btn-test-provider" class="ghost">测试连接</button>
+            <button id="btn-clear-provider" class="ghost">清空</button>
+            <span id="provider-test-result" class="probe-result"></span>
           </div>
         </div>
         <div class="card">
-          <h2>已有预设 <span id="preset-count" class="badge"></span></h2>
-          <div class="table-wrap">
-            <table id="preset-table">
-              <thead><tr><th>名称</th><th>协议</th><th>模型</th><th>Key</th><th>操作</th></tr></thead>
-              <tbody></tbody>
-            </table>
-          </div>
+          <h2>供应商与模型 <span id="provider-count" class="badge"></span></h2>
+          <p class="hint">每个供应商下挂它能用的模型;★ 是默认模型(任务没单独指定时用它),「用于」标出该模型当前被哪些任务使用。</p>
+          <div id="provider-groups"></div>
         </div>
       </section>
 
       <!-- 模型与设置 -->
       <section class="tab-panel" data-tab="models" hidden>
         <h1 class="page-title">模型与设置</h1>
-        <p class="page-sub">为每个 AI 任务挑选模型预设;未单独指定的任务用默认预设。预设在「AI 模型」里管理。</p>
+        <p class="page-sub">为每个 AI 任务挑选模型;未单独指定的任务用默认模型。模型在「AI 模型」里管理。</p>
 
         <div class="card">
-          <h2>默认预设</h2>
+          <h2>默认模型</h2>
           <p class="hint">任务没单独指定时一律用它;选「.env 默认」则回落服务器 .env 配置。</p>
           <select id="default-preset"></select>
         </div>
 
         <div class="card">
           <h2>各任务使用的模型</h2>
-          <p class="hint">「跟随默认」即用上面的默认预设;也可为单个任务指定不同模型。改动即时保存。</p>
+          <p class="hint">「跟随默认」即用上面的默认模型;也可为单个任务指定不同模型。改动即时保存。</p>
           <div class="table-wrap">
             <table id="assign-table">
-              <thead><tr><th>任务</th><th>模型预设</th></tr></thead>
+              <thead><tr><th>任务</th><th>模型</th></tr></thead>
               <tbody></tbody>
             </table>
           </div>
@@ -245,6 +243,6 @@
 </div>
 
 <p id="admin-status" class="status" hidden></p>
-<script type="module" src="/js/admin.js?v=17"></script>
+<script type="module" src="/js/admin.js?v=19"></script>
 </body>
 </html>
