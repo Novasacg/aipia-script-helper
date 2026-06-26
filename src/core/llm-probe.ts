@@ -1,0 +1,134 @@
+import type { LlmProvider } from "../config.ts";
+
+/** 测试一个供应商凭据 + 拉取它支持的模型列表(管理后台「测试连接 / 拉取模型」共用) */
+export interface ProbeInput {
+  provider: LlmProvider;
+  baseUrl: string;
+  apiKey: string;
+}
+
+export interface ProbeResult {
+  ok: boolean;
+  /** 给管理员看的一句话结果 */
+  message: string;
+  /** 拉取到的可用模型 ID;codex / 失败时为空 */
+  models: string[];
+}
+
+const PROBE_TIMEOUT_MS = 15_000;
+
+/**
+ * 把供应商 baseUrl 规范成 /models 地址。
+ * - openai 兼容:baseUrl 已含 /v1,直接拼 /models(与 llm.ts 的 /chat/completions 同源)。
+ * - anthropic:baseUrl 是根地址(SDK 自己补 /v1/messages),这里补 /v1/models;容错用户多填了 /v1。
+ */
+export function modelsEndpoint(provider: LlmProvider, baseUrl: string): string {
+  const base = baseUrl.trim().replace(/\/+$/, "");
+  if (provider === "anthropic") {
+    const root = (base || "https://api.anthropic.com").replace(/\/v1$/, "");
+    // Anthropic 的 /v1/models 默认每页 20 且游标分页;一次取满 1000 避免漏掉模型
+    return `${root}/v1/models?limit=1000`;
+  }
+  return `${base}/models`;
+}
+
+/** OpenAI / Anthropic 的 /models 都返回 { data: [{ id }] };去重排序 */
+function parseModels(text: string): string[] {
+  let json: unknown;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    return [];
+  }
+  const data = (json as { data?: unknown })?.data;
+  if (!Array.isArray(data)) return [];
+  const ids = data
+    .map((m) => (m && typeof m === "object" ? String((m as { id?: unknown }).id ?? "") : ""))
+    .filter(Boolean);
+  return [...new Set(ids)].sort((a, b) => a.localeCompare(b));
+}
+
+/** 从错误响应体里抠一句人话:优先 JSON 的 error.message,否则截断原文 */
+function extractError(text: string): string {
+  try {
+    const json = JSON.parse(text);
+    const msg = json?.error?.message ?? json?.message ?? json?.error;
+    if (typeof msg === "string" && msg.trim()) return msg.trim().slice(0, 200);
+  } catch {
+    // 非 JSON,回退原文
+  }
+  return text.trim().replace(/\s+/g, " ").slice(0, 200);
+}
+
+export async function probeProvider(input: ProbeInput): Promise<ProbeResult> {
+  if (input.provider === "codex") {
+    return {
+      ok: true,
+      models: [],
+      message:
+        "Codex 走服务器上的 ChatGPT 登录,首次生成时才验证,此处不单独联网测试。若标注报「尚未登录」,在服务器执行 codex login --device-auth。",
+    };
+  }
+
+  const baseUrl = input.baseUrl.trim();
+  if (input.provider === "openai" && !/^https?:\/\//.test(baseUrl)) {
+    return { ok: false, models: [], message: "请先填写 Base URL(http/https,通常以 /v1 结尾)。" };
+  }
+  if (baseUrl && !/^https?:\/\//.test(baseUrl)) {
+    return { ok: false, models: [], message: "Base URL 必须以 http(s):// 开头。" };
+  }
+  if (!input.apiKey) {
+    return { ok: false, models: [], message: "请先填写 API Key(编辑时留空只是沿用,测试仍需提供)。" };
+  }
+
+  const url = modelsEndpoint(input.provider, baseUrl);
+  const headers: Record<string, string> =
+    input.provider === "anthropic"
+      ? { "x-api-key": input.apiKey, "anthropic-version": "2023-06-01" }
+      : { authorization: `Bearer ${input.apiKey}` };
+
+  try {
+    const res = await fetch(url, { method: "GET", headers, signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) });
+    const ct = res.headers.get("content-type") ?? "";
+    if (ct.includes("text/html")) {
+      return {
+        ok: false,
+        models: [],
+        message: "Base URL 返回的是网页而非 API,地址可能填错(应指向 API 地址,通常以 /v1 结尾)。",
+      };
+    }
+    const text = await res.text();
+    if (!res.ok) {
+      const hint =
+        res.status === 401 || res.status === 403
+          ? "(API Key 可能无效或无权限)"
+          : res.status === 404
+            ? "(地址可能填错)"
+            : "";
+      const detail = extractError(text);
+      return {
+        ok: false,
+        models: [],
+        message: `连接失败 HTTP ${res.status}${detail ? `:${detail}` : ""}${hint}`,
+      };
+    }
+    // 2xx 但正文是 HTML(网页根 / 软错误页);Content-Type 未必标 text/html,按正文开头兜底
+    if (/^\s*</.test(text)) {
+      return {
+        ok: false,
+        models: [],
+        message: "Base URL 返回的是网页而非 API,地址可能填错(应指向 API 地址,通常以 /v1 结尾)。",
+      };
+    }
+    const models = parseModels(text);
+    return {
+      ok: true,
+      models,
+      message: models.length ? `连接正常,发现 ${models.length} 个模型。` : "连接正常,但该接口未返回模型列表。",
+    };
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : String(err);
+    const friendly = /timeout|abort/i.test(raw) ? "请求超时(网络不通或地址无响应)" : raw;
+    return { ok: false, models: [], message: `连接失败:${friendly}` };
+  }
+}

@@ -3,18 +3,23 @@ import type { AppDeps } from "../app.ts";
 import { activeLlmKey } from "../config.ts";
 import { recentEvents, recordAction, securitySummary } from "../core/audit.ts";
 import { copyAllScriptsToAllUsers } from "../core/library.ts";
+import { probeProvider } from "../core/llm-probe.ts";
 import { getUsedToday } from "../core/quota.ts";
 import { deleteScript, listAllScripts, loadScript } from "../core/script-service.ts";
 import {
+  deleteProvider,
   deletePreset,
   getSettings,
   LLM_TASKS,
+  type LlmProviderConfig,
   type LlmPreset,
   maskKey,
+  newProviderId,
   newPresetId,
   resolvePreset,
   saveSettings,
   TASK_LABELS,
+  upsertProvider,
   upsertPreset,
 } from "../core/settings.ts";
 import { createUser, deleteUser, listUsers, updateUser } from "../core/users.ts";
@@ -67,7 +72,7 @@ export function adminRoutes(deps: AppDeps): Hono {
       return {
         task,
         label: TASK_LABELS[task],
-        preset: p?.name ?? "默认 / .env",
+        preset: p ? `${p.name} · ${p.providerName}` : "默认 / .env",
         model: p?.model ?? config.model,
         provider: p?.provider ?? config.provider,
         configured: p ? p.provider === "codex" || Boolean(p.apiKey) : Boolean(activeLlmKey(config)),
@@ -78,6 +83,7 @@ export function adminRoutes(deps: AppDeps): Hono {
       annotationCount: annotations.length,
       analysisCount: anScore.length + anProb.length + anOvw.length,
       userCount: users.length,
+      providerCount: settings.providers.length,
       presetCount: settings.presets.length,
       todayUsage,
       models,
@@ -108,16 +114,29 @@ export function adminRoutes(deps: AppDeps): Hono {
 
   app.get("/settings", async (c) => {
     const s = await getSettings(store);
+    const providerById = new Map(s.providers.map((p) => [p.id, p]));
     return c.json({
-      presets: s.presets.map((p) => ({
+      providers: s.providers.map((p) => ({
         id: p.id,
         name: p.name,
         provider: p.provider,
         baseUrl: p.baseUrl,
-        model: p.model,
         apiKeyMasked: p.provider === "codex" ? "ChatGPT OAuth" : maskKey(p.apiKey),
         hasKey: p.provider === "codex" || Boolean(p.apiKey),
+        modelCount: s.presets.filter((m) => m.providerId === p.id).length,
       })),
+      presets: s.presets.map((p) => {
+        const provider = providerById.get(p.providerId);
+        return {
+          id: p.id,
+          name: p.name,
+          providerId: p.providerId,
+          model: p.model,
+          providerName: provider?.name ?? "供应商已删除",
+          provider: provider?.provider ?? null,
+          hasKey: provider ? provider.provider === "codex" || Boolean(provider.apiKey) : false,
+        };
+      }),
       defaultPreset: s.defaultPreset,
       assignments: s.assignments,
       tasks: LLM_TASKS.map((t) => ({ key: t, label: TASK_LABELS[t] })),
@@ -167,20 +186,18 @@ export function adminRoutes(deps: AppDeps): Hono {
     return c.json({ ok: true });
   });
 
-  /* ── AI 模型预设管理 ── */
+  /* ── AI 供应商 + 模型管理 ── */
 
-  // 新建或更新预设;Codex 使用服务器上的 ChatGPT OAuth，不需要地址和 Key
-  app.post("/presets", async (c) => {
+  // 新建或更新供应商;Codex 使用服务器上的 ChatGPT OAuth，不需要地址和 Key
+  app.post("/providers", async (c) => {
     const body = await c.req.json().catch(() => ({}));
-    const id = String(body.id ?? "").trim() || newPresetId();
+    const id = String(body.id ?? "").trim() || newProviderId();
     const name = String(body.name ?? "").trim();
     const provider =
       body.provider === "anthropic" ? "anthropic" : body.provider === "codex" ? "codex" : "openai";
-    const baseUrl = provider === "codex" ? "" : String(body.baseUrl ?? "").trim();
-    const model = String(body.model ?? "").trim();
+    const baseUrl = provider === "codex" ? "" : String(body.baseUrl ?? "").trim().replace(/\/+$/, "");
     let apiKey = provider === "codex" ? "" : String(body.apiKey ?? "").trim();
-    if (!name) return c.json({ error: "请填写预设名称" }, 400);
-    if (!model) return c.json({ error: "请填写模型名" }, 400);
+    if (!name) return c.json({ error: "请填写供应商名称" }, 400);
     if (provider === "openai" && !/^https?:\/\//.test(baseUrl)) {
       return c.json({ error: "OpenAI 兼容协议必须填写 Base URL(http/https)" }, 400);
     }
@@ -188,11 +205,52 @@ export function adminRoutes(deps: AppDeps): Hono {
       return c.json({ error: "Base URL 必须以 http(s):// 开头" }, 400);
     }
     if (provider !== "codex" && !apiKey) {
-      const existing = (await getSettings(store)).presets.find((p) => p.id === id);
+      const existing = (await getSettings(store)).providers.find((p) => p.id === id);
       if (existing?.apiKey) apiKey = existing.apiKey;
       else return c.json({ error: "请填写 API Key" }, 400);
     }
-    const preset: LlmPreset = { id, name, provider, baseUrl, apiKey, model };
+    const vendor: LlmProviderConfig = { id, name, provider, baseUrl, apiKey };
+    await upsertProvider(store, vendor);
+    return c.json({ ok: true, id });
+  });
+
+  app.delete("/providers/:id", async (c) => {
+    await deleteProvider(store, c.req.param("id"));
+    return c.json({ ok: true });
+  });
+
+  // 测试供应商连通性 + 拉取可用模型;apiKey/baseUrl 留空且带 id 时沿用已存配置(可测已保存的供应商)
+  app.post("/provider-probe", async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const provider =
+      body.provider === "anthropic" ? "anthropic" : body.provider === "codex" ? "codex" : "openai";
+    let baseUrl = String(body.baseUrl ?? "").trim();
+    let apiKey = String(body.apiKey ?? "").trim();
+    const id = String(body.id ?? "").trim();
+    if (provider !== "codex" && id && (!apiKey || !baseUrl)) {
+      const existing = (await getSettings(store)).providers.find((p) => p.id === id);
+      if (existing) {
+        if (!apiKey) apiKey = existing.apiKey;
+        if (!baseUrl) baseUrl = existing.baseUrl;
+      }
+    }
+    return c.json(await probeProvider({ provider, baseUrl, apiKey }));
+  });
+
+  // 新建或更新模型条目;供应商信息由 providerId 复用
+  app.post("/presets", async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const id = String(body.id ?? "").trim() || newPresetId();
+    const providerId = String(body.providerId ?? "").trim();
+    const model = String(body.model ?? "").trim();
+    const name = String(body.name ?? "").trim() || model;
+    if (!providerId) return c.json({ error: "请选择供应商" }, 400);
+    if (!model) return c.json({ error: "请填写模型 ID" }, 400);
+    const settings = await getSettings(store);
+    if (!settings.providers.some((p) => p.id === providerId)) {
+      return c.json({ error: "供应商不存在或已删除" }, 400);
+    }
+    const preset: LlmPreset = { id, name, providerId, model };
     await upsertPreset(store, preset);
     return c.json({ ok: true, id });
   });
