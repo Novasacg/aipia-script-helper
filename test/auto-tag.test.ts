@@ -5,6 +5,7 @@ import { loadConfig } from "../src/config.ts";
 import { AutoTagger } from "../src/core/auto-tag.ts";
 import { ingestBookmarkletPage, ingestPage, ingestUploadAtGeneration } from "../src/core/script-service.ts";
 import { captureScriptGeneration } from "../src/core/script-lifecycle.ts";
+import { clutterInputFingerprint, CLUTTER_PROMPT_VERSION, loadClutter } from "../src/core/clutter.ts";
 import { loadTags, tagInputFingerprint, TAG_PROMPT_VERSION, type TagDoc } from "../src/core/tags.ts";
 import { putJson, type KVStore } from "../src/storage/types.ts";
 import type { ScriptDoc } from "../src/types.ts";
@@ -24,6 +25,13 @@ function page(title: string, lines: string[]): string {
   return `<!doctype html><html><head><title>${title} - 爱Pia戏网</title><meta name="description" content="d"></head>` +
     `<body><div class="xj-article">${paras}</div></body></html>`;
 }
+
+const fakeClutter = async (doc: ScriptDoc) => ({
+  ranges: [], model: "fake", promptVersion: CLUTTER_PROMPT_VERSION,
+  inputFingerprint: await clutterInputFingerprint(doc), updatedAt: NOW,
+  usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
+});
+void loadClutter;
 
 function fakeGenerator(opts: { fail?: boolean; delayMs?: number } = {}) {
   const state = { calls: [] as string[], active: 0, maxActive: 0 };
@@ -50,7 +58,7 @@ function setup(opts: { fail?: boolean; delayMs?: number } = {}) {
   const store = new MemoryStore();
   const fake = fakeGenerator(opts);
   const logs: string[] = [];
-  const tagger = new AutoTagger({ store, config, generate: fake.generate, fetchUpstream: false, log: (m) => logs.push(m) });
+  const tagger = new AutoTagger({ store, config, generate: fake.generate, generateClutter: fakeClutter, fetchUpstream: false, log: (m) => logs.push(m) });
   createApp({ store, config, autoTagger: tagger });
   return { store, tagger, fake, logs };
 }

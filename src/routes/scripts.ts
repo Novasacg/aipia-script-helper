@@ -11,6 +11,7 @@ import {
   loadScript,
 } from "../core/script-service.ts";
 import { scriptView } from "../http/views.ts";
+import { clutterView } from "../core/clutter.ts";
 import { annotationConfigFingerprint } from "../core/annotator.ts";
 import { effectiveConfig } from "../core/settings.ts";
 
@@ -73,7 +74,8 @@ export function scriptRoutes(deps: AppDeps): Hono<AppEnv> {
       const doc = await loadScript(store, id);
       if (!doc) return c.json({ error: "未找到该剧本" }, 404);
       await addToLibrary(store, c.get("identity").slug, id);
-      return c.json(scriptView(doc));
+      // 制作信息只是显示层的折叠提示，单独字段返回，正文和段落编号不变
+      return c.json({ ...scriptView(doc), clutter: await clutterView(store, doc) });
     } catch (err) {
       if (err instanceof ScriptUnavailableError) {
         return c.json({ error: err.message }, 404);

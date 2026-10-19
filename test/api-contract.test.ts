@@ -165,7 +165,7 @@ test("API contract:Bearer 鉴权与阅读器缓存 DTO", async () => {
   assert.equal(detail.status, 200);
   const detailJson = await detail.json() as Record<string, unknown>;
   assert.deepEqual(Object.keys(detailJson).sort(), [
-    "description", "id", "maybeTruncated", "paragraphs", "roles", "source", "title",
+    "clutter", "description", "id", "maybeTruncated", "paragraphs", "roles", "source", "title",
   ]);
   assert.equal("contentHash" in detailJson, false);
   assert.deepEqual(detailJson.roles, [

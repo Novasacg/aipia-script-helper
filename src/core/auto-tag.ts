@@ -3,6 +3,7 @@ import type { KVStore } from "../storage/types.ts";
 import { getJson } from "../storage/types.ts";
 import type { ArticleRecord, ScriptDoc } from "../types.ts";
 import { fetchArticleDetail } from "./fetcher.ts";
+import { clutterIsCurrent, generateClutter, saveClutter } from "./clutter.ts";
 import { configForTask } from "./settings.ts";
 import { generateTags, knownUpstreamTags, loadTags, saveAiTags, tagInputFingerprint, TAG_PROMPT_VERSION } from "./tags.ts";
 
@@ -13,6 +14,8 @@ export interface AutoTaggerOptions {
   config: AppConfig;
   /** 测试注入假模型 */
   generate?: typeof generateTags;
+  /** 测试注入假的制作信息识别 */
+  generateClutter?: typeof generateClutter;
   /** 新本没有上游 tag 时是否补抓(默认是;测试关掉避免联网) */
   fetchUpstream?: boolean;
   log?: (message: string) => void;
@@ -30,6 +33,7 @@ export class AutoTagger {
   readonly #queued = new Set<string>();
   #running: Promise<void> | null = null;
   readonly outcomes: { id: string; outcome: AutoTagOutcome }[] = [];
+  readonly clutterOutcomes: { id: string; outcome: AutoTagOutcome }[] = [];
 
   constructor(opts: AutoTaggerOptions) {
     this.#opts = opts;
@@ -63,6 +67,16 @@ export class AutoTagger {
       }
       this.outcomes.push({ id, outcome });
       if (this.outcomes.length > 200) this.outcomes.splice(0, this.outcomes.length - 200);
+      // 同一队列里接着识别制作信息(各自失败互不影响，都不重试，每日定时任务兜底)
+      let clutter: AutoTagOutcome;
+      try {
+        clutter = await this.clutterOne(id);
+      } catch (error) {
+        clutter = "failed";
+        this.#log(`[auto-clutter] ${id} 识别制作信息失败:${error instanceof Error ? error.message : String(error)}`);
+      }
+      this.clutterOutcomes.push({ id, outcome: clutter });
+      if (this.clutterOutcomes.length > 200) this.clutterOutcomes.splice(0, this.clutterOutcomes.length - 200);
     }
   }
 
@@ -86,6 +100,19 @@ export class AutoTagger {
     const tags = await (this.#opts.generate ?? generateTags)(doc, config, upstreamTags ?? []);
     if (!(await saveAiTags(store, id, tags))) return "manual";
     this.#log(`[auto-tag] ${id} era=${tags.era ?? "null"} genres=${tags.genres.join(",") || "-"} tokens=${tags.usage?.inputTokens ?? 0}+${tags.usage?.outputTokens ?? 0}`);
+    return "tagged";
+  }
+
+  async clutterOne(id: string): Promise<AutoTagOutcome> {
+    const { store } = this.#opts;
+    const doc = await getJson<ScriptDoc>(store, `script:${id}`);
+    if (!doc) return "missing";
+    if (await clutterIsCurrent(store, doc)) return "up-to-date";
+    const config = await configForTask(store, this.#opts.config, "clutter");
+    if (!activeLlmKey(config)) return "no-key";
+    const result = await (this.#opts.generateClutter ?? generateClutter)(doc, config);
+    await saveClutter(store, id, result);
+    this.#log(`[auto-clutter] ${id} 折叠区间=${result.ranges.map((r) => `${r.start}-${r.end}`).join(",") || "无"} tokens=${result.usage?.inputTokens ?? 0}+${result.usage?.outputTokens ?? 0}`);
     return "tagged";
   }
 
