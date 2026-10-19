@@ -518,8 +518,11 @@ test("登录限速:同账号连错后锁定,成功后清零", async (t) => {
   t.after(() => resetLoginRateLimitsForTests());
 
   const dir = await mkdtemp(join(tmpdir(), "pia-auth-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  // 审计是 best-effort 异步写入,可能与清理并发
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }));
   const store = new FsStore(dir);
+  // 登录成功会异步记录审计并查询 IP 归属地;预置缓存,测试不访问外网(ip-api.com)。
+  await store.put("geo:203.0.113.10", JSON.stringify({ region: "测试地区", regionKey: "test/region" }));
   const config = loadConfig({ DATA_DIR: dir });
   const user = await createUser(store, {
     name: "rate-limit-user",
