@@ -9,11 +9,13 @@ import { recordAction } from "../http/audit.ts";
 import { copyAllScriptsToAllUsers } from "../core/library.ts";
 import { getUsedToday } from "../core/quota.ts";
 import { deleteScript, listAllScripts, loadScript } from "../core/script-service.ts";
+import { annotationConfigFingerprint } from "../core/annotator.ts";
 import {
   getSettings,
   LLM_TASKS,
   resolvePreset,
   TASK_LABELS,
+  effectiveConfig,
 } from "../core/settings.ts";
 import { createUser, deleteUser, listUsers, updateUser } from "../core/users.ts";
 
@@ -106,7 +108,10 @@ export function adminRoutes(deps: AppDeps): Hono {
   });
 
   // 剧本审阅:全局缓存池(各用户书架的并集 + 无主缓存),管理员可查看与彻底删除。
-  app.get("/scripts", async (c) => c.json(await listAllScripts(store)));
+  app.get("/scripts", async (c) => {
+    const fingerprint = annotationConfigFingerprint(await effectiveConfig(store, config));
+    return c.json(await listAllScripts(store, fingerprint));
+  });
 
   app.delete("/scripts/:id", async (c) => {
     const id = c.req.param("id");

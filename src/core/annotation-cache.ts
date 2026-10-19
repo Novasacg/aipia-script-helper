@@ -147,7 +147,29 @@ export async function loadAnnotationCache(
   });
 }
 
-/** 列表徽章只关心当前剧本内容是否有过标注，不绑定后台正在使用的模型配置。 */
+/**
+ * 列表「已标注」徽章:当前内容 + 当前标注配置指纹下确有缓存(v3,或可安全迁移的 v2/v1)。
+ * 换了标注模型后旧配置的缓存打不开，徽章也不再显示。只读，不做迁移写入。
+ */
+export async function hasCurrentAnnotationCache(
+  store: KVStore,
+  script: ScriptDoc,
+  configFingerprint: string,
+): Promise<boolean> {
+  const identity = await annotationCacheIdentity(script, configFingerprint);
+  const keys = [
+    await annotationCacheKey(script.id, identity),
+    await legacyV2AnnotationKey(script.id, identity),
+    legacyAnnotationKey(script.id, script.contentHash),
+  ];
+  for (const key of keys) {
+    const doc = await getJson<AnnotationDoc>(store, key);
+    if (doc && hasSafeLegacyInput(doc, identity)) return true;
+  }
+  return false;
+}
+
+/** 不绑定模型配置:当前剧本内容是否有过任何标注(无配置指纹时的兜底)。 */
 export async function hasAnnotationArtifacts(store: KVStore, script: ScriptDoc): Promise<boolean> {
   const inputFingerprint = await annotationInputFingerprint(script);
   for (const key of await store.list(`ann:${script.id}:`)) {

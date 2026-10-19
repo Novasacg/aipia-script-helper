@@ -11,13 +11,19 @@ import {
   loadScript,
 } from "../core/script-service.ts";
 import { scriptView } from "../http/views.ts";
+import { annotationConfigFingerprint } from "../core/annotator.ts";
+import { effectiveConfig } from "../core/settings.ts";
 
 export function scriptRoutes(deps: AppDeps): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
   const { store } = deps;
 
   // 列表只返回当前用户书架里的剧本;全局缓存池留给管理员后台审阅。
-  app.get("/", async (c) => c.json(await listLibraryScripts(store, c.get("identity").slug)));
+  app.get("/", async (c) => {
+    // 「已标注」徽章按当前标注配置判断，和打开剧本时能否命中缓存一致
+    const fingerprint = annotationConfigFingerprint(await effectiveConfig(store, deps.config));
+    return c.json(await listLibraryScripts(store, c.get("identity").slug, fingerprint));
+  });
 
   app.post("/", async (c) => {
     const slug = c.get("identity").slug;

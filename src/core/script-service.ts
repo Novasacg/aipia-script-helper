@@ -4,7 +4,7 @@ import type { ArticleRecord, ScriptDoc, ScriptSource, ScriptSummary } from "../t
 import { withExternalContentRefreshLock } from "./external-content-refresh.ts";
 import { articleUrl, fetchArticleDetail } from "./fetcher.ts";
 import { loadTags, tagKey, tagSummary } from "./tags.ts";
-import { hasAnnotationArtifacts, legacyAnnotationKey } from "./annotation-cache.ts";
+import { hasAnnotationArtifacts, hasCurrentAnnotationCache, legacyAnnotationKey } from "./annotation-cache.ts";
 import { listLibrary, removeIdFromAllLibraries } from "./library.ts";
 import { extractPageParts, PARSER_VERSION, parseArticle } from "./parser.ts";
 import { loadScript } from "./script-loader.ts";
@@ -212,12 +212,14 @@ export async function fetchAndIngest(
 }
 
 /** 把一组剧本 id 汇总成列表项;跳过本体已不存在的 id,保持输入顺序。 */
-async function summarize(store: KVStore, ids: string[]): Promise<ScriptSummary[]> {
+async function summarize(store: KVStore, ids: string[], annotationFingerprint?: string): Promise<ScriptSummary[]> {
   const summaries: ScriptSummary[] = [];
   for (const id of ids) {
     const doc = await loadScript(store, id);
     if (!doc) continue;
-    const hasAnnotations = await hasAnnotationArtifacts(store, doc);
+    const hasAnnotations = annotationFingerprint
+      ? await hasCurrentAnnotationCache(store, doc, annotationFingerprint)
+      : await hasAnnotationArtifacts(store, doc);
     summaries.push({
       id: doc.id,
       title: doc.title,
@@ -235,17 +237,21 @@ async function summarize(store: KVStore, ids: string[]): Promise<ScriptSummary[]
 }
 
 /** 全部缓存剧本(管理员后台审阅用),按抓取时间降序。 */
-export async function listAllScripts(store: KVStore): Promise<ScriptSummary[]> {
+export async function listAllScripts(store: KVStore, annotationFingerprint?: string): Promise<ScriptSummary[]> {
   const ids = (await store.list("script:")).map((k) => k.slice("script:".length));
-  const list = await summarize(store, ids);
+  const list = await summarize(store, ids, annotationFingerprint);
   list.sort((a, b) => (a.fetchedAt < b.fetchedAt ? 1 : -1));
   return list;
 }
 
 /** 某用户书架里的剧本,按加入书架时间降序(listLibrary 已排序,此处保持其顺序)。 */
-export async function listLibraryScripts(store: KVStore, slug: string): Promise<ScriptSummary[]> {
+export async function listLibraryScripts(
+  store: KVStore,
+  slug: string,
+  annotationFingerprint?: string,
+): Promise<ScriptSummary[]> {
   const entries = await listLibrary(store, slug);
-  return summarize(store, entries.map((e) => e.id));
+  return summarize(store, entries.map((e) => e.id), annotationFingerprint);
 }
 
 /** 彻底删除剧本本体:script + article + 标注 + 分析缓存,并清掉所有用户书架里的索引。 */
