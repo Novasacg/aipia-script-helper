@@ -202,7 +202,7 @@ export async function generateClutter(doc: ScriptDoc, config: AppConfig, clientO
       schema: CLUTTER_JSON_SCHEMA,
       context,
       instruction: "找出开头和结尾的制作信息段号区间。",
-      maxOutputTokens: 2_000,
+      maxOutputTokens: 4_000, // 思考型模型的 reasoning 也计入上限，2000 时约两成被截断
       signal,
     });
     usage.inputTokens += result.usage.inputTokens;
