@@ -1,4 +1,4 @@
-import { HttpError, annotateSSE, api, setUnauthorizedHandler, uploadFileSSE, watchAnnotationSSE } from "./api.js?v=10";
+import { HttpError, annotateSSE, api, setUnauthorizedHandler, uploadFileSSE, watchAnnotationSSE } from "./api.js?v=11";
 import { applyAnnotations, initAnnotationControls, syncAnnotationToggles } from "./annotations.js?v=8";
 import { bookmarkletHref } from "./bookmarklet.js?v=2";
 import { applyMyRoles, renderScript } from "./reader.js?v=12";
@@ -12,7 +12,7 @@ import { initThemeSegments } from "./theme.js?v=3";
 import { initReaderFontSize, initReaderBold } from "./reader-font.js?v=5";
 import { openPrintExport } from "./print-export.js?v=20";
 import { askHint } from "./prompt-dialog.js?v=2";
-import { aiTraceColor, aiTraceIndex, appendAiAssessment } from "./ai-assessment.js?v=5";
+import { aiStyleColor, aiStyleScore, aiTraceColor, aiTraceIndex, appendAiAssessment, appendAiStyle } from "./ai-assessment.js?v=6";
 import { focusEvidenceTarget } from "./evidence-focus.js?v=1";
 
 const $ = (id) => document.getElementById(id);
@@ -38,6 +38,8 @@ let analysisError = "";
 let analysisRun = null;
 let analysisRunSeq = 0;
 let analysisSheetOpen = false;
+let aiStyleRun = null;
+let aiStyleError = "";
 const wideAnalysisQuery = matchMedia("(min-width: 1180px)");
 let listRequestSeq = 0;
 let libraryItems = null; // 最近一次拉到的书架;null = 还没加载
@@ -134,6 +136,9 @@ function clearCurrent({ clearHash = false } = {}) {
   analysisLoadError = "";
   analysisError = "";
   analysisSheetOpen = false;
+  aiStyleRun?.controller.abort();
+  aiStyleRun = null;
+  aiStyleError = "";
   annStatus = "none";
   annotationItems = {};
   current = null;
@@ -1311,6 +1316,7 @@ function renderAnalysisContent(data, content) {
   const review = analysisSection(content, "文本评估");
   const metrics = document.createElement("div");
   metrics.className = "ai-metrics";
+  const aiStyle = aiStyleScore(data.aiStyle);
   metrics.append(
     statBox(
       Number.isFinite(overallScore) ? Math.round(overallScore) : "—",
@@ -1323,10 +1329,62 @@ function renderAnalysisContent(data, content) {
       aiTraceColor(currentAiAssessment ? aiProbability : null),
       currentAiAssessment ? "基于原文依据的规则指数，不是作者使用 AI 的概率" : "旧版结果，与新规则指数不可直接比较",
     ),
+    statBox(
+      aiStyle ?? "—",
+      "AI 写作可能性",
+      aiStyleColor(aiStyle),
+      "模型对整体文风的判断(0–100,3 次取中位数),不是确定结论",
+    ),
   );
   review.append(metrics);
   if (data.scoreComment) review.append(paragraphEl(data.scoreComment, "ai-comment"));
+  if (data.aiStyle) appendAiStyle(review, data.aiStyle);
+  else {
+    const box = document.createElement("div");
+    box.className = "ai-style-empty";
+    box.append(paragraphEl("这份分析生成于 AI 写作可能性上线之前。", "ai-meta"));
+    if (aiStyleError) box.append(paragraphEl(`评估失败:${aiStyleError}`, "analysis-error"));
+    const button = document.createElement("button");
+    button.id = "btn-ai-style";
+    button.className = "ghost mini";
+    button.disabled = Boolean(aiStyleRun);
+    button.textContent = aiStyleRun ? "评估中…" : "评估 AI 写作可能性";
+    button.onclick = () => void generateAiStyle();
+    box.append(button);
+    review.append(box);
+  }
   appendAiAssessment(review, data, revealAnalysisReference);
+}
+
+async function generateAiStyle() {
+  if (!current || aiStyleRun || !analysisState) return;
+  if (!confirm("评估这部剧本的 AI 写作可能性?(会消耗一次今日分析额度)")) return;
+  const controller = new AbortController();
+  const run = { readerToken: current.readerToken, scriptId: current.doc.id, controller, unregister: null };
+  run.unregister = readerScope.register(run.readerToken, controller);
+  aiStyleRun = run;
+  aiStyleError = "";
+  renderAnalysisPanel();
+  const stillCurrent = () => aiStyleRun === run && isReaderCurrent(run.readerToken) && current?.doc.id === run.scriptId;
+  try {
+    const result = await api.generateAiStyle(run.scriptId, { signal: controller.signal });
+    if (!stillCurrent() || !analysisState) return;
+    analysisState = { ...analysisState, aiStyle: result.aiStyle };
+    showStatus("AI 写作可能性评估完成");
+  } catch (error) {
+    if (!stillCurrent() || isAbortError(error)) return;
+    aiStyleError = error.message || "评估失败";
+    showStatus(`评估失败:${aiStyleError}`, true);
+  } finally {
+    run.unregister?.();
+    if (aiStyleRun === run) {
+      aiStyleRun = null;
+      if (isReaderCurrent(run.readerToken)) {
+        renderAnalysisPanel();
+        void refreshMe();
+      }
+    }
+  }
 }
 
 function renderAnalysisPanel() {

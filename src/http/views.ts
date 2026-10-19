@@ -1,3 +1,4 @@
+import type { AiStyleCue, AiStyleDoc } from "../core/ai-style.ts";
 import type {
   AnalysisDoc,
   AnnotationDoc,
@@ -70,6 +71,26 @@ export function annotationView(doc: AnnotationDoc): AnnotationView {
     items: doc.items,
     skipped: doc.skipped,
     complete: doc.complete !== false,
+  };
+}
+
+export interface AiStyleView {
+  version: number;
+  score: number;
+  samples: number[];
+  aiCues: AiStyleCue[];
+  humanCues: AiStyleCue[];
+  generatedAt: string;
+}
+
+export function aiStyleView(doc: AiStyleDoc): AiStyleView {
+  return {
+    version: doc.version,
+    score: doc.score,
+    samples: doc.samples,
+    aiCues: doc.aiCues.map(({ cue, quote }) => ({ cue, quote })),
+    humanCues: doc.humanCues.map(({ cue, quote }) => ({ cue, quote })),
+    generatedAt: doc.generatedAt,
   };
 }
 

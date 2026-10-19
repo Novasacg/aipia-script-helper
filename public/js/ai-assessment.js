@@ -131,3 +131,62 @@ export function appendAiAssessment(container, data, onReference) {
     ? "指数只描述文本痕迹，不能确认创作来源；低分也不等于纯人工。"
     : "旧版结果不适用于新规则分档；仅凭文本不能确认创作来源。", "ai-meta"));
 }
+
+/* ── AI 写作可能性(整体风格判断,3 次独立评分取中位数) ── */
+export const AI_STYLE_HIGH = 70;
+export const AI_STYLE_LOW = 40;
+
+export function aiStyleScore(style) {
+  const value = style?.score;
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 100 ? Math.round(value) : null;
+}
+
+export function aiStyleLabel(value) {
+  if (value === null) return "暂无判断";
+  if (value >= AI_STYLE_HIGH) return "较像 AI 主体生成";
+  if (value >= AI_STYLE_LOW) return "难以判断";
+  return "未见明显 AI 写作特征";
+}
+
+export function aiStyleColor(value) {
+  if (value === null || value < AI_STYLE_LOW) return "var(--muted)";
+  return value >= AI_STYLE_HIGH ? "var(--danger)" : "var(--perf)";
+}
+
+function cueList(label, cues) {
+  const group = document.createElement("details");
+  group.className = "ai-evidence-group";
+  const summary = document.createElement("summary");
+  summary.textContent = `${label}（${cues.length}）`;
+  const list = document.createElement("ol");
+  list.className = "ai-evidence-list";
+  for (const entry of cues) {
+    const item = document.createElement("li");
+    item.append(paragraph(entry.cue, "ai-evidence-explanation"));
+    if (entry.quote) {
+      const quote = document.createElement("q");
+      quote.className = "ai-style-quote";
+      quote.textContent = entry.quote;
+      item.append(quote);
+    }
+    list.append(item);
+  }
+  group.append(summary, list);
+  return group;
+}
+
+/** 模型文本只作为文字渲染;引文已在服务端核对确实出现在正文里。 */
+export function appendAiStyle(container, style) {
+  const value = aiStyleScore(style);
+  const tone = value === null || value < AI_STYLE_LOW ? "neutral" : value >= AI_STYLE_HIGH ? "strong" : "review";
+  const verdict = paragraph(`AI 写作可能性：${aiStyleLabel(value)}`, `ai-verdict ai-verdict-${tone}`);
+  verdict.dataset.aiStyle = String(value ?? "");
+  container.append(verdict);
+  const samples = Array.isArray(style?.samples) ? style.samples.filter((n) => Number.isFinite(n)) : [];
+  if (samples.length > 1) container.append(paragraph(`独立评估 ${samples.length} 次：${samples.join(" / ")}，取中位数。`, "ai-meta"));
+  const aiCues = Array.isArray(style?.aiCues) ? style.aiCues.filter((c) => c && typeof c.cue === "string") : [];
+  const humanCues = Array.isArray(style?.humanCues) ? style.humanCues.filter((c) => c && typeof c.cue === "string") : [];
+  if (aiCues.length) container.append(cueList("像 AI 的地方", aiCues));
+  if (humanCues.length) container.append(cueList("像人工的地方", humanCues));
+  container.append(paragraph("这是模型对整体文风的判断，只供参考，不能作为认定或指控作者使用 AI 的依据；刻意模仿真人口吻的 AI 本常会被判低。", "ai-meta"));
+}

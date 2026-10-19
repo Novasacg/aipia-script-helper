@@ -64,6 +64,13 @@ export const api = {
       body: { force },
       signal: opts.signal,
     }),
+  // 单独补算 AI 写作可能性(旧分析缓存没有这一项时);已有结果直接返回缓存。
+  generateAiStyle: (id, opts = {}) =>
+    req(`/api/analysis/${encodeURIComponent(id)}/ai-style`, {
+      method: "POST",
+      body: { force: false },
+      signal: opts.signal,
+    }),
 };
 
 function parseSseFrame(frame) {

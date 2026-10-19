@@ -256,6 +256,7 @@ export async function deleteScript(store: KVStore, id: string): Promise<void> {
       "analysis",
       "an-score",
       "an-aiprob",
+      "an-aistyle",
       "an-ovw",
       "ann-guide",
       "ann-rag",
