@@ -115,8 +115,9 @@ test("xhigh and max reasoning are provider-neutral and can be saved, reloaded, a
   await expect(page.locator('#s-reasoning option[value="max"]')).toHaveText("max");
   await expect(page.locator('#s-reasoning option[value="xhigh"]')).toHaveText("xhigh");
   await expect(page.locator("#s-reasoning")).not.toContainText("DeepSeek");
-  await expect(page.locator("#tuning-settings")).toContainText("应用不自动降档");
-  await expect(page.locator("#tuning-settings")).toContainText("接受不代表该档位实际生效");
+  await expect(page.locator("#tuning-settings")).toContainText("应用不自动换档");
+  await expect(page.locator("#tuning-settings")).toContainText("试调用」固定用 low");
+  await expect(page.locator("#tuning-settings")).toContainText("自动去掉思考强度重发");
   await expect(page.locator("#tuning-settings")).toContainText("Gemini 原生协议暂未接入此设置,使用供应商默认");
   for (const effort of ["xhigh", "max"]) {
     await page.locator("#s-reasoning").selectOption(effort);
