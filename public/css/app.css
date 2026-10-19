@@ -675,16 +675,21 @@ mark {
   font: 0.72em/1.4 ui-monospace, "SF Mono", Menlo, monospace; color: var(--muted);
   border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; margin-right: 6px; vertical-align: 0.08em;
 }
-/* 我的台词:浅赭石色的扁平胶囊卡片(左右两端大圆角),只有一道很淡的边缘柔影;页面底色保持不变 */
+/* 我的台词:浅赭石色的胶囊卡片(左右两端大圆角)+ 几层很淡的柔影，轻轻浮起;不加内高光、不用渐变;页面底色保持不变 */
 :root {
   --mine-card: color-mix(in srgb, var(--accent) 10%, var(--surface));
-  --mine-shadow: 0 1px 3px rgba(60, 40, 20, 0.08);
+  --mine-shadow:
+    0 0 0 1px color-mix(in srgb, var(--accent) 14%, transparent),
+    0 1px 2px rgba(90, 50, 20, 0.08),
+    0 4px 12px -6px rgba(90, 50, 20, 0.24);
   --mine-pad-x: 18px; --mine-out: 10px; /* 内边距大于外扩:文字离圆弧端头有余量,卡片也不顶到正文栏边框 */
 }
-/* 深色底上阴影看不见,改用一圈很淡的描边 */
 :root[data-theme="dark"] {
   --mine-card: color-mix(in srgb, var(--accent) 17%, var(--surface));
-  --mine-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent);
+  --mine-shadow:
+    0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent),
+    0 1px 2px rgba(0, 0, 0, 0.35),
+    0 6px 14px -8px rgba(0, 0, 0, 0.7);
 }
 /* 圆角上限 28px:单行时自动收成完整的半圆端头(浏览器按半高截断),三四行的长台词端头仍是大圆弧,不会变成椭圆 */
 .dialogue.mine {
@@ -910,7 +915,7 @@ body:not(.analysis-open) #analysis-panel { display: none; }
 /* 装饰用的标注片段预览(aria-hidden),样式仿阅读器 */
 .login-preview {
   position: relative; padding: 28px 18px 14px; border-radius: 20px; background: var(--surface);
-  box-shadow: var(--mine-shadow); /* 和「我的角色」卡片一样扁平 */ font-family: var(--font-serif); font-size: 13.5px; line-height: 1.75;
+  box-shadow: var(--mine-shadow); /* 和「我的角色」卡片同款柔影 */ font-family: var(--font-serif); font-size: 13.5px; line-height: 1.75;
   pointer-events: none; user-select: none;
 }
 .lp-caption { position: absolute; top: 10px; right: 16px; margin: 0; font: 11px/1 var(--font); letter-spacing: 0.12em; color: var(--muted); }

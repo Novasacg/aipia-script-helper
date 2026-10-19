@@ -17,11 +17,11 @@ async function commonChecks(page) {
     [...gate.querySelectorAll("a[href], button, input, select, textarea, [tabindex]")].map((e) => e.id));
   expect(focusables).toEqual(["login-username", "login-password", "login-submit"]);
   await expect(page.locator(".login-preview")).toHaveAttribute("aria-hidden", "true");
-  // 示例卡片和「我的角色」卡片一样扁平:单层阴影，没有内高光
+  // 示例卡片和「我的角色」卡片同款柔影:多层阴影，没有内高光
   for (const sel of [".login-preview", ".lp-mine"]) {
     const shadow = await page.locator(sel).evaluate((e) => getComputedStyle(e).boxShadow);
     expect(shadow).not.toMatch(/inset/);
-    expect(shadow.split(/,(?![^(]*\))/)).toHaveLength(1);
+    expect(shadow.split(/,(?![^(]*\))/).length).toBeGreaterThanOrEqual(3);
   }
   for (const id of ["#login-username", "#login-password", "#login-submit"]) {
     const box = await page.locator(id).boundingBox();

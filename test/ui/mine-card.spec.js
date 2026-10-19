@@ -60,9 +60,9 @@ for (const theme of ["light", "dark"]) {
     const box = await card(page, "l1").boundingBox();
     expect(mine.radius).toBeGreaterThanOrEqual(box.height / 2);
     expect(mine.shadow).not.toBe("none");
-    // 扁平:只有一层很淡的边缘阴影(深色模式是一圈淡描边),没有内高光和叠加阴影
+    // 几层很淡的柔影(浅色、深色都有),但没有顶部内高光
     expect(mine.shadow).not.toMatch(/inset/);
-    expect(mine.shadow.split(/,(?![^(]*\))/)).toHaveLength(1);
+    expect(mine.shadow.split(/,(?![^(]*\))/).length).toBeGreaterThanOrEqual(3);
     expect(other.shadow).toBe("none");
     // 页面底色保持和没选角色时一样，卡片自己带浅色底
     const pageBg = await page.locator("#reader").evaluate((e) => getComputedStyle(e).backgroundColor);
