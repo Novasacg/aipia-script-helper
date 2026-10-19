@@ -107,7 +107,7 @@
         <div class="card"><h2>并发与思考强度</h2><div class="grid2">
           <label>预取并发数<input id="s-prefetch" type="number" min="1" step="1" placeholder="如 3"></label>
           <label>思考强度（Chat / Responses / Anthropic）<select id="s-reasoning"><option value="">使用服务器默认</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option></select></label>
-        </div><p class="hint">所有 AI 任务与模型试调用共用此设置。所选值按协议发送,应用不自动降档;支持哪些档位、是否在服务端映射,由模型和供应商决定。可用模型「试调用」检查接口是否接受,但接受不代表该档位实际生效。Gemini 原生协议暂未接入此设置,使用供应商默认。更高强度可能增加耗时和用量。</p></div>
+        </div><p class="hint">作用于标注与完整分析;上传审核、结构化和模型「试调用」固定用 low,只验证连通、省用量。所选值按协议发送,应用不自动换档;若供应商明确拒绝该参数,会自动去掉思考强度重发(使用供应商默认)。支持哪些档位、是否在服务端映射,由模型和供应商决定。Gemini 原生协议暂未接入此设置,使用供应商默认。更高强度会自动放宽输出上限,但会增加耗时和用量。</p></div>
         <div class="save-bar"><span id="tuning-save-state" class="save-state" role="status">所有参数已保存</span><button id="btn-save-tuning">保存标注参数</button></div>
       </div>
     </section>

@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { AppConfig } from "../config.ts";
 import { createLlmClient } from "./llm.ts";
+import { withLightReasoning } from "./llm-compat.ts";
 import type { LlmClient } from "./llm-types.ts";
 import { splitTextChunks } from "./text-chunks.ts";
 import {
@@ -114,7 +115,8 @@ export async function structureToArticleHtml(
   onProgress?: (done: number, total: number) => void | Promise<void>,
   signal?: AbortSignal,
 ): Promise<{ articleHtml: string; dialogueCount: number; roleNames: string[] }> {
-  const client = createLlmClient(config);
+  // 结构化只是分行/认角色:固定 low 强度,不跟随全局思考强度。
+  const client = createLlmClient(withLightReasoning(config));
   const chunks = splitChunks(rawText);
   const all: Para[] = [];
   const roleOrder: string[] = [];

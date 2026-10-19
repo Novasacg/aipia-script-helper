@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { AppConfig } from "../config.ts";
 import type { AnalysisDoc, ScriptDoc } from "../types.ts";
 import { createLlmClient } from "./llm.ts";
-import { llmReasoningFingerprint } from "./llm-compat.ts";
+import { llmReasoningFingerprint, reasoningOutputBudget } from "./llm-compat.ts";
 import type { LlmClient, LlmRequest, LlmResult, LlmUsage } from "./llm-types.ts";
 import { isRetryableLlmReadError, throwIfAborted } from "./llm-stream.ts";
 import {
@@ -83,7 +83,8 @@ export async function analyzeScript(
     context: buildAnalysisContext(doc),
     instruction: buildAnalysisInstruction(doc),
     // 思考型兼容模型把 reasoning 也计入此上限；长本 12k 可能在 JSON 前耗尽。
-    maxOutputTokens: 24_000,
+    // high 及以下保持原 24k;xhigh/max 按思考强度追加余量(只加不减)。
+    maxOutputTokens: Math.max(24_000, reasoningOutputBudget(16_000, config.openaiReasoningEffort)),
     signal,
   };
   const usage: LlmUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };

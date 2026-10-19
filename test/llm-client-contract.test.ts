@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { loadConfig, type AppConfig, type OpenAICompatFormat, type OpenAIReasoningEffort } from "../src/config.ts";
 import { createLlmClient } from "../src/core/llm.ts";
+import { resetReasoningEffortRejections } from "../src/core/llm-compat.ts";
 import type { LlmRequest, LlmResult, LlmUsage } from "../src/core/llm-types.ts";
 
 const schema = {
@@ -440,25 +441,60 @@ for (const scenario of explicitEffortScenarios) {
   });
 }
 
+const okChatWire = [
+  sseEvent({ choices: [{ delta: { content: '{"value":1}' }, finish_reason: null }] }),
+  sseEvent({ choices: [{ delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 1, completion_tokens: 1 } }),
+  sseEvent("[DONE]"),
+].join("");
+const okResponsesWire = [
+  sseEvent({ type: "response.output_text.delta", delta: '{"value":1}' }, "response.output_text.delta"),
+  sseEvent({
+    type: "response.completed",
+    response: { status: "completed", usage: { input_tokens: 1, output_tokens: 1 } },
+  }, "response.completed"),
+].join("");
+
 for (const format of ["chat", "responses"] as const) {
   for (const effort of ["max", "xhigh"] as const) {
-    test(`createLlmClient ${format}：上游拒绝 ${effort} 时原样报错，不删除参数或降档重试`, async (t) => {
+    test(`createLlmClient ${format}：上游拒绝 ${effort} 参数时去掉 effort 重发一次，不换档`, async (t) => {
+      resetReasoningEffortRejections();
+      t.after(resetReasoningEffortRejections);
       const field = format === "chat" ? "reasoning_effort" : "reasoning.effort";
       const message = `Unsupported ${field}: ${effort}; supported values: low, medium, high`;
-      const calls = mockResponses(t, [() => new Response(message, { status: 400 })]);
+      const okWire = format === "chat" ? okChatWire : okResponsesWire;
+      const calls = mockResponses(t, [
+        () => new Response(message, { status: 400 }),
+        () => chunkedSseResponse(okWire),
+        () => chunkedSseResponse(okWire),
+      ]);
       const client = createLlmClient(config(format, "https://custom.example.test/v1", "private-model", effort));
 
-      await assert.rejects(client.complete(request), (error: unknown) => {
-        assert.ok(error instanceof Error);
-        assert.match(error.message, /LLM HTTP 400/);
-        assert.ok(error.message.includes(message));
-        return true;
-      });
-      assert.equal(calls.length, 1, "不支持所选档位必须停止，不能静默重试其他档位");
-      const body = JSON.parse(calls[0]!.body);
-      assert.equal(format === "chat" ? body.reasoning_effort : body.reasoning.effort, effort);
+      const result = await client.complete(request);
+      assert.equal(result.text, '{"value":1}');
+      assert.equal(calls.length, 2);
+      const [first, second] = calls.map((call) => JSON.parse(call.body));
+      assert.equal(format === "chat" ? first.reasoning_effort : first.reasoning.effort, effort);
+      assert.equal("reasoning_effort" in second, false, "重发去掉参数，不静默换成其它档位");
+      assert.equal("reasoning" in second, false);
+      // 结构化输出格式不因 effort 回退而降级
+      if (format === "chat") assert.deepEqual(second.response_format, first.response_format);
+      else assert.deepEqual(second.text, first.text);
+
+      await client.complete(request);
+      assert.equal(calls.length, 3, "已记住该供应商拒绝 effort，后续请求不再先失败一次");
+      const third = JSON.parse(calls[2]!.body);
+      assert.equal("reasoning_effort" in third || "reasoning" in third, false);
     });
   }
+
+  test(`createLlmClient ${format}：与 effort 无关的 400 原样报错，不重发`, async (t) => {
+    resetReasoningEffortRejections();
+    t.after(resetReasoningEffortRejections);
+    const calls = mockResponses(t, [() => new Response("model not found: private-model", { status: 400 })]);
+    const client = createLlmClient(config(format, "https://custom.example.test/v1", "private-model", "max"));
+    await assert.rejects(client.complete(request), /LLM HTTP 400: model not found/);
+    assert.equal(calls.length, 1);
+  });
 }
 
 test("createLlmClient Gemini：max 配置不泄漏，请求与 SSE 完成/截断契约", async (t) => {

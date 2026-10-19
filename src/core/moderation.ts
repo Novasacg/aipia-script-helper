@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { AppConfig } from "../config.ts";
 import { createLlmClient } from "./llm.ts";
+import { withLightReasoning } from "./llm-compat.ts";
 import { parseJsonValue } from "./json-repair.ts";
 import { splitTextChunks } from "./text-chunks.ts";
 import {
@@ -51,7 +52,8 @@ async function moderateChunk(
       indeterminate: true,
     };
   }
-  const client = createLlmClient(config);
+  // 审核是轻任务:固定 low 强度,不跟随全局(可能为 max)的思考强度。
+  const client = createLlmClient(withLightReasoning(config));
   const result = await client.complete({
     system: MODERATION_SYSTEM_PROMPT,
     jsonNote: MODERATION_JSON_NOTE,

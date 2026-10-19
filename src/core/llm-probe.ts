@@ -5,6 +5,7 @@ import {
   type OpenAICompatFormat,
 } from "../config.ts";
 import { createLlmClient } from "./llm.ts";
+import { withLightReasoning } from "./llm-compat.ts";
 
 /** 测试一个供应商凭据 + 拉取它支持的模型列表(管理后台「测试连接 / 拉取模型」共用) */
 export interface ProbeInput {
@@ -195,7 +196,7 @@ export async function probeModel(config: AppConfig, options: ModelProbeOptions =
       else controller.signal.addEventListener("abort", rejectOnAbort, { once: true });
     });
     timer = setTimeout(() => controller.abort(timeoutError), options.timeoutMs ?? MODEL_PROBE_TIMEOUT_MS);
-    const result = await Promise.race([createLlmClient(config).complete(req, () => {}), aborted]);
+    const result = await Promise.race([createLlmClient(withLightReasoning(config)).complete(req, () => {}), aborted]);
     const firstDeltaMs = result.timing?.firstDeltaMs ?? null;
     const totalMs = result.timing?.totalMs;
     const timing =

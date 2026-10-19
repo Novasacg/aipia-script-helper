@@ -6,7 +6,9 @@ import {
   openAIProviderOptions,
   openAIReasoningOptions,
   openAIResponseFormatOptions,
+  reasoningEffortRejectionKey,
   selectOpenAIChatOutput,
+  startWithReasoningEffortFallback,
 } from "./llm-compat.ts";
 import { startWithFormatFallback } from "./llm-format-fallback.ts";
 import { createSseParser, LlmStreamInterruptedError, readUtf8Stream } from "./llm-stream.ts";
@@ -37,10 +39,11 @@ function buildOpenAIChatBody(
   config: AppConfig,
   req: LlmRequest,
   formatMode: OpenAIChatFormatMode,
+  sendEffort = true,
 ): Record<string, unknown> {
   return {
     model: config.model,
-    ...openAIProviderOptions(config.openaiCompatBaseUrl, config.openaiReasoningEffort),
+    ...openAIProviderOptions(config.openaiCompatBaseUrl, sendEffort ? config.openaiReasoningEffort : null),
     ...openAIReasoningOptions(config.model),
     max_tokens: req.maxOutputTokens ?? 16_000,
     ...compatibleTemperatureOptions(config.model, req.temperature),
@@ -63,10 +66,11 @@ async function startOpenAIChatWithFormatFallback(
   const modes: readonly [OpenAIChatFormatMode, ...OpenAIChatFormatMode[]] = isMimoModel(config.model)
     ? ["prompt"]
     : ["json_object", "prompt"];
-  return startWithFormatFallback(modes, (mode) =>
+  const effortKey = reasoningEffortRejectionKey("chat", config.openaiCompatBaseUrl, config.model);
+  return startWithReasoningEffortFallback(effortKey, (sendEffort) => startWithFormatFallback(modes, (mode) =>
     startLlmStream({
       url,
-      body: JSON.stringify(buildOpenAIChatBody(config, req, mode)),
+      body: JSON.stringify(buildOpenAIChatBody(config, req, mode, sendEffort)),
       headers: {
         authorization: `Bearer ${config.openaiCompatApiKey}`,
         "content-type": "application/json",
@@ -75,7 +79,7 @@ async function startOpenAIChatWithFormatFallback(
         "LLM 接口返回了网页而非数据,Base URL 可能填错(应指向 API 地址,通常以 /v1 结尾,如 https://api.xxx.com/v1)",
       signal,
     }),
-  isOpenAIChatFormatCompatibilityError);
+  isOpenAIChatFormatCompatibilityError));
 }
 
 function consumeOpenAIChatSsePayload(

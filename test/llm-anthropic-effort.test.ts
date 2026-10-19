@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { loadConfig } from "../src/config.ts";
 import { createAnthropicClient } from "../src/core/llm-anthropic.ts";
+import { resetReasoningEffortRejections } from "../src/core/llm-compat.ts";
 import type { LlmRequest } from "../src/core/llm-types.ts";
 
 const schema = {
@@ -113,19 +114,49 @@ for (const [model, effort] of [["claude-haiku-5-5", "max"], ["claude-opus-4-8", 
   });
 }
 
-test("Anthropic：拒绝 max 时保留接口错误，不降档重试", async (t) => {
+test("Anthropic：供应商拒绝 effort 参数时去掉它重发一次，任务不因此失败", async (t) => {
+  resetReasoningEffortRejections();
+  t.after(resetReasoningEffortRejections);
   const message = "output_config.effort: max is not supported for this model";
+  const bodies: Array<Record<string, unknown>> = [];
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+    const actual = new Request(input, init);
+    bodies.push(JSON.parse(await actual.text()) as Record<string, unknown>);
+    if (bodies.length === 1) {
+      return new Response(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message } }),
+        { status: 400, headers: { "content-type": "application/json" } });
+    }
+    return completion("claude-haiku-5-5");
+  });
+
+  const client = createAnthropicClient(config("claude-haiku-5-5", "max"));
+  const result = await client.complete(request);
+  assert.equal(result.text, '{"value":1}');
+  assert.equal(bodies.length, 2);
+  assert.equal((bodies[0]!.output_config as Record<string, unknown>).effort, "max");
+  const retried = bodies[1]!.output_config as Record<string, unknown>;
+  assert.equal("effort" in retried, false, "重发只去掉 effort，不换成其它档位");
+  assert.deepEqual(retried.format, { type: "json_schema", schema });
+  assert.deepEqual(bodies[1]!.thinking, { type: "adaptive" });
+
+  // 同一进程内已记住该组合拒绝 effort：后续请求直接不带，不再先吃一次 400。
+  await client.complete(request);
+  assert.equal(bodies.length, 3);
+  assert.equal("effort" in (bodies[2]!.output_config as Record<string, unknown>), false);
+});
+
+test("Anthropic：与 effort 无关的 400 原样报错，不重发", async (t) => {
+  resetReasoningEffortRejections();
+  t.after(resetReasoningEffortRejections);
   const bodies = captureRequests(t, () => new Response(JSON.stringify({
     type: "error",
-    error: { type: "invalid_request_error", message },
+    error: { type: "invalid_request_error", message: "messages: text content blocks must be non-empty" },
   }), { status: 400, headers: { "content-type": "application/json" } }));
-
   await assert.rejects(
-    createAnthropicClient(config("claude-haiku-5-5", "max")).complete(request),
-    /output_config\.effort: max is not supported/,
+    createAnthropicClient(config("claude-opus-4-8", "max")).complete(request),
+    /text content blocks must be non-empty/,
   );
   assert.equal(bodies.length, 1);
-  assert.equal((bodies[0]!.output_config as Record<string, unknown>).effort, "max");
 });
 
 test("Anthropic：max 请求的 SSE 错误继续向调用方抛出", async (t) => {

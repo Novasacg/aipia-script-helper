@@ -1,8 +1,8 @@
 import { z } from "zod";
-import type { AppConfig } from "../config.ts";
+import type { AppConfig, OpenAIReasoningEffort } from "../config.ts";
 import type { AnnotationDoc, AnnotationItem, ScriptDoc } from "../types.ts";
 import { createLlmClient } from "./llm.ts";
-import { llmReasoningFingerprint } from "./llm-compat.ts";
+import { llmReasoningFingerprint, reasoningOutputBudget } from "./llm-compat.ts";
 import type { LlmClient, LlmUsage } from "./llm-types.ts";
 import {
   ANNOTATION_JSON_SCHEMA,
@@ -159,6 +159,7 @@ async function requestChunk(
   hint?: string,
   signal?: AbortSignal,
   repair = false,
+  effort: OpenAIReasoningEffort = "high",
 ): Promise<Set<number>> {
   const wanted = new Set(indices);
   const received = new Set<number>();
@@ -181,7 +182,8 @@ async function requestChunk(
       schema: ANNOTATION_JSON_SCHEMA,
       context,
       instruction: buildChunkInstruction(doc, indices) + buildHintNote(hint) + (repair ? ANNOTATION_REPAIR_NOTE : ""),
-      maxOutputTokens: Math.min(8_000, Math.max(1_600, indices.length * 260)),
+      // 可见输出约 260 token/行(封顶 8k),再按思考强度追加 reasoning 余量,防止高强度时被截断。
+      maxOutputTokens: reasoningOutputBudget(Math.min(8_000, Math.max(1_600, indices.length * 260)), effort),
       signal,
     },
     (delta) => parser.feed(delta),
@@ -331,7 +333,7 @@ export async function* annotateScript(
           ensureNotAborted();
           try {
             const received = await requestChunk(
-              client, doc, context, pending, usage, onItem, hint, workController.signal, attempt > 0,
+              client, doc, context, pending, usage, onItem, hint, workController.signal, attempt > 0, config.openaiReasoningEffort,
             );
             // 若上次全部条目已到但缺少协议终态，重请求仍须确认完整输出，不能以空响应洗成成功。
             if (verificationError && pending.some((index) => !received.has(index))) throw verificationError;
