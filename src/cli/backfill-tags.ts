@@ -68,7 +68,7 @@ async function main() {
       if (prev?.source === "manual") { stats.manual++; continue; }
       const article = await getJson<ArticleRecord>(store, `article:${id}`);
       let upstreamTags = prev?.upstreamTags ?? article?.upstreamTags ?? null;
-      const isPublic = (article?.source ?? doc.source) === "public-fetch" && /^\d+$/.test(id);
+      const isPublic = (article?.source ?? doc.source) !== "upload" && /^\d+$/.test(id);
       if (!upstreamTags && opts.upstream && isPublic && opts.generate) {
         try {
           upstreamTags = (await fetchArticleDetail(id)).upstreamTags;
