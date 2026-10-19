@@ -128,9 +128,15 @@ test.describe('touch reading density', () => {
   test('the shelf keeps touch targets and the search box does not zoom on focus', async ({ page }) => {
     await openReader(page);
     await page.locator('#btn-back').click();
-    for (const control of [page.locator('#account-btn'), page.locator('#btn-fetch'), page.locator('#btn-upload'), page.locator('#script-list .del')]) {
+    for (const control of [page.locator('#account-btn'), page.locator('#btn-upload'), page.locator('#script-list .del')]) {
       expect((await control.boundingBox()).height).toBeGreaterThanOrEqual(44);
     }
+    // 「添加」看起来是 36px 的小胶囊，靠透明伪元素把点按区扩到 44px 以上
+    expect(await page.locator('#btn-fetch').evaluate((e) => {
+      const r = e.getBoundingClientRect();
+      const x = r.left + r.width / 2;
+      return r.height + 9 >= 44 && document.elementFromPoint(x, r.top - 4.5) === e && document.elementFromPoint(x, r.bottom + 4.5) === e;
+    })).toBe(true);
     // iOS 输入框字号小于 16px 时会在聚焦时放大整页
     await expect(page.locator('#script-url')).toHaveCSS('font-size', '16px');
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(391);
