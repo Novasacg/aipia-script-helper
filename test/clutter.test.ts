@@ -3,7 +3,7 @@ import test from "node:test";
 import { loadConfig } from "../src/config.ts";
 import {
   buildClutterInput, clutterInputFingerprint, clutterIsCurrent, clutterView, generateClutter,
-  ruleFlags, saveClutter, validateClutter, CLUTTER_PROMPT_VERSION,
+  parseClutterOutput, ruleFlags, saveClutter, validateClutter, CLUTTER_PROMPT_VERSION,
 } from "../src/core/clutter.ts";
 import { parseClutterArgs, runClutterBackfill } from "../src/cli/backfill-clutter.ts";
 import type { LlmClient } from "../src/core/llm-types.ts";
@@ -132,4 +132,13 @@ test("回填 CLI:默认演练不调模型，预检全部最新时零调用;上�
   const again = await runClutterBackfill(store, config, parseClutterArgs(["--generate"]), fake);
   assert.equal(calls, 3);
   assert.equal(again.modelCalls, 0);
+});
+
+test("解析模型输出：接受对象、二元数组、单个段号;拒绝非数字", () => {
+  assert.deepEqual(parseClutterOutput('{"ranges":[{"start":2,"end":14}]}'), [{ start: 2, end: 14 }]);
+  assert.deepEqual(parseClutterOutput("[[2,14],[321,330]]"), [{ start: 2, end: 14 }, { start: 321, end: 330 }]);
+  assert.deepEqual(parseClutterOutput("```json\n[[5]]\n```"), [{ start: 5, end: 5 }]);
+  assert.deepEqual(parseClutterOutput('{"ranges":[]}'), []);
+  assert.equal(parseClutterOutput('[["a","b"]]'), null);
+  assert.equal(parseClutterOutput("没有"), null);
 });

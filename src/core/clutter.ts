@@ -1,10 +1,8 @@
-import { z } from "zod";
 import type { AppConfig } from "../config.ts";
 import type { KVStore } from "../storage/types.ts";
 import { getJson, putJson } from "../storage/types.ts";
 import type { Paragraph, ScriptDoc } from "../types.ts";
 import { sha256Hex } from "./hash.ts";
-import { parseJsonObject } from "./json-repair.ts";
 import { createLlmClient } from "./llm.ts";
 import { withLightReasoning } from "./llm-compat.ts";
 import type { LlmClient, LlmUsage } from "./llm-types.ts";
@@ -166,7 +164,31 @@ export async function clutterView(store: KVStore, doc: ScriptDoc): Promise<Clutt
   return { source: "rules", ranges: validateClutter(doc, ruleFlags(doc)) };
 }
 
-const ClutterOut = z.object({ ranges: z.array(z.object({ start: z.number(), end: z.number() })).max(40) });
+/**
+ * 解析模型输出。要求的是 {"ranges":[{start,end}]},但轻量模型常省略外层，
+ * 直接给 [[2,14],[321,330]] 或 [{start,end}];这几种都接受，其它一律视为不合规。
+ */
+export function parseClutterOutput(text: string): ClutterRange[] | null {
+  const raw = text.trim().replace(/^```(?:json)?\s*|\s*```$/g, "");
+  const from = raw.search(/[[{]/);
+  if (from < 0) return null;
+  let value: unknown;
+  try {
+    value = JSON.parse(raw.slice(from, Math.max(raw.lastIndexOf("]"), raw.lastIndexOf("}")) + 1));
+  } catch {
+    return null;
+  }
+  const list = Array.isArray(value) ? value : (value as { ranges?: unknown })?.ranges;
+  if (!Array.isArray(list) || list.length > 40) return null;
+  const out: ClutterRange[] = [];
+  for (const item of list) {
+    const pair = Array.isArray(item) ? item : [(item as ClutterRange)?.start, (item as ClutterRange)?.end];
+    const [start, end = start] = pair as unknown[];
+    if (typeof start !== "number" || typeof end !== "number" || !Number.isFinite(start) || !Number.isFinite(end)) return null;
+    out.push({ start: Math.trunc(start), end: Math.trunc(end) });
+  }
+  return out;
+}
 
 export async function generateClutter(doc: ScriptDoc, config: AppConfig, clientOverride?: LlmClient, signal?: AbortSignal): Promise<ClutterDoc> {
   const client = clientOverride ?? createLlmClient(withLightReasoning(config));
@@ -188,11 +210,7 @@ export async function generateClutter(doc: ScriptDoc, config: AppConfig, clientO
     usage.cacheReadTokens += result.usage.cacheReadTokens;
     usage.cacheWriteTokens += result.usage.cacheWriteTokens;
     if (result.text === null) continue;
-    try {
-      ranges = ClutterOut.parse(parseJsonObject(result.text)).ranges.map((r) => ({ start: Math.trunc(r.start), end: Math.trunc(r.end) }));
-    } catch {
-      ranges = null;
-    }
+    ranges = parseClutterOutput(result.text);
   }
   if (!ranges) throw new Error("制作信息识别输出不合规");
   return {
