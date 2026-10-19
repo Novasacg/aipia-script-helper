@@ -182,7 +182,7 @@ test("system printing includes the full analysis even when the phone sheet is cl
   await page.locator("#btn-more").click();
   await page.locator("#btn-print").click();
   await page.locator('input[data-k="analysis"]').check();
-  await page.getByRole("button", { name: "系统打印", exact: true }).click();
+  await page.getByRole("button", { name: /^系统打印/ }).click();
   await page.waitForFunction(() => window.__densityPrintReady);
   await page.emulateMedia({ media: "print" });
   const printedPanel = page.locator("#pia-print-host #analysis-panel");

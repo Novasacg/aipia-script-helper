@@ -10,7 +10,7 @@ import {
 } from "./settings.js?v=2";
 import { initThemeSegments } from "./theme.js?v=3";
 import { initReaderFontSize, initReaderBold } from "./reader-font.js?v=5";
-import { openPrintExport } from "./print-export.js?v=20";
+import { openPrintExport } from "./print-export.js?v=21";
 import { askHint } from "./prompt-dialog.js?v=2";
 import { aiStyleColor, aiStyleScore, aiTraceColor, aiTraceIndex, appendAiAssessment, appendAiStyle } from "./ai-assessment.js?v=6";
 import { focusEvidenceTarget } from "./evidence-focus.js?v=1";
@@ -656,6 +656,31 @@ function showDocChips(doc) {
     });
     updateNextMine();
   });
+  syncChipFade(container);
+}
+
+/* 窄屏角色 chip 横向滚动:按滚动位置给左右边缘加渐隐，提示还有更多 */
+function syncChipFade(el = $("role-chips")) {
+  const max = el.scrollWidth - el.clientWidth;
+  el.classList.toggle("fade-start", max > 2 && el.scrollLeft > 2);
+  el.classList.toggle("fade-end", max - el.scrollLeft > 2);
+}
+function initChipFade() {
+  const el = $("role-chips");
+  el.addEventListener("scroll", () => syncChipFade(el), { passive: true });
+  if (typeof ResizeObserver === "function") new ResizeObserver(() => syncChipFade(el)).observe(el);
+}
+
+/* 窄屏书架搜索框用短 placeholder,完整说明保留在 aria-label */
+function initOmniPlaceholder() {
+  const input = $("script-url");
+  const mq = matchMedia("(max-width: 640px)");
+  const sync = () => {
+    input.dataset.phLong ??= input.placeholder;
+    input.placeholder = mq.matches ? input.dataset.phShort : input.dataset.phLong;
+  };
+  mq.addEventListener("change", sync);
+  sync();
 }
 
 /* ── 顶栏标题:页头大标题滚出视野后,顶栏才显示小标题 ── */
@@ -1753,6 +1778,8 @@ function init() {
   initAnnotationControls();
   prepareLoginGate();
   initThemeSegments();
+  initChipFade();
+  initOmniPlaceholder();
   const fsDec = $("font-dec"), fsInc = $("font-inc");
   if (fsDec && fsInc) initReaderFontSize(fsDec, fsInc, $("font-val"));
   const fsBold = $("font-bold");

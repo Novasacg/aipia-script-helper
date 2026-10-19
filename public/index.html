@@ -6,7 +6,7 @@
 <title>爱Pia戏剧本辅助</title>
 <script>(function(){try{var t=localStorage.getItem('pia.theme')||'auto';var d=t==='dark'||(t==='auto'&&matchMedia('(prefers-color-scheme: dark)').matches);document.documentElement.setAttribute('data-theme',d?'dark':'light');}catch(e){}})();</script>
 <link rel="stylesheet" href="/css/font-assets.css?v=2">
-<link rel="stylesheet" href="/css/app.css?v=83">
+<link rel="stylesheet" href="/css/app.css?v=84">
 </head>
 <body>
 <dialog id="login-gate" aria-labelledby="login-title" open>
@@ -44,7 +44,7 @@
   <main class="lib-main">
     <div class="omni">
       <svg class="ui-icon omni-icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>
-      <input id="script-url" type="search" placeholder="粘贴剧本链接或本号,也可搜索书架" aria-label="剧本链接、本号或书架搜索" autocomplete="off" enterkeyhint="go" spellcheck="false">
+      <input id="script-url" type="search" placeholder="粘贴剧本链接或本号,也可搜索书架" data-ph-short="链接、本号或书名" aria-label="剧本链接、本号或书架搜索" autocomplete="off" enterkeyhint="go" spellcheck="false">
       <button id="omni-clear" class="omni-clear" type="button" title="清空(Esc)" aria-label="清空输入" hidden><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M7 7l10 10M17 7 7 17"/></svg></button>
       <button id="btn-fetch" type="button">添加</button>
     </div>
@@ -137,6 +137,7 @@
         <button id="btn-reannotate" class="menu-item" type="button">重新标注…</button>
         <button id="btn-print" class="menu-item" type="button">导出 PDF…</button>
         <button id="btn-copy-link" class="menu-item" type="button">复制分享链接</button>
+        <div class="menu-sep" role="separator"></div>
         <button id="btn-remove" class="menu-item danger" type="button">移出书架</button>
       </div>
     </div>
@@ -178,6 +179,6 @@
 
 <div id="status" class="status" role="status" aria-live="polite" hidden><span id="status-text"></span><button id="status-action" class="status-action" type="button" hidden></button></div>
 
-<script type="module" src="/js/main.js?v=105"></script>
+<script type="module" src="/js/main.js?v=106"></script>
 </body>
 </html>

@@ -121,8 +121,8 @@ test.describe('touch reading density', () => {
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(391);
     await page.setViewportSize({ width: 844, height: 390 });
     await page.locator('#btn-print').click();
-    await expect(page.getByRole('button', { name: '下载 PDF', exact: true })).toBeInViewport({ ratio: 1 });
-    await expect(page.getByRole('button', { name: '系统打印', exact: true })).toBeInViewport({ ratio: 1 });
+    await expect(page.getByRole('button', { name: /^下载 PDF/ })).toBeInViewport({ ratio: 1 });
+    await expect(page.getByRole('button', { name: /^系统打印/ })).toBeInViewport({ ratio: 1 });
   });
 
   test('the shelf keeps touch targets and the search box does not zoom on focus', async ({ page }) => {

@@ -124,7 +124,7 @@ test("real A4 download keeps the original script while lazy libraries load and c
   });
   await openExport(page);
   const downloadPromise = page.waitForEvent("download");
-  await page.getByRole("button", { name: "下载 PDF", exact: true }).click();
+  await page.getByRole("button", { name: /^下载 PDF/ }).click();
   await waiting;
   await page.evaluate(() => { location.hash = "beta"; });
   await expect(page.locator("#reader-title")).toHaveText("beta 导出测试");
@@ -153,7 +153,7 @@ test("real mobile download paginates a long script, oversized paragraph and tall
   await openExport(page);
   await page.locator('label').filter({ has: page.locator('input[name="pe-layout"][value="mobile"]') }).click();
   const downloadPromise = page.waitForEvent("download");
-  await page.getByRole("button", { name: "下载 PDF", exact: true }).click();
+  await page.getByRole("button", { name: /^下载 PDF/ }).click();
   const count = await expectRealPdf(await downloadPromise, testInfo, "long-mobile.pdf");
   const captures = await expectWholeLines(page, count);
   expect(captures.length).toBeGreaterThan(1); // bounded canvas per page path
@@ -179,7 +179,7 @@ test("system printing renders the captured script after navigation behind the ex
   await openExport(page);
   await page.evaluate(() => { location.hash = "beta"; });
   await expect(page.locator('body > #main #reader-title')).toHaveText("beta 导出测试");
-  await page.getByRole("button", { name: "系统打印", exact: true }).click();
+  await page.getByRole("button", { name: /^系统打印/ }).click();
   await page.waitForFunction(() => window.__printRequested);
   await expect(page.locator("#pia-print-host #reader")).toContainText("alpha 第 40 句");
   await expect(page.locator("#pia-print-host")).not.toContainText("beta");

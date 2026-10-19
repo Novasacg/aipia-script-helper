@@ -141,7 +141,7 @@ export function openPrintExport(getState) {
         <button class="pia-modal-x" type="button" title="关闭" aria-label="关闭" data-close>✕</button>
       </div>
       <div class="pia-modal-body">
-        <p class="pia-hint pia-hint-top">一键下载图片版 PDF(文字不可选)。需要可选可搜时用下方「系统打印」。</p>
+        <p class="pia-hint pia-hint-top">两种方式:下载图片版(快，文字不可选)/ 系统打印(可另存为 PDF,文字可选可搜)。</p>
         <div class="pia-field">
           <div class="pia-field-label">版式</div>
           <div class="pia-seg" data-seg="layout">
@@ -172,8 +172,8 @@ export function openPrintExport(getState) {
       </div>
       <div class="pia-modal-foot pia-modal-foot-export">
         <button class="pia-btn-ghost" type="button" data-close>取消</button>
-        <button class="pia-btn-ghost" type="button" data-print title="浏览器打印,可选「另存为 PDF」;文字可选可搜">系统打印</button>
-        <button class="pia-btn-go" type="button" data-go>下载 PDF</button>
+        <button class="pia-btn-ghost" type="button" data-print title="浏览器打印,可选「另存为 PDF」;文字可选可搜">系统打印<small>可另存 PDF · 文字可选</small></button>
+        <button class="pia-btn-go" type="button" data-go>下载 PDF<small>图片版 · 文字不可选</small></button>
       </div>
     </div>`;
 

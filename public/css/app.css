@@ -52,7 +52,7 @@
   --accent-ink: #8a431f;
   --accent-soft: #f6ece2;
   --on-accent: #fff; --on-tag: #fff;
-  --perf: #926321; --scene: #386d8c; --sub: #745ba0;
+  --perf: #83581c; --scene: #386d8c; --sub: #745ba0;
   --role-0: #98553e; --role-1: #39678a; --role-2: #37664e; --role-3: #7e4975; --role-4: #79612f;
   --role-5: #39696f; --role-6: #68528f; --role-7: #705933; --role-8: #526b33; --role-9: #805269;
   --info-bg: #e9f0f5;
@@ -95,7 +95,7 @@
   --role-0: #dda187; --role-1: #8fb8dc; --role-2: #91bf9f; --role-3: #d6a0cc; --role-4: #ddbd83;
   --role-5: #8cbdc5; --role-6: #baace0; --role-7: #c9b38e; --role-8: #aac28a; --role-9: #d6a9bc;
   --perf: #cd9a5c;
-  --scene: #74a1c0;
+  --scene: #7eaac8;
   --sub: #a895d6;
   --info-bg: #25323b;
   --info-ink: #8fb6d0;
@@ -507,7 +507,7 @@ body.reader-bold #reader { -webkit-text-stroke: 0.3px currentColor; }
 
 #reader {
   background: var(--surface); border: 1px solid var(--line); border-top: 0; border-radius: 0 0 16px 16px;
-  padding: 18px clamp(18px, 2.6vw, 44px) 40px;
+  padding: 18px clamp(18px, 2.6vw, 44px) var(--reader-pad-b);
   font-size: var(--reader-fs, 14px);
 }
 #reader-header[hidden] + #reader { border-top: 1px solid var(--line); border-radius: 16px; }
@@ -524,11 +524,16 @@ body.reader-bold #reader { -webkit-text-stroke: 0.3px currentColor; }
 /* 我的下一句:贴在正文栏右下角,滚动时一直在手边 */
 .next-mine {
   position: sticky; bottom: calc(16px + env(safe-area-inset-bottom)); z-index: 15;
-  display: flex; align-items: center; gap: 8px; width: max-content; height: 42px; margin: -42px 12px 0 auto; padding: 0 14px 0 12px;
+  display: flex; align-items: center; gap: 8px; width: max-content; height: var(--next-mine-h); margin: calc(-1 * var(--next-mine-h)) 12px 0 auto; padding: 0 14px 0 12px;
   border: 0; border-radius: 999px; background: var(--ink); color: var(--surface);
   font-size: 13px; font-weight: 500; box-shadow: var(--pop-shadow);
 }
 .next-mine[hidden] { display: none; }
+:root { --next-mine-h: 42px; --reader-pad-b: 40px; }
+/* 选了角色才有浮动按钮:正文底部留出按钮高度,滚到底最后一行不被挡(用 has-mine,不随滚动反复切换) */
+@media screen {
+  body.has-mine #reader { padding-bottom: calc(var(--reader-pad-b) + var(--next-mine-h) + 12px + env(safe-area-inset-bottom)); }
+}
 .next-mine:hover { filter: none; background: color-mix(in srgb, var(--ink) 88%, var(--accent)); }
 .next-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dot, var(--accent)); box-shadow: 0 0 0 2px color-mix(in srgb, var(--surface) 40%, transparent); }
 .jump-flash { animation: evidence-flash 1.6s ease-out; }
@@ -636,9 +641,12 @@ body.has-mine .dialogue:not(.mine) + .ann-bar.pinned { display: block; }
 /* 折叠态台词行尾的展开/收起箭头(打印时强制展开,按钮不进纸面) */
 .ann-toggle {
   flex: none; align-self: center; padding: 0 6px; border: none; border-radius: 5px;
-  background: none; color: var(--accent); font-size: 0.75em; line-height: 1.6; cursor: pointer; opacity: 0.75;
+  background: none; color: var(--accent-ink); font-size: 0.75em; line-height: 1.6; cursor: pointer; opacity: 1;
+  position: relative;
 }
-.ann-toggle:hover { background: var(--accent-soft); opacity: 1; filter: none; }
+/* 不改布局，只扩大点击区(约 44×43) */
+.ann-toggle::before { content: ""; position: absolute; inset: -12px -10px; }
+.ann-toggle:hover { background: var(--accent-soft); filter: none; }
 .ann-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
 
@@ -794,7 +802,7 @@ body:not(.analysis-open) #analysis-panel { display: none; }
 .pia-check { display: flex; align-items: center; gap: 8px; font-size: 13.5px; color: var(--ink); padding: 5px 2px; cursor: pointer; }
 .pia-check input[type="checkbox"] { accent-color: var(--accent); flex: none; width: 15px; height: 15px; margin: 0; }
 .pia-check input:disabled { opacity: 0.4; }
-.pia-check input:disabled ~ span { opacity: 0.5; }
+.pia-check input:disabled ~ span:not(.pia-na) { opacity: 0.5; }
 .pia-check .tag { flex: none; }
 .pia-na { font-size: 11px; color: var(--muted); margin-left: auto; }
 .pia-hint { font-size: 12px; color: var(--muted); line-height: 1.65; margin: 10px 0 0; }
@@ -802,6 +810,8 @@ body:not(.analysis-open) #analysis-panel { display: none; }
 .pia-hint-top { margin: 0 0 10px; }
 .pia-modal-foot { flex: none; display: flex; gap: 8px; justify-content: flex-end; padding: 12px 18px; border-top: 1px solid var(--line-2); background: var(--surface-2); flex-wrap: wrap; }
 .pia-modal-foot-export { justify-content: flex-end; }
+.pia-modal-foot-export button small { display: block; font-size: 11px; font-weight: 400; line-height: 1.3; }
+.menu-sep { height: 1px; margin: 5px 6px; background: var(--line-2); }
 .pia-btn-ghost { padding: 8px 16px; font-size: 13px; color: var(--ink-soft); background: var(--surface); border: 1px solid var(--line); border-radius: 9px; cursor: pointer; }
 .pia-btn-ghost:hover { background: var(--surface-3); }
 .pia-btn-go { padding: 8px 20px; font-size: 13px; font-weight: 600; color: var(--on-accent); background: var(--accent); border: none; border-radius: 9px; cursor: pointer; }
@@ -850,11 +860,20 @@ body:not(.analysis-open) #analysis-panel { display: none; }
   #content { display: block; padding: 8px 8px 96px; }
   #reader-header { padding: 16px 16px 12px; border-radius: 14px 14px 0 0; }
   #reader-header h2 { font-size: 20px; }
-  #reader { padding: 16px 14px 32px; border-radius: 0 0 14px 14px; }
+  :root { --reader-pad-b: 32px; }
+  #reader { padding: 16px 14px var(--reader-pad-b); border-radius: 0 0 14px 14px; }
   #reader-header[hidden] + #reader { border-radius: 14px; }
   .roles-row { flex-wrap: nowrap; }
   #role-chips { flex: 1; min-width: 0; flex-wrap: nowrap; overflow-x: auto; margin: -3px; padding: 3px; scrollbar-width: none; }
   #role-chips::-webkit-scrollbar { display: none; }
+  /* 横向滚动的角色 chip:边缘渐隐提示还有更多 */
+  #role-chips { --fade: 28px; scroll-padding-inline: 12px; }
+  #role-chips::after { content: ""; flex: 0 0 12px; }
+  #role-chips.fade-end { -webkit-mask-image: linear-gradient(to right, #000 calc(100% - var(--fade)), transparent); mask-image: linear-gradient(to right, #000 calc(100% - var(--fade)), transparent); }
+  #role-chips.fade-start { -webkit-mask-image: linear-gradient(to right, transparent, #000 var(--fade)); mask-image: linear-gradient(to right, transparent, #000 var(--fade)); }
+  #role-chips.fade-start.fade-end { -webkit-mask-image: linear-gradient(to right, transparent, #000 var(--fade), #000 calc(100% - var(--fade)), transparent); mask-image: linear-gradient(to right, transparent, #000 var(--fade), #000 calc(100% - var(--fade)), transparent); }
+  /* 书架行 × :触屏/窄屏都给足 44px 点击区,图标对比度 ≥3:1 */
+  #script-list li .del { width: 44px; height: 44px; margin-right: 0; opacity: 0.75; color: var(--ink-soft); }
   .role-chip { flex: none; white-space: nowrap; }
   #analysis-panel {
     top: auto; left: 0; width: auto; height: min(88dvh, 760px);
@@ -901,7 +920,8 @@ body:not(.analysis-open) #analysis-panel { display: none; }
   .role-chip { min-height: 44px; border: 7px solid transparent; background-clip: padding-box; padding: 0 11px; }
   .role-chip.mine { border-color: transparent; box-shadow: inset 0 0 0 1.5px currentColor; }
   .status-action { min-height: 36px; }
-  .next-mine { height: 48px; margin-top: -48px; }
+  :root { --next-mine-h: 48px; }
+  .ann-toggle { min-width: 28px; }
 }
 @media screen and (max-height: 560px) {
   #login-gate { padding: 12px; }
