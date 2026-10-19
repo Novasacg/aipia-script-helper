@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
-import { loadConfig, type AppConfig, type OpenAICompatFormat } from "../src/config.ts";
+import { loadConfig, type AppConfig, type OpenAICompatFormat, type OpenAIReasoningEffort } from "../src/config.ts";
 import { createLlmClient } from "../src/core/llm.ts";
 import type { LlmRequest, LlmResult, LlmUsage } from "../src/core/llm-types.ts";
 
@@ -28,13 +28,19 @@ interface FetchCall {
   body: string;
 }
 
-function config(format: OpenAICompatFormat, baseUrl: string, model: string): AppConfig {
+function config(
+  format: OpenAICompatFormat,
+  baseUrl: string,
+  model: string,
+  effort: OpenAIReasoningEffort = "high",
+): AppConfig {
   return loadConfig({
     ANNOTATE_PROVIDER: "openai",
     OPENAI_COMPAT_FORMAT: format,
     OPENAI_COMPAT_BASE_URL: baseUrl,
     OPENAI_COMPAT_API_KEY: "contract-secret",
     ANNOTATE_MODEL: model,
+    OPENAI_REASONING_EFFORT: effort,
   });
 }
 
@@ -156,6 +162,7 @@ test("createLlmClient OpenAI chat：请求与 SSE 完成/截断契约", async (t
   const body = JSON.parse(calls[0]!.body);
   assert.deepEqual(body, {
     model: "chat-model",
+    reasoning_effort: "high",
     max_tokens: 321,
     temperature: 0.25,
     response_format: { type: "json_object" },
@@ -169,7 +176,7 @@ test("createLlmClient OpenAI chat：请求与 SSE 完成/截断契约", async (t
   assert.equal(calls[1]!.body, calls[0]!.body);
 });
 
-test("createLlmClient OpenAI chat：json_object 回退 prompt 后回收 reasoning_content", async (t) => {
+test("createLlmClient 官方 DeepSeek Chat：max 经 json_object 回退不丢失并回收 reasoning_content", async (t) => {
   const expectedText = '{"value":1}';
   const successWire = [
     sseEvent({
@@ -194,8 +201,9 @@ test("createLlmClient OpenAI chat：json_object 回退 prompt 后回收 reasonin
   ]);
   const client = createLlmClient(config(
     "chat",
-    "https://sub2api.piaxi.fun/v1",
-    "deepseek-v4-pro",
+    "https://api.deepseek.com/v1",
+    "deepseek-flash",
+    "max",
   ));
   const deltas: string[] = [];
 
@@ -214,15 +222,14 @@ test("createLlmClient OpenAI chat：json_object 回退 prompt 后回收 reasonin
   assert.equal(result.timing.firstDeltaMs, null);
   assert.equal(calls.length, 2);
   for (const call of calls) {
-    assert.equal(call.url, "https://sub2api.piaxi.fun/v1/chat/completions");
+    assert.equal(call.url, "https://api.deepseek.com/v1/chat/completions");
     assert.equal(call.method, "POST");
     assertJsonHeaders(call.headers);
   }
 
   const invariantBody = {
-    model: "deepseek-v4-pro",
-    service_tier: "fast",
-    reasoning_effort: "high",
+    model: "deepseek-flash",
+    reasoning_effort: "max",
     thinking: { type: "enabled" },
     max_tokens: 321,
     temperature: 0.25,
@@ -240,7 +247,7 @@ test("createLlmClient OpenAI chat：json_object 回退 prompt 后回收 reasonin
   assert.deepEqual(JSON.parse(calls[1]!.body), invariantBody);
 });
 
-test("createLlmClient OpenAI responses：请求与 SSE 完成/截断契约", async (t) => {
+test("createLlmClient DeepSeek Responses：自定义端点 max 请求与 SSE 完成/截断契约", async (t) => {
   const completeWire = [
     sseEvent({ type: "response.output_text.delta", delta: '{"value":' }, "response.output_text.delta"),
     sseEvent({ type: "response.output_text.delta", delta: "1}" }, "response.output_text.delta"),
@@ -266,7 +273,7 @@ test("createLlmClient OpenAI responses：请求与 SSE 完成/截断契约", asy
     sseEvent("[DONE]"),
   ].join("");
   const calls = mockFetch(t, [completeWire, truncatedWire]);
-  const client = createLlmClient(config("responses", "https://responses.example.test/v1", "responses-model"));
+  const client = createLlmClient(config("responses", "https://responses.example.test/v1", "deepseek-v4-pro", "max"));
 
   const deltas: string[] = [];
   const complete = await client.complete(request, (delta) => deltas.push(delta));
@@ -290,7 +297,8 @@ test("createLlmClient OpenAI responses：请求与 SSE 完成/截断契约", asy
   }
   const body = JSON.parse(calls[0]!.body);
   assert.deepEqual(body, {
-    model: "responses-model",
+    model: "deepseek-v4-pro",
+    reasoning: { effort: "max" },
     max_output_tokens: 321,
     store: false,
     stream: true,
@@ -311,86 +319,149 @@ test("createLlmClient OpenAI responses：请求与 SSE 完成/截断契约", asy
   assert.equal(calls[1]!.body, calls[0]!.body);
 });
 
-test("createLlmClient OpenAI responses：json_schema → json_object → prompt 逐级回退", async (t) => {
-  const expectedText = '{"value":1}';
-  const successWire = [
-    sseEvent(
-      { type: "response.output_text.delta", delta: expectedText },
-      "response.output_text.delta",
-    ),
-    sseEvent({
-      type: "response.completed",
-      response: {
-        status: "completed",
-        usage: {
-          input_tokens: 17,
-          output_tokens: 4,
-          input_tokens_details: { cached_tokens: 6 },
+const explicitEffortScenarios = [
+  { name: "官方 DeepSeek", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-flash" },
+  { name: "官方 OpenAI", baseUrl: "https://api.openai.com/v1", model: "gpt-5.5" },
+  { name: "Claude 兼容端点", baseUrl: "https://claude.example.test/v1", model: "claude-opus-4-8" },
+  { name: "自定义模型端点", baseUrl: "https://custom.example.test/v1", model: "private-model" },
+  { name: "GPT 网关", baseUrl: "https://sub2api.piaxi.fun/v1", model: "gpt-5.5" },
+].flatMap((scenario) => (["max", "xhigh"] as const).map((effort) => ({ ...scenario, effort })));
+
+for (const scenario of explicitEffortScenarios) {
+  test(`createLlmClient ${scenario.name} ${scenario.effort} Responses：json_schema → json_object → prompt 回退不降档`, async (t) => {
+    const expectedText = '{"value":1}';
+    const successWire = [
+      sseEvent(
+        { type: "response.output_text.delta", delta: expectedText },
+        "response.output_text.delta",
+      ),
+      sseEvent({
+        type: "response.completed",
+        response: {
+          status: "completed",
+          usage: {
+            input_tokens: 17,
+            output_tokens: 4,
+            input_tokens_details: { cached_tokens: 6 },
+          },
+        },
+      }, "response.completed"),
+    ].join("");
+    const calls = mockResponses(t, [
+      () => new Response("json_schema is not supported", { status: 400 }),
+      () => new Response("json_object is not supported", { status: 422 }),
+      () => chunkedSseResponse(successWire),
+    ]);
+    const client = createLlmClient(config(
+      "responses",
+      scenario.baseUrl,
+      scenario.model,
+      scenario.effort,
+    ));
+    const deltas: string[] = [];
+
+    const result = await client.complete(request, (delta) => deltas.push(delta));
+
+    assert.equal(result.text, expectedText);
+    assert.equal(result.truncated, false);
+    assert.deepEqual(deltas, [expectedText]);
+    assertUsage(result, {
+      inputTokens: 17,
+      outputTokens: 4,
+      cacheReadTokens: 6,
+      cacheWriteTokens: 0,
+    });
+    assert.equal(calls.length, 3);
+    for (const call of calls) {
+      assert.equal(call.url, `${scenario.baseUrl}/responses`);
+      assert.equal(call.method, "POST");
+      assertJsonHeaders(call.headers);
+    }
+
+    const invariantBody = {
+      model: scenario.model,
+      ...(new URL(scenario.baseUrl).host === "sub2api.piaxi.fun" ? { service_tier: "fast" } : {}),
+      reasoning: { effort: scenario.effort },
+      max_output_tokens: 321,
+      store: false,
+      stream: true,
+      input: [
+        { role: "system", content: "system-rule\nreturn-json" },
+        { role: "user", content: "stable-context\n\ncurrent-instruction" },
+      ],
+    };
+    assert.deepEqual(JSON.parse(calls[0]!.body), {
+      ...invariantBody,
+      text: {
+        format: {
+          type: "json_schema",
+          name: "pia_output",
+          strict: true,
+          schema,
         },
       },
-    }, "response.completed"),
-  ].join("");
-  const calls = mockResponses(t, [
-    () => new Response("json_schema is not supported", { status: 400 }),
-    () => new Response("json_object is not supported", { status: 422 }),
-    () => chunkedSseResponse(successWire),
-  ]);
-  const client = createLlmClient(config(
-    "responses",
-    "https://sub2api.piaxi.fun/v1",
-    "gpt-5.5",
-  ));
-  const deltas: string[] = [];
-
-  const result = await client.complete(request, (delta) => deltas.push(delta));
-
-  assert.equal(result.text, expectedText);
-  assert.equal(result.truncated, false);
-  assert.deepEqual(deltas, [expectedText]);
-  assertUsage(result, {
-    inputTokens: 17,
-    outputTokens: 4,
-    cacheReadTokens: 6,
-    cacheWriteTokens: 0,
+    });
+    assert.deepEqual(JSON.parse(calls[1]!.body), {
+      ...invariantBody,
+      text: { format: { type: "json_object" } },
+    });
+    assert.deepEqual(JSON.parse(calls[2]!.body), invariantBody);
   });
-  assert.equal(calls.length, 3);
-  for (const call of calls) {
-    assert.equal(call.url, "https://sub2api.piaxi.fun/v1/responses");
-    assert.equal(call.method, "POST");
-    assertJsonHeaders(call.headers);
+}
+
+for (const scenario of explicitEffortScenarios) {
+  test(`createLlmClient ${scenario.name} ${scenario.effort} Chat：json_object → prompt 回退不降档`, async (t) => {
+    const successWire = sseEvent({
+      choices: [{ delta: { content: '{"value":1}' }, finish_reason: "stop" }],
+    });
+    const calls = mockResponses(t, [
+      () => new Response("response_format is not supported", { status: 400 }),
+      () => chunkedSseResponse(successWire),
+    ]);
+    const client = createLlmClient(config("chat", scenario.baseUrl, scenario.model, scenario.effort));
+
+    const result = await client.complete(request);
+
+    assert.equal(result.text, '{"value":1}');
+    assert.equal(calls.length, 2);
+    const bodies = calls.map((call) => JSON.parse(call.body) as Record<string, unknown>);
+    for (const [index, body] of bodies.entries()) {
+      assert.equal(calls[index]!.url, `${scenario.baseUrl}/chat/completions`);
+      assert.equal(body.model, scenario.model);
+      assert.equal(body.reasoning_effort, scenario.effort);
+      assert.equal("reasoning" in body, false);
+      assert.equal(body.service_tier, new URL(scenario.baseUrl).host === "sub2api.piaxi.fun" ? "fast" : undefined);
+      assert.deepEqual(body.thinking, scenario.model.startsWith("deepseek-") ? { type: "enabled" } : undefined);
+      assert.equal(body.temperature, scenario.model.startsWith("claude-") ? undefined : 0.25);
+    }
+    const { response_format: firstFormat, ...firstBody } = bodies[0]!;
+    assert.deepEqual(firstFormat, { type: "json_object" });
+    assert.deepEqual(bodies[1], firstBody, "格式回退只移除 response_format，不得调整思考档位");
+  });
+}
+
+for (const format of ["chat", "responses"] as const) {
+  for (const effort of ["max", "xhigh"] as const) {
+    test(`createLlmClient ${format}：上游拒绝 ${effort} 时原样报错，不删除参数或降档重试`, async (t) => {
+      const field = format === "chat" ? "reasoning_effort" : "reasoning.effort";
+      const message = `Unsupported ${field}: ${effort}; supported values: low, medium, high`;
+      const calls = mockResponses(t, [() => new Response(message, { status: 400 })]);
+      const client = createLlmClient(config(format, "https://custom.example.test/v1", "private-model", effort));
+
+      await assert.rejects(client.complete(request), (error: unknown) => {
+        assert.ok(error instanceof Error);
+        assert.match(error.message, /LLM HTTP 400/);
+        assert.ok(error.message.includes(message));
+        return true;
+      });
+      assert.equal(calls.length, 1, "不支持所选档位必须停止，不能静默重试其他档位");
+      const body = JSON.parse(calls[0]!.body);
+      assert.equal(format === "chat" ? body.reasoning_effort : body.reasoning.effort, effort);
+    });
   }
+}
 
-  const invariantBody = {
-    model: "gpt-5.5",
-    service_tier: "fast",
-    reasoning: { effort: "high" },
-    max_output_tokens: 321,
-    store: false,
-    stream: true,
-    input: [
-      { role: "system", content: "system-rule\nreturn-json" },
-      { role: "user", content: "stable-context\n\ncurrent-instruction" },
-    ],
-  };
-  assert.deepEqual(JSON.parse(calls[0]!.body), {
-    ...invariantBody,
-    text: {
-      format: {
-        type: "json_schema",
-        name: "pia_output",
-        strict: true,
-        schema,
-      },
-    },
-  });
-  assert.deepEqual(JSON.parse(calls[1]!.body), {
-    ...invariantBody,
-    text: { format: { type: "json_object" } },
-  });
-  assert.deepEqual(JSON.parse(calls[2]!.body), invariantBody);
-});
-
-test("createLlmClient Gemini：请求与 SSE 完成/截断契约", async (t) => {
+test("createLlmClient Gemini：max 配置不泄漏，请求与 SSE 完成/截断契约", async (t) => {
   const completeWire = [
     sseEvent({ candidates: [{ content: { parts: [{ text: '{"value":' }] } }] }),
     sseEvent({ candidates: [{ content: { parts: [{ text: "1}" }] } }] }),
@@ -409,7 +480,7 @@ test("createLlmClient Gemini：请求与 SSE 完成/截断契约", async (t) => 
     sseEvent("[DONE]"),
   ].join("");
   const calls = mockFetch(t, [completeWire, truncatedWire]);
-  const client = createLlmClient(config("gemini", "https://gemini.example.test/v1beta", "gemini-model"));
+  const client = createLlmClient(config("gemini", "https://gemini.example.test/v1beta", "gemini-model", "max"));
 
   const deltas: string[] = [];
   const complete = await client.complete(request, (delta) => deltas.push(delta));
@@ -986,7 +1057,7 @@ test("createLlmClient MiMo Chat：只走 prompt 模式且不发 response_format"
     sseEvent("[DONE]"),
   ].join("");
   const calls = mockFetch(t, [wire]);
-  const client = createLlmClient(config("chat", "https://mimo.example.test/v1", "mimo-v2.5-pro"));
+  const client = createLlmClient(config("chat", "https://mimo.example.test/v1", "mimo-v2.5-pro", "max"));
 
   const result = await client.complete(request);
 
@@ -994,4 +1065,27 @@ test("createLlmClient MiMo Chat：只走 prompt 模式且不发 response_format"
   assert.equal(calls.length, 1);
   const body = JSON.parse(calls[0]!.body) as Record<string, unknown>;
   assert.equal("response_format" in body, false);
+  assert.deepEqual(body.thinking, { type: "enabled" });
+  assert.equal(body.reasoning_effort, "max");
+  assert.equal("reasoning" in body, false);
+});
+
+test("createLlmClient Claude Chat：max 原样发送且不注入 DeepSeek 字段或重新引入 temperature", async (t) => {
+  const wire = [
+    sseEvent({ choices: [{ delta: { content: '{"value":1}' }, finish_reason: null }] }),
+    sseEvent({ choices: [{ delta: {}, finish_reason: "stop" }] }),
+    sseEvent("[DONE]"),
+  ].join("");
+  const calls = mockFetch(t, [wire]);
+  const client = createLlmClient(config("chat", "https://claude.example.test/v1", "claude-opus-4-8", "max"));
+
+  const result = await client.complete(request);
+
+  assert.equal(result.text, '{"value":1}');
+  assert.equal(calls.length, 1);
+  const body = JSON.parse(calls[0]!.body) as Record<string, unknown>;
+  assert.equal(body.reasoning_effort, "max");
+  for (const field of ["reasoning", "thinking", "temperature"]) {
+    assert.equal(field in body, false, `${field} must not be added to Claude Chat`);
+  }
 });

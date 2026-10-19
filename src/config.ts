@@ -1,6 +1,10 @@
 export type LlmProvider = "anthropic" | "openai";
 export type OpenAICompatFormat = "chat" | "responses" | "gemini";
-export type OpenAIReasoningEffort = "low" | "medium" | "high";
+export type OpenAIReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max";
+
+export function isOpenAIReasoningEffort(value: unknown): value is OpenAIReasoningEffort {
+  return value === "low" || value === "medium" || value === "high" || value === "xhigh" || value === "max";
+}
 
 export interface AppConfig {
   /** LLM 协议:anthropic / openai(OpenAI 兼容) */
@@ -25,7 +29,7 @@ export interface AppConfig {
   chunkSize: number;
   /** 全进程 LLM 请求并发上限 */
   llmMaxConcurrency?: number;
-  /** OpenAI Responses / Chat 的 reasoning effort */
+  /** Chat / Responses / Anthropic 的思考强度；Gemini 原生协议沿用供应商默认 */
   openaiReasoningEffort: OpenAIReasoningEffort;
   /** 标注流水线:首组行数、后续组行数、预取并发 */
   annotationStarterChunkSize: number;
@@ -46,7 +50,7 @@ function intOr(value: string | undefined, fallback: number): number {
 }
 
 function reasoningEffortOr(value: string | undefined, fallback: OpenAIReasoningEffort): OpenAIReasoningEffort {
-  return value === "low" || value === "medium" || value === "high" ? value : fallback;
+  return isOpenAIReasoningEffort(value) ? value : fallback;
 }
 
 export function normalizeOpenAICompatBaseUrl(baseUrl: string, format?: OpenAICompatFormat): string {

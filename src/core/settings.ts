@@ -1,4 +1,5 @@
 import {
+  isOpenAIReasoningEffort,
   normalizeOpenAICompatBaseUrl,
   type AppConfig,
   type LlmProvider,
@@ -126,7 +127,7 @@ function normalizeProviderType(value: unknown): LlmProvider {
 }
 
 function normalizeReasoningEffort(value: unknown): OpenAIReasoningEffort | null {
-  return value === "low" || value === "medium" || value === "high" ? value : null;
+  return isOpenAIReasoningEffort(value) ? value : null;
 }
 
 function inferOpenAIFormat(baseUrl: string, value: unknown): OpenAICompatFormat {
@@ -382,7 +383,7 @@ export async function saveAssignments(
 export const isUploadModerationOn = (s: AdminSettings): boolean => s.moderateUploads !== false;
 export const isBookmarkletImportOn = (s: AdminSettings): boolean => s.bookmarkletImportEnabled !== false;
 
-function applyLimits(base: AppConfig, s: AdminSettings): AppConfig {
+export function applyGlobalSettings(base: AppConfig, s: AdminSettings): AppConfig {
   const m: AppConfig = { ...base };
   if (s.defaultDailyLimit !== null) m.dailyAnnotateLimit = s.defaultDailyLimit;
   if (s.uploadLimit !== null) m.dailyUploadLimit = s.uploadLimit;
@@ -438,7 +439,7 @@ export function resolveTaskConfig(
   settings: AdminSettings,
   task: LlmTask,
 ): AppConfig {
-  const withLimits = applyLimits(base, settings);
+  const withLimits = applyGlobalSettings(base, settings);
   const preset = resolvePreset(settings, task);
   return preset ? presetToConfig(withLimits, preset) : withLimits;
 }

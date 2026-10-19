@@ -105,6 +105,39 @@ test("quota fields accept 不限 and keep blank as the default", async ({ page }
     .toMatchObject({ defaultDailyLimit: 0, analysisLimit: null });
 });
 
+test("xhigh and max reasoning are provider-neutral and can be saved, reloaded, and reset", async ({ page }) => {
+  const { writes } = await mockAdmin(page);
+  const openTuning = async () => {
+    await page.locator('.nav-item[data-tab="presets"]').click();
+    await page.locator("#ai-view-tuning").click();
+  };
+  await openTuning();
+  await expect(page.locator('#s-reasoning option[value="max"]')).toHaveText("max");
+  await expect(page.locator('#s-reasoning option[value="xhigh"]')).toHaveText("xhigh");
+  await expect(page.locator("#s-reasoning")).not.toContainText("DeepSeek");
+  await expect(page.locator("#tuning-settings")).toContainText("应用不自动降档");
+  await expect(page.locator("#tuning-settings")).toContainText("接受不代表该档位实际生效");
+  await expect(page.locator("#tuning-settings")).toContainText("Gemini 原生协议暂未接入此设置,使用供应商默认");
+  for (const effort of ["xhigh", "max"]) {
+    await page.locator("#s-reasoning").selectOption(effort);
+    await page.locator("#btn-save-tuning").click();
+    await expect(page.locator("#admin-status")).toHaveText("标注参数已保存");
+    expect(writes.filter((write) => write.path === "/api/admin/settings").at(-1)?.body)
+      .toMatchObject({ openaiReasoningEffort: effort });
+    await page.reload();
+    await openTuning();
+    await expect(page.locator("#s-reasoning")).toHaveValue(effort);
+  }
+  await page.locator("#s-reasoning").selectOption("");
+  await page.locator("#btn-save-tuning").click();
+  await expect(page.locator("#admin-status")).toHaveText("标注参数已保存");
+  expect(writes.filter((write) => write.path === "/api/admin/settings").at(-1)?.body)
+    .toMatchObject({ openaiReasoningEffort: null });
+  await page.reload();
+  await openTuning();
+  await expect(page.locator("#s-reasoning")).toHaveValue("");
+});
+
 test("negative and fractional quotas never submit from global or user controls", async ({ page }) => {
   const { writes } = await mockAdmin(page);
   await page.locator('.nav-item[data-tab="settings"]').click();

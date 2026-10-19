@@ -1,4 +1,5 @@
 import {
+  isOpenAIReasoningEffort,
   normalizeOpenAICompatBaseUrl,
   type AppConfig,
   type LlmProvider,
@@ -7,6 +8,7 @@ import {
 import type { KVStore } from "../storage/types.ts";
 import type { ProbeInput } from "./llm-probe.ts";
 import {
+  applyGlobalSettings,
   getSettings,
   LLM_TASKS,
   presetToConfig,
@@ -106,8 +108,9 @@ export async function patchGlobalSettings(store: KVStore, input: Record<string, 
   if ("chunkSize" in input) patch.chunkSize = parseAdminInteger(input.chunkSize, "每次请求台词行数", 1);
   if ("openaiReasoningEffort" in input) {
     const effort = input.openaiReasoningEffort;
-    patch.openaiReasoningEffort =
-      effort === "low" || effort === "medium" || effort === "high" ? effort : null;
+    if (effort === null || effort === "") patch.openaiReasoningEffort = null;
+    else if (isOpenAIReasoningEffort(effort)) patch.openaiReasoningEffort = effort;
+    else throw new AdminSettingsInputError("思考强度必须为 low、medium、high、xhigh 或 max");
   }
   if ("annotationStarterChunkSize" in input) {
     patch.annotationStarterChunkSize = parseAdminInteger(input.annotationStarterChunkSize, "首组标注行数", 1);
@@ -295,7 +298,7 @@ export async function resolvePresetProbeConfig(
   if (!provider.apiKey) return { ok: false, message: "该供应商未配置 API Key", status: 200 };
   return {
     ok: true,
-    config: presetToConfig(base, {
+    config: presetToConfig(applyGlobalSettings(base, settings), {
       ...preset,
       providerName: provider.name,
       provider: provider.provider,

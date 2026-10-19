@@ -9,6 +9,7 @@ import {
   parseAnalysisOutput,
 } from "../src/core/analyzer.ts";
 import type { LlmClient, LlmResult } from "../src/core/llm-types.ts";
+import { annotationConfigFingerprint } from "../src/core/annotator.ts";
 import {
   ANALYSIS_JSON_NOTE,
   ANALYSIS_JSON_SCHEMA,
@@ -148,6 +149,50 @@ test("分析提示词与配置指纹使用单一版本", () => {
   assert.equal(fingerprint, analysisConfigFingerprint({ ...base }));
   assert.notEqual(fingerprint, analysisConfigFingerprint({ ...base, model: "another-model" }));
   assert.notEqual(fingerprint, analysisConfigFingerprint({ ...base, openaiReasoningEffort: "low" }));
+});
+
+test("DeepSeek 标注与分析缓存隔离 max，并淘汰旧版未发送档位的 low 缓存", () => {
+  const base = loadConfig({
+    ANNOTATE_PROVIDER: "openai",
+    ANNOTATE_MODEL: "deepseek-flash",
+    OPENAI_COMPAT_BASE_URL: "https://api.deepseek.com",
+  });
+  for (const fingerprint of [annotationConfigFingerprint, analysisConfigFingerprint]) {
+    for (const openaiCompatFormat of ["chat", "responses"] as const) {
+      const config = { ...base, openaiCompatFormat };
+      const high = fingerprint(config);
+      const max = fingerprint({ ...config, openaiReasoningEffort: "max" });
+      const low = fingerprint({ ...config, openaiReasoningEffort: "low" });
+      assert.match(high, /\|reasoning:high\|pipeline:/, "保留原有 high 缓存身份");
+      assert.match(max, /\|reasoning:max\|pipeline:/);
+      assert.notEqual(high, max);
+      assert.notEqual(low, high.replace("reasoning:high|", "reasoning:low|"));
+      assert.notEqual(fingerprint({ ...config, openaiReasoningEffort: "medium" }),
+        high.replace("reasoning:high|", "reasoning:medium|"));
+      assert.notEqual(fingerprint({ ...config, model: "gpt-5.5", openaiReasoningEffort: "low" }),
+        high.replace("deepseek-flash", "gpt-5.5").replace("reasoning:high|", "reasoning:low|"));
+    }
+  }
+});
+
+test("思考档位修正后隔离原来被忽略或降档的 Claude/OpenAI 缓存", () => {
+  const base = loadConfig({
+    ANNOTATE_PROVIDER: "openai", ANNOTATE_MODEL: "claude-haiku-5-5",
+    OPENAI_COMPAT_FORMAT: "responses", OPENAI_COMPAT_BASE_URL: "https://cpa.piaxi.fun/v1",
+    OPENAI_REASONING_EFFORT: "max",
+  });
+  for (const fingerprint of [annotationConfigFingerprint, analysisConfigFingerprint]) {
+    const max = fingerprint(base);
+    assert.match(max, /\|reasoning:effort-v2:max\|/);
+    assert.notEqual(max, fingerprint({ ...base, openaiReasoningEffort: "high" }));
+    assert.notEqual(max, fingerprint({ ...base, openaiReasoningEffort: "xhigh" }));
+    assert.notEqual(max, max.replace("effort-v2:max", "max"));
+    const native = { ...base, provider: "anthropic" as const };
+    assert.match(fingerprint(native), /reasoning:adaptive:effort-v2:max/);
+    assert.notEqual(fingerprint(native), fingerprint({ ...native, openaiReasoningEffort: "high" }));
+    assert.match(fingerprint({ ...base, model: "gpt-6-astra", openaiCompatBaseUrl: "https://sub2api.piaxi.fun/v1" }),
+      /\|reasoning:effort-v2:max\|/);
+  }
 });
 
 test("分析格式偶发不合规时自动补一次，且两次 usage 都计入结果", async () => {

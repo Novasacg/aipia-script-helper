@@ -60,7 +60,7 @@ npm run dev            # http://localhost:4173
 | `DAILY_UPLOAD_LIMIT` | 默认每日上传导入上限(每用户);0=不限;管理后台可覆盖 |
 | `CHUNK_SIZE` | 每次 LLM 请求标注的台词行数,默认 40;管理后台可覆盖 |
 | `LLM_MAX_CONCURRENCY` | 全进程 LLM 任务并发上限,默认 6;标注、分析和上传共用同一 FIFO 队列 |
-| `OPENAI_REASONING_EFFORT` | OpenAI Responses 路线的思考强度 `low`/`medium`/`high`,默认 `high`;后台可改 |
+| `OPENAI_REASONING_EFFORT` | 思考强度 `low`/`medium`/`high`/`xhigh`/`max`,默认 `high`;后台可改,所有任务与模型试调用共用。所选值按协议发送,应用不自动降档:Chat 使用 `reasoning_effort`,Responses 使用 `reasoning.effort`,Anthropic 使用 `output_config.effort` 并保留 `thinking:{type:"adaptive"}`。支持的档位及服务端映射由模型和供应商决定;试调用仅检查接口是否接受,不证明档位实际生效。Gemini 原生协议暂未接入此设置,使用供应商默认 |
 
 ## 成本与速度
 

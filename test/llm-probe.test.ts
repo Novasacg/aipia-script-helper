@@ -34,14 +34,14 @@ test("sub2api 中转:使用 Responses API,启用 fast 服务档位和高度思�
     service_tier: "fast",
     reasoning: { effort: "high" },
   });
-  assert.deepEqual(openAIResponsesOptions("https://api.deepseek.com/v1"), {});
+  assert.deepEqual(openAIResponsesOptions("https://api.deepseek.com/v1"), { reasoning: { effort: "high" } });
 
   // 若将来临时退回 chat completions,仍保持同一档位语义。
   assert.deepEqual(openAIProviderOptions("https://sub2api.piaxi.fun/v1"), {
     service_tier: "fast",
     reasoning_effort: "high",
   });
-  assert.deepEqual(openAIProviderOptions("https://api.deepseek.com/v1"), {});
+  assert.deepEqual(openAIProviderOptions("https://api.deepseek.com/v1"), { reasoning_effort: "high" });
 });
 
 test("openai 格式:环境变量可指定,未指定时 sub2api 自动推断 responses", () => {

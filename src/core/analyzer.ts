@@ -2,6 +2,7 @@ import { z } from "zod";
 import type { AppConfig } from "../config.ts";
 import type { AnalysisDoc, ScriptDoc } from "../types.ts";
 import { createLlmClient } from "./llm.ts";
+import { llmReasoningFingerprint } from "./llm-compat.ts";
 import type { LlmClient, LlmRequest, LlmResult, LlmUsage } from "./llm-types.ts";
 import { isRetryableLlmReadError, throwIfAborted } from "./llm-stream.ts";
 import {
@@ -36,7 +37,7 @@ export const ANALYSIS_PIPELINE_VERSION = 7;
 export function analysisConfigFingerprint(config: AppConfig): string {
   const baseUrl = config.provider === "openai" ? config.openaiCompatBaseUrl : config.anthropicBaseUrl;
   const format = config.provider === "openai" ? config.openaiCompatFormat : "";
-  const reasoning = config.provider === "openai" ? config.openaiReasoningEffort : "adaptive";
+  const reasoning = llmReasoningFingerprint(config);
   return `${config.provider}|${format}|${baseUrl}|${config.model}|reasoning:${reasoning}|pipeline:${ANALYSIS_PIPELINE_VERSION}`;
 }
 

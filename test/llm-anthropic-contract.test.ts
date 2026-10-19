@@ -174,6 +174,7 @@ function assertRequestContract(call: FetchCall): void {
     max_tokens: 321,
     thinking: { type: "adaptive" },
     output_config: {
+      effort: "high",
       format: { type: "json_schema", schema },
     },
     system: [{

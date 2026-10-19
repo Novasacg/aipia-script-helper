@@ -23,6 +23,7 @@ export function createAnthropicClient(config: AppConfig): LlmClient {
           max_tokens: req.maxOutputTokens ?? 32_000,
           thinking: { type: "adaptive" },
           output_config: {
+            effort: config.openaiReasoningEffort,
             format: { type: "json_schema", schema: req.schema },
           },
           system: [{ type: "text", text: req.system, cache_control: { type: "ephemeral" } }],

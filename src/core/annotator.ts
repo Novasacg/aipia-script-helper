@@ -2,6 +2,7 @@ import { z } from "zod";
 import type { AppConfig } from "../config.ts";
 import type { AnnotationDoc, AnnotationItem, ScriptDoc } from "../types.ts";
 import { createLlmClient } from "./llm.ts";
+import { llmReasoningFingerprint } from "./llm-compat.ts";
 import type { LlmClient, LlmUsage } from "./llm-types.ts";
 import {
   ANNOTATION_JSON_SCHEMA,
@@ -80,7 +81,7 @@ export class AnnotationCheckpointSchedule {
 export function annotationConfigFingerprint(config: AppConfig): string {
   const baseUrl = config.provider === "openai" ? config.openaiCompatBaseUrl : config.anthropicBaseUrl;
   const format = config.provider === "openai" ? config.openaiCompatFormat : "";
-  const reasoning = config.provider === "openai" ? config.openaiReasoningEffort : "adaptive";
+  const reasoning = llmReasoningFingerprint(config);
   return `${config.provider}|${format}|${baseUrl}|${config.model}|reasoning:${reasoning}|pipeline:${ANNOTATION_PIPELINE_VERSION}`;
 }
 

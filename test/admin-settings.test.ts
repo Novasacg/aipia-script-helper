@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { createApp } from "../src/app.ts";
-import { loadConfig, type AppConfig } from "../src/config.ts";
-import { resolveProviderProbeInput } from "../src/core/admin-settings.ts";
-import { getSettings } from "../src/core/settings.ts";
+import { isOpenAIReasoningEffort, loadConfig, type AppConfig } from "../src/config.ts";
+import { resolvePresetProbeConfig, resolveProviderProbeInput } from "../src/core/admin-settings.ts";
+import { configForTask, getSettings, LLM_TASKS } from "../src/core/settings.ts";
 import { putJson, type KVStore } from "../src/storage/types.ts";
 
 class MemoryStore implements KVStore {
@@ -84,6 +84,75 @@ async function seedAdmin(store: KVStore): Promise<void> {
     expiresAt: "2999-01-01T00:00:00.000Z",
   });
 }
+
+test("reasoning effort:环境变量支持 xhigh 和 max，未知值保持安全默认", () => {
+  for (const effort of ["low", "medium", "high", "xhigh", "max"]) {
+    assert.equal(isOpenAIReasoningEffort(effort), true);
+    assert.equal(loadConfig({ OPENAI_REASONING_EFFORT: effort }).openaiReasoningEffort, effort);
+  }
+  for (const value of [undefined, null, "", "maximum", "MAX", 1, {}, ["max"]]) {
+    assert.equal(isOpenAIReasoningEffort(value), false);
+  }
+  assert.equal(loadConfig({ OPENAI_REASONING_EFFORT: "maximum" }).openaiReasoningEffort, "high");
+});
+
+test("admin settings:xhigh 和 max 保存重读后用于四类任务和模型测试，空值恢复服务器默认", async () => {
+  const store = new MemoryStore();
+  await seedAdmin(store);
+  await putJson(store, "config:settings", {
+    providers: [{
+      id: "vendor", name: "测试供应商", provider: "openai", baseUrl: "https://vendor.example/v1",
+      apiKey: "test-only", openaiFormat: "chat",
+    }],
+    presets: [{ id: "model", name: "测试模型", providerId: "vendor", model: "test-model" }],
+    defaultPreset: "model",
+  });
+  const base = config();
+  const app = createApp({ store, config: base });
+  const patch = (openaiReasoningEffort: unknown) => app.request("/api/admin/settings", {
+    method: "PUT", headers: ADMIN_HEADERS, body: JSON.stringify({ openaiReasoningEffort }),
+  });
+  for (const { effort, reset } of ["xhigh", "max"].flatMap((effort) => [null, ""].map((reset) => ({ effort, reset })))) {
+    assert.equal((await patch(effort)).status, 200);
+    assert.equal((await getSettings(store)).openaiReasoningEffort, effort);
+    const view = await app.request("/api/admin/settings", { headers: ADMIN_HEADERS });
+    assert.equal((await view.json() as { openaiReasoningEffort: unknown }).openaiReasoningEffort, effort);
+    const probe = await resolvePresetProbeConfig(store, base, { id: "model" });
+    assert.equal(probe.ok, true);
+    assert.equal(probe.config.openaiReasoningEffort, effort);
+    assert.equal(probe.config.model, "test-model");
+    for (const task of LLM_TASKS) {
+      assert.deepEqual(await configForTask(store, base, task), probe.config, `${task} 应与模型测试使用相同配置`);
+    }
+    assert.equal(base.openaiReasoningEffort, "high", "解析不得修改环境配置对象");
+    assert.equal((await patch(reset)).status, 200);
+    assert.equal((await getSettings(store)).openaiReasoningEffort, null);
+    const resetProbe = await resolvePresetProbeConfig(store, base, { id: "model" });
+    assert.equal(resetProbe.ok, true);
+    assert.equal(resetProbe.config.openaiReasoningEffort, "high");
+    for (const task of LLM_TASKS) {
+      assert.equal((await configForTask(store, base, task)).openaiReasoningEffort, "high");
+    }
+  }
+});
+
+test("admin settings:非法思考档位返回 400，保留此前设置", async () => {
+  const store = new MemoryStore();
+  await seedAdmin(store);
+  await putJson(store, "config:settings", { openaiReasoningEffort: "max" });
+  const app = createApp({ store, config: config() });
+  for (const value of ["maximum", "MAX", " ", 1, false, {}, ["max"]]) {
+    const response = await app.request("/api/admin/settings", {
+      method: "PUT", headers: ADMIN_HEADERS,
+      body: JSON.stringify({ openaiReasoningEffort: value, chunkSize: 99 }),
+    });
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: "思考强度必须为 low、medium、high、xhigh 或 max" });
+    const settings = await getSettings(store);
+    assert.equal(settings.openaiReasoningEffort, "max");
+    assert.equal(settings.chunkSize, null, "无效请求不得局部落库");
+  }
+});
 
 test("admin settings:GET 返回精确公开 DTO 且不泄露原始 API Key", async () => {
   const store = new MemoryStore();
