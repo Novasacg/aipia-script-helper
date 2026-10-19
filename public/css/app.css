@@ -742,6 +742,18 @@ body.has-mine .dialogue:not(.mine) + .ann-bar.pinned { display: block; }
 .dialogue.ann-foldable:focus:not(:focus-visible):not(.jump-flash) { outline: none; }
 .dialogue.ann-foldable:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
+/* 窄屏:不再留左侧角色名列(那一列在名字下面全是空白)。台词上方单独一行小号角色名，台词和标注都从左边起 */
+@media screen and (max-width: 640px) {
+  #reader .dialogue { display: block; padding-top: 5px; padding-bottom: 5px; }
+  #reader .dialogue .role { display: block; min-width: 0; font-size: 0.8em; line-height: 1.5; letter-spacing: 0.04em; margin-bottom: 1px; }
+  #reader .dialogue .text { display: block; }
+  #reader .dialogue.mine { padding-top: 7px; padding-bottom: 8px; }
+  #reader .ann-bar { margin-left: 2px; padding-left: 10px; }
+  /* 人物介绍:名字放在介绍开头，随文字一起换行 */
+  #reader .cast { display: block; }
+  #reader .cast-name { display: inline; min-width: 0; margin-right: 0.6em; }
+}
+
 /* ── 剧本分析:宽屏右侧栏(可收起),窄屏从右侧/底部弹出 ── */
 #analysis-panel {
   flex: none; width: clamp(280px, 22vw, 330px);
