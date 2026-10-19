@@ -1,5 +1,12 @@
 const ARTICLE_HOSTS = new Set(["www.aipiaxi.com", "aipiaxi.com", "m.aipiaxi.com"]);
-const AIPIAXI_API_AUTH_KEY = "REDACTED";
+/**
+ * 爱Pia戏详情接口的 auth-key:从环境变量 AIPIAXI_API_AUTH_KEY 注入(见 createApp / 回填命令),
+ * 代码里不再保存。未配置时请求不带该头,上游会拒绝,抓取报错。
+ */
+let aipiaxiAuthKey = "";
+export function setAipiaxiAuthKey(key: string): void {
+  aipiaxiAuthKey = key.trim();
+}
 export const MAX_PUBLIC_FETCH_BYTES = 8 * 1024 * 1024;
 
 export class PublicFetchError extends Error {
@@ -154,7 +161,7 @@ export async function fetchArticleDetail(
           "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
         accept: "application/json, text/plain, */*",
         "accept-language": "zh-CN,zh;q=0.9",
-        "auth-key": AIPIAXI_API_AUTH_KEY,
+        ...(aipiaxiAuthKey ? { "auth-key": aipiaxiAuthKey } : {}),
         referer: articleUrl(id),
       },
       // auth-key 不能跟随跨源重定向发往非预期主机。

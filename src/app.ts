@@ -1,4 +1,6 @@
 import { Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
+import { setAipiaxiAuthKey } from "./core/fetcher.ts";
 import { authenticate } from "./core/users.ts";
 import { bearerToken } from "./http/auth-token.ts";
 import type { AppDeps, AppEnv } from "./http/context.ts";
@@ -16,11 +18,24 @@ import { adminTagRoutes, scriptTagRoutes, tagRoutes } from "./routes/tags.ts";
 export type { AppDeps, AppEnv } from "./http/context.ts";
 
 export const APP_VERSION = "0.2.0";
+export const API_JSON_BODY_LIMIT = 1024 * 1024;
 
 /** 平台无关的应用工厂:Node 与 Cloudflare Workers 入口各自注入 store/config */
 export function createApp(deps: AppDeps): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
   const { store, config } = deps;
+  setAipiaxiAuthKey(config.aipiaxiAuthKey);
+
+  // 请求体上限:普通 JSON 接口 1MB;文件导入、书签导入各自在路由里设更大的上限。
+  const jsonLimit = bodyLimit({
+    maxSize: API_JSON_BODY_LIMIT,
+    onError: (c) => c.json({ error: "请求体过大", code: "payload_too_large" }, 413),
+  });
+  app.use("/api/*", async (c, next) => {
+    const path = c.req.path;
+    if (path === "/api/import" || path === "/api/import-file") return next();
+    return jsonLimit(c, next);
+  });
 
   // 鉴权:账号密码登录获得会话令牌,后续请求走 Bearer;管理接口额外要求管理员身份。
   // 例外:/api/login(登录本身)、/api/health、/api/import(token 在 body,路由自检)。

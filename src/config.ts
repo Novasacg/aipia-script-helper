@@ -19,6 +19,8 @@ export interface AppConfig {
   model: string;
   /** 共享口令;空字符串 = 关闭共享口令登录 */
   accessToken: string;
+  /** 爱Pia戏详情接口 auth-key(AIPIAXI_API_AUTH_KEY);只在服务端环境变量里配置 */
+  aipiaxiAuthKey: string;
   /** 每日标注任务上限;0 = 不限 */
   dailyAnnotateLimit: number;
   /** 每日文件导入上限;0 = 不限 */
@@ -111,6 +113,7 @@ export function loadConfig(env: Record<string, string | undefined>): AppConfig {
     openaiCompatFormat,
     model: env.ANNOTATE_MODEL || "claude-opus-4-8",
     accessToken: env.ACCESS_TOKEN ?? "",
+    aipiaxiAuthKey: env.AIPIAXI_API_AUTH_KEY ?? "",
     dailyAnnotateLimit: intOr(env.DAILY_ANNOTATE_LIMIT, 10),
     dailyUploadLimit: intOr(env.DAILY_UPLOAD_LIMIT, 5),
     dailyAnalysisLimit: intOr(env.DAILY_ANALYSIS_LIMIT, 10),

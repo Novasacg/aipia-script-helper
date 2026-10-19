@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { modelRateLimiter } from "../http/rate-limit.ts";
 import { streamSSE, type SSEStreamingApi } from "hono/streaming";
 import type { AppDeps, AppEnv } from "../http/context.ts";
 import { activeLlmKey, type AppConfig } from "../config.ts";
@@ -307,6 +308,7 @@ export function annotateRoutes(deps: AppDeps): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
   const { store } = deps;
   const jobs = new AnnotationJobRegistry();
+  const limiter = modelRateLimiter("annotate");
 
   app.get("/:id", async (c) => {
     const target = await resolveAnnotationTarget(deps, c.req.param("id"));
@@ -352,7 +354,7 @@ export function annotateRoutes(deps: AppDeps): Hono<AppEnv> {
     return c.json({ ok: true });
   });
 
-  app.post("/:id", async (c) => {
+  app.post("/:id", limiter, async (c) => {
     const target = await resolveAnnotationTarget(deps, c.req.param("id"));
     if (!target) return c.json({ error: "未找到该剧本" }, 404);
     const body = await c.req.json().catch(() => ({}));

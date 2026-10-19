@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { modelRateLimiter } from "../http/rate-limit.ts";
 import type { AppDeps, AppEnv } from "../http/context.ts";
 import { activeLlmKey } from "../config.ts";
 import {
@@ -56,6 +57,7 @@ function withAiStyle<T extends object>(view: T, style: AiStyleDoc | null): T & {
 export function analysisRoutes(deps: AppDeps): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
   const { store, config } = deps;
+  const limiter = modelRateLimiter("analysis");
   const inflight = new Map<string, AnalysisFlight<AnalysisDoc & { aiStyle?: AiStyleDoc }>>();
   const styleInflight = new Map<string, AnalysisFlight<AiStyleDoc>>();
 
@@ -73,7 +75,7 @@ export function analysisRoutes(deps: AppDeps): Hono<AppEnv> {
   });
 
   /** 单独生成/读取 AI 写作判断:旧分析缓存保持有效,需要时再补算这一项。 */
-  app.post("/:id/ai-style", async (c) => {
+  app.post("/:id/ai-style", limiter, async (c) => {
     const doc = await loadScript(store, c.req.param("id"));
     if (!doc) return c.json({ error: "未找到该剧本" }, 404);
     const body = await c.req.json().catch(() => ({}));
@@ -123,7 +125,7 @@ export function analysisRoutes(deps: AppDeps): Hono<AppEnv> {
     }
   });
 
-  app.post("/:id", async (c) => {
+  app.post("/:id", limiter, async (c) => {
     const doc = await loadScript(store, c.req.param("id"));
     if (!doc) return c.json({ error: "未找到该剧本" }, 404);
     const body = await c.req.json().catch(() => ({}));

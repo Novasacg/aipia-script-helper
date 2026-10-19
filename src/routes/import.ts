@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import { cors } from "hono/cors";
 import type { AppDeps } from "../http/context.ts";
 import { logEvent } from "../core/audit.ts";
@@ -30,7 +31,13 @@ export function importRoutes(deps: AppDeps): Hono {
     }),
   );
 
-  app.post("/", async (c) => {
+  // content-length 可被分块传输绕过;bodyLimit 按实际读取字节截断。
+  const importBodyLimit = bodyLimit({
+    maxSize: MAX_HTML_BYTES + 64 * 1024,
+    onError: (c) => c.json({ error: "页面过大,无法导入" }, 413),
+  });
+
+  app.post("/", importBodyLimit, async (c) => {
     const origin = c.req.header("origin") ?? "-";
     const contentLength = Number(c.req.header("content-length") ?? 0);
     const log = (msg: string) => console.log(`[import] origin=${origin} len=${contentLength} ${msg}`);

@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { modelRateLimiter } from "../http/rate-limit.ts";
 import { bodyLimit } from "hono/body-limit";
 import { streamSSE } from "hono/streaming";
 import type { AppDeps, AppEnv } from "../http/context.ts";
@@ -38,7 +39,7 @@ export function uploadRoutes(deps: AppDeps): Hono<AppEnv> {
     onError: (c) => c.json({ error: "文件过大(上限 20MB)" }, 413),
   }));
 
-  app.post("/", async (c) => {
+  app.post("/", modelRateLimiter("upload"), async (c) => {
     let form: Awaited<ReturnType<typeof c.req.parseBody>>;
     try {
       form = await c.req.parseBody();
