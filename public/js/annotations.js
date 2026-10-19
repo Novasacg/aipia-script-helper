@@ -22,50 +22,83 @@ function isFoldedByMode(lineEl) {
     (document.body.classList.contains("has-mine") && !lineEl.classList.contains("mine"));
 }
 
-function ensureAnnotationToggle(lineEl, bar) {
-  let toggle = lineEl.querySelector(":scope > .ann-toggle");
-  if (!toggle) {
-    toggle = document.createElement("button");
-    toggle.type = "button";
-    toggle.className = "ann-toggle";
-    lineEl.append(toggle);
-  }
+const INTERACTIVE = "a[href], button, input, select, textarea, summary, label, [contenteditable='true']";
 
-  toggle.setAttribute("aria-controls", ensureBarId(bar));
-  // Assigning onclick replaces the previous handler when applyAnnotations runs again.
-  toggle.onclick = (event) => {
-    event.stopPropagation();
-    const activeBar = getAnnotationBar(lineEl);
-    if (!activeBar || !isFoldedByMode(lineEl)) return;
-    activeBar.classList.toggle("pinned");
-    syncAnnotationToggles(lineEl);
+/** 用户正在这句里选文字(拖选、双击选词)时不切换折叠 */
+function selectingInside(lineEl, event) {
+  if (event.detail > 1) return true;
+  const sel = window.getSelection?.();
+  if (!sel || sel.isCollapsed || !sel.toString().trim()) return false;
+  for (let i = 0; i < sel.rangeCount; i++) {
+    if (sel.getRangeAt(i).intersectsNode(lineEl)) return true;
+  }
+  return false;
+}
+
+function toggleLine(lineEl) {
+  const bar = getAnnotationBar(lineEl);
+  if (!bar || !lineEl.classList.contains("has-ann") || !isFoldedByMode(lineEl)) return;
+  bar.classList.toggle("pinned");
+  syncAnnotationToggle(lineEl);
+}
+
+/**
+ * 折叠态下整句台词就是展开/收起开关(不再单独放箭头按钮):
+ * 点一下展开这句的标注，再点收起;键盘 Tab 聚焦后 Enter/空格切换。
+ * 只在折叠态生效;展开态时台词行恢复为普通文本。
+ */
+function ensureLineToggle(lineEl, bar) {
+  lineEl.querySelector(":scope > .ann-toggle")?.remove(); // 旧版行尾按钮
+  ensureBarId(bar);
+  // 赋值 onclick/onkeydown 会替换旧处理器,applyAnnotations 重复调用也只有一份
+  lineEl.onclick = (event) => {
+    if (lineEl.dataset.annFold !== "true") return;
+    const inner = event.target instanceof Element ? event.target.closest(INTERACTIVE) : null;
+    if (inner && lineEl.contains(inner)) return;
+    if (selectingInside(lineEl, event)) return;
+    toggleLine(lineEl);
   };
-  return toggle;
+  lineEl.onkeydown = (event) => {
+    if (lineEl.dataset.annFold !== "true" || event.target !== lineEl) return;
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      toggleLine(lineEl);
+    }
+  };
+}
+
+const FOLD_ATTRS = ["role", "tabindex", "aria-expanded", "aria-controls", "aria-description", "title"];
+
+/** 清掉折叠开关留在台词行上的属性(展开态、重新标注前用) */
+export function clearLineToggle(lineEl) {
+  for (const name of FOLD_ATTRS) lineEl.removeAttribute(name);
+  delete lineEl.dataset.annFold;
+  lineEl.classList.remove("ann-foldable", "ann-open");
 }
 
 function syncAnnotationToggle(lineEl) {
-  const toggle = lineEl.querySelector(":scope > .ann-toggle");
-  if (!toggle) return;
+  lineEl.querySelector(":scope > .ann-toggle")?.remove();
   const bar = getAnnotationBar(lineEl);
   const available = lineEl.classList.contains("has-ann") && Boolean(bar);
-  const foldedByMode = available && isFoldedByMode(lineEl);
-  const expanded = available && (!foldedByMode || bar.classList.contains("pinned"));
-
-  toggle.hidden = !foldedByMode;
-  toggle.setAttribute("aria-expanded", String(expanded));
-  toggle.textContent = expanded ? "▾" : "▸";
-
-  if (bar) toggle.setAttribute("aria-controls", ensureBarId(bar));
-  else toggle.removeAttribute("aria-controls");
-
-  const role = lineEl.dataset.role?.trim();
-  const target = role ? `「${role}」的台词标注` : "这句台词的标注";
-  const label = `${expanded ? "收起" : "展开"}${target}`;
-  toggle.setAttribute("aria-label", label);
-  toggle.title = label;
+  if (!available || !isFoldedByMode(lineEl)) {
+    clearLineToggle(lineEl);
+    return;
+  }
+  const expanded = bar.classList.contains("pinned");
+  lineEl.dataset.annFold = "true";
+  lineEl.classList.add("ann-foldable");
+  lineEl.classList.toggle("ann-open", expanded);
+  lineEl.setAttribute("role", "button");
+  lineEl.tabIndex = 0;
+  lineEl.setAttribute("aria-expanded", String(expanded));
+  lineEl.setAttribute("aria-controls", ensureBarId(bar));
+  const hint = expanded ? "点击收起这句的标注" : "点击展开这句的标注";
+  lineEl.setAttribute("aria-description", hint);
+  lineEl.title = hint;
 }
 
-/** 按全局折叠、我的角色和单行 pinned 状态同步标注按钮。 */
+/** 按全局折叠、我的角色和单行 pinned 状态同步台词行的折叠开关。 */
 export function syncAnnotationToggles(root = document) {
   if (root instanceof Element && root.classList.contains("dialogue")) {
     syncAnnotationToggle(root);
@@ -84,8 +117,6 @@ export function applyAnnotations(lineEls, items) {
     const lineEl = lineEls.get(pid);
     if (!lineEl) continue;
     lineEl.classList.add("has-ann");
-    lineEl.removeAttribute("tabindex");
-    lineEl.removeAttribute("role");
     lineEl.removeAttribute("aria-label");
     let bar = lineEl.nextElementSibling;
     if (!bar || !bar.classList.contains("ann-bar")) {
@@ -93,7 +124,7 @@ export function applyAnnotations(lineEls, items) {
       bar.className = "ann-bar";
       lineEl.after(bar);
     }
-    ensureAnnotationToggle(lineEl, bar);
+    ensureLineToggle(lineEl, bar);
     bar.textContent = "";
     bar.append(
       annLine("ann-performance", "tag-perf", "演", item.performance),

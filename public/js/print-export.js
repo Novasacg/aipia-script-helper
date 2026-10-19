@@ -387,6 +387,11 @@ function buildExportRoot(snapshot, prefs) {
     clone.removeAttribute("id");
     clone.classList.add("export-reader");
     for (const toggle of clone.querySelectorAll(".ann-toggle")) toggle.remove();
+    // 折叠态台词行是可点开关;导出纸面上只是普通文本
+    for (const line of clone.querySelectorAll(".dialogue.ann-foldable")) {
+      for (const name of ["role", "tabindex", "aria-expanded", "aria-controls", "aria-description", "title"]) line.removeAttribute(name);
+      line.classList.remove("ann-foldable", "ann-open");
+    }
     for (const bar of clone.querySelectorAll(".ann-bar")) {
       bar.classList.remove("pinned");
       bar.style.display = "";

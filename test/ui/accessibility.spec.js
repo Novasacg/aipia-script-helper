@@ -348,7 +348,7 @@ test("regeneration prompt traps focus and restores its trigger on Escape", async
   await expect(menuButton).toBeFocused();
 });
 
-test("the top-level collapse setting only exposes per-line toggles while folded", async ({ page }) => {
+test("while folded, the dialogue line itself toggles its annotation (no separate arrow button)", async ({ page }) => {
   await installSession(page, { collapsed: true });
   await mockAuthenticatedApi(page);
   await openScriptByHash(page, "alpha");
@@ -356,18 +356,48 @@ test("the top-level collapse setting only exposes per-line toggles while folded"
   const dialogue = page.locator('#reader [data-pid="alpha-line"]');
   const bar = page.locator("#reader .ann-bar");
 
-  await expect(dialogue).not.toHaveAttribute("role", "button");
-  await expect(dialogue).not.toHaveAttribute("tabindex");
+  await expect(page.locator("#reader .ann-toggle")).toHaveCount(0);
   await expect(bar).toBeHidden();
-  await expect(page.locator("#reader .ann-toggle")).toHaveCount(1);
-  await expect(page.getByRole("button", { name: /台词标注/ })).toHaveCount(1);
+  await expect(dialogue).toHaveAttribute("role", "button");
+  await expect(dialogue).toHaveAttribute("tabindex", "0");
+  await expect(dialogue).toHaveAttribute("aria-expanded", "false");
+  await expect(dialogue).toHaveAttribute("aria-controls", await bar.getAttribute("id"));
+  await expect(dialogue).toHaveCSS("cursor", "pointer");
 
+  // 鼠标:点一下展开，再点收起
+  await dialogue.click();
+  await expect(bar).toBeVisible();
+  await expect(dialogue).toHaveAttribute("aria-expanded", "true");
+  await dialogue.click();
+  await expect(bar).toBeHidden();
+
+  // 键盘:Tab 聚焦后 Enter / 空格切换
+  await dialogue.focus();
+  await page.keyboard.press("Enter");
+  await expect(bar).toBeVisible();
+  await page.keyboard.press(" ");
+  await expect(bar).toBeHidden();
+  await expect(dialogue).toBeFocused();
+
+  // 在台词里选文字时不切换
+  await dialogue.evaluate((line) => {
+    const text = line.querySelector(".text");
+    const range = document.createRange();
+    range.selectNodeContents(text);
+    getSelection().removeAllRanges();
+    getSelection().addRange(range);
+  });
+  await dialogue.locator(".text").dispatchEvent("click");
+  await expect(bar).toBeHidden();
+  await page.evaluate(() => getSelection().removeAllRanges());
+
+  // 取消折叠后，台词行恢复成普通文本
   await page.locator("#btn-display").click();
   await page.locator("#toggle-collapse").uncheck();
-
   await expect(bar).toBeVisible();
-  await expect(page.locator("#reader .ann-toggle")).toHaveCount(1);
-  await expect(page.locator("#reader .ann-toggle")).toBeHidden();
+  await expect(dialogue).not.toHaveAttribute("role", "button");
+  await expect(dialogue).not.toHaveAttribute("tabindex");
+  await expect(dialogue).not.toHaveAttribute("aria-expanded");
 });
 
 test("analysis is a side column on wide screens and an on-demand sheet on narrower ones", async ({ page }) => {

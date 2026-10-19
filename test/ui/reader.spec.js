@@ -568,7 +568,8 @@ test("failed force regeneration restores the previous annotations", async ({ pag
   await page.locator("#btn-display").click();
   await page.locator("#toggle-collapse").check();
   await expect(page.locator("#reader .ann-bar")).toBeHidden();
-  await expect(page.locator("#reader .ann-toggle")).toHaveCount(1);
+  await expect(page.locator("#reader .ann-toggle")).toHaveCount(0);
+  await expect(page.locator("#reader .dialogue.ann-foldable")).toHaveCount(1);
   await page.locator("#toggle-collapse").uncheck();
   await expect(page.locator("#reader .ann-bar")).toBeVisible();
 });

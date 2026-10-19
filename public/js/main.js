@@ -1,5 +1,5 @@
 import { HttpError, annotateSSE, api, setUnauthorizedHandler, uploadFileSSE, watchAnnotationSSE } from "./api.js?v=13";
-import { applyAnnotations, initAnnotationControls, syncAnnotationToggles } from "./annotations.js?v=8";
+import { applyAnnotations, clearLineToggle, initAnnotationControls, syncAnnotationToggles } from "./annotations.js?v=9";
 import { bookmarkletHref } from "./bookmarklet.js?v=3";
 import { applyMyRoles, renderScript } from "./reader.js?v=12";
 import { createRequestScope } from "./request-scope.js?v=1";
@@ -10,7 +10,7 @@ import {
 } from "./settings.js?v=2";
 import { initThemeSegments } from "./theme.js?v=3";
 import { initReaderFontSize, initReaderBold } from "./reader-font.js?v=5";
-import { openPrintExport } from "./print-export.js?v=21";
+import { openPrintExport } from "./print-export.js?v=22";
 import { askConfirm, askHint } from "./prompt-dialog.js?v=3";
 import { aiStyleColor, aiStyleScore, aiTraceColor, aiTraceIndex, appendAiAssessment, appendAiStyle } from "./ai-assessment.js?v=6";
 import { focusEvidenceTarget } from "./evidence-focus.js?v=1";
@@ -978,8 +978,7 @@ function clearAnnotations(lineEls = current?.lineEls) {
   for (const lineEl of lineEls.values()) {
     lineEl.classList.remove("has-ann");
     lineEl.querySelector(":scope > .ann-toggle")?.remove();
-    lineEl.removeAttribute("tabindex");
-    lineEl.removeAttribute("role");
+    clearLineToggle(lineEl);
     lineEl.removeAttribute("aria-label");
     const bar = lineEl.nextElementSibling;
     if (bar && bar.classList.contains("ann-bar")) bar.remove();
