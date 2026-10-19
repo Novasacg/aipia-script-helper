@@ -111,7 +111,7 @@ async function mockAuthenticatedApi(page, {
         used: 0,
         limit: 10,
         bookmarkletImportEnabled,
-        bookmarkletToken: bookmarkletImportEnabled ? "pia-b-accessibility-test" : undefined,
+        bookmarklet: { status: "none", expiresAt: null },
       });
     }
     if (pathname === "/api/scripts" && method === "GET") return json(route, library);

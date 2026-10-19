@@ -1,6 +1,6 @@
-import { HttpError, annotateSSE, api, setUnauthorizedHandler, uploadFileSSE, watchAnnotationSSE } from "./api.js?v=11";
+import { HttpError, annotateSSE, api, setUnauthorizedHandler, uploadFileSSE, watchAnnotationSSE } from "./api.js?v=12";
 import { applyAnnotations, initAnnotationControls, syncAnnotationToggles } from "./annotations.js?v=8";
-import { bookmarkletHref } from "./bookmarklet.js?v=2";
+import { bookmarkletHref } from "./bookmarklet.js?v=3";
 import { applyMyRoles, renderScript } from "./reader.js?v=12";
 import { createRequestScope } from "./request-scope.js?v=1";
 import { renderRoleChips, roleColor } from "./roles.js?v=4";
@@ -11,7 +11,7 @@ import {
 import { initThemeSegments } from "./theme.js?v=3";
 import { initReaderFontSize, initReaderBold } from "./reader-font.js?v=5";
 import { openPrintExport } from "./print-export.js?v=21";
-import { askHint } from "./prompt-dialog.js?v=2";
+import { askConfirm, askHint } from "./prompt-dialog.js?v=3";
 import { aiStyleColor, aiStyleScore, aiTraceColor, aiTraceIndex, appendAiAssessment, appendAiStyle } from "./ai-assessment.js?v=6";
 import { focusEvidenceTarget } from "./evidence-focus.js?v=1";
 
@@ -1642,23 +1642,134 @@ function openFromHash() {
   }
 }
 
+/* ── 书签导入凭据:/api/me 只给状态;明文只在「生成」后留在内存里(不写存储、不进 data-*) ── */
+let bmEnabled = false;
+let bmStatus = null; // { status: none|active|expired|unsupported, expiresAt, legacyRevoked? }
+let bmFresh = null; // { href, expiresAt }
+let bmBusy = false;
+
 function syncBookmarkletImport(me) {
   const section = $("bookmarklet-section");
-  const link = $("bookmarklet");
   const help = $("btn-bookmarklet-help");
-  const enabled = me?.bookmarkletImportEnabled !== false;
-  const token = typeof me?.bookmarkletToken === "string" && me.bookmarkletToken.startsWith("pia-b-")
-    ? me.bookmarkletToken
-    : "";
-  if (help) help.hidden = !enabled;
-  if (section && !enabled) {
+  bmEnabled = me?.bookmarkletImportEnabled !== false;
+  bmStatus = me?.bookmarklet ?? null;
+  bmFresh = null;
+  if (help) help.hidden = !bmEnabled;
+  if (section && !bmEnabled) {
     section.hidden = true;
     help?.setAttribute("aria-expanded", "false");
   }
-  if (link) {
-    link.href = enabled && token ? bookmarkletHref(token) : "#";
-    link.setAttribute("aria-disabled", String(enabled && !token));
+  renderBookmarklet();
+}
+
+function bmDate(iso) {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? "" : d.toLocaleDateString("zh-CN");
+}
+
+function renderBookmarklet() {
+  const status = $("bm-status");
+  const gen = $("bm-generate");
+  const revoke = $("bm-revoke");
+  const result = $("bm-result");
+  const link = $("bookmarklet");
+  if (!status || !gen || !revoke || !result || !link) return;
+  const state = bmStatus?.status ?? "none";
+  const unsupported = state === "unsupported";
+  const active = state === "active";
+  let text = "";
+  status.classList.remove("warn");
+  if (unsupported) text = "共享口令登录不支持书签导入，请用个人账号登录。";
+  else if (active) text = `书签有效,${bmDate(bmStatus.expiresAt)} 到期。`;
+  else if (state === "expired") { text = "书签已过期，请重新生成。"; status.classList.add("warn"); }
+  else if (bmStatus?.legacyRevoked) { text = "旧书签已失效，请重新生成"; status.classList.add("warn"); }
+  else text = "尚未生成书签。";
+  status.textContent = text;
+  gen.hidden = unsupported;
+  gen.textContent = active ? "重新生成" : "生成书签";
+  gen.disabled = bmBusy;
+  revoke.hidden = !active;
+  revoke.disabled = bmBusy;
+  result.hidden = !bmFresh;
+  link.href = bmFresh?.href ?? "#";
+}
+
+function clearBookmarkletResult() {
+  if (!bmFresh) return;
+  bmFresh = null;
+  renderBookmarklet();
+}
+
+async function generateBookmarklet() {
+  if (bmBusy || !readerUnlocked) return;
+  if (bmStatus?.status === "active" && !(await askConfirm({
+    title: "重新生成书签?",
+    body: "旧书签会立即失效，书签栏里的旧书签需要删除并换成新的。新书签只显示一次。",
+    confirmText: "重新生成",
+  }))) return;
+  bmFresh = null;
+  bmBusy = true;
+  renderBookmarklet();
+  try {
+    const r = await api.rotateBookmarkletToken();
+    if (!readerUnlocked) return; // 期间已登出:丢弃结果
+    const href = bookmarkletHref(r.token);
+    if (href === "#") throw new Error("书签凭据格式不正确");
+    bmFresh = { href, expiresAt: r.expiresAt };
+    bmStatus = { status: "active", expiresAt: r.expiresAt };
+  } catch (e) {
+    if (!isAbortError(e)) showStatus(`生成失败:${e.message}`, true);
+  } finally {
+    bmBusy = false;
+    renderBookmarklet();
   }
+  if (bmFresh) $("bookmarklet").focus();
+}
+
+async function revokeBookmarklet() {
+  if (bmBusy || !readerUnlocked) return;
+  if (!(await askConfirm({
+    title: "停用书签?",
+    body: "当前书签会立即失效，书签导入将无法使用，直到重新生成。",
+    confirmText: "停用",
+    danger: true,
+  }))) return;
+  bmBusy = true;
+  renderBookmarklet();
+  try {
+    const r = await api.revokeBookmarkletToken();
+    if (!readerUnlocked) return;
+    bmFresh = null;
+    bmStatus = r?.bookmarklet ?? { status: "none", expiresAt: null };
+  } catch (e) {
+    if (!isAbortError(e)) showStatus(`停用失败:${e.message}`, true);
+  } finally {
+    bmBusy = false;
+    renderBookmarklet();
+  }
+  $("bm-generate").focus();
+}
+
+async function copyBookmarklet() {
+  if (!bmFresh) return;
+  const live = $("bm-live");
+  let ok = false;
+  try {
+    await navigator.clipboard.writeText(bmFresh.href);
+    ok = true;
+  } catch {
+    const ta = document.createElement("textarea");
+    ta.value = bmFresh.href;
+    ta.readOnly = true;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.append(ta);
+    ta.select();
+    try { ok = document.execCommand("copy"); } catch { ok = false; }
+    ta.remove();
+  }
+  live.textContent = ok ? "已复制" : "复制失败，请长按上面的链接手动复制";
+  setTimeout(() => { if (live.textContent) live.textContent = ""; }, 3000);
 }
 
 function unlock(me) {
@@ -1809,13 +1920,20 @@ function init() {
   });
   on("bookmarklet", "onclick", (e) => {
     e.preventDefault();
-    showStatus("请把这个按钮【拖动】到浏览器书签栏,然后到爱Pia戏剧本页点击它");
+    showStatus(matchMedia("(pointer: coarse)").matches
+      ? "手机上请用「复制书签代码」,再按下方步骤编辑书签"
+      : "请把这个按钮【拖动】到浏览器书签栏,然后到爱Pia戏剧本页点击它");
   });
   on("btn-bookmarklet-help", "onclick", () => {
     const section = $("bookmarklet-section");
     section.hidden = !section.hidden;
     $("btn-bookmarklet-help").setAttribute("aria-expanded", String(!section.hidden));
+    // 收起时清掉明文链接，减少 token 停留在页面上的时间
+    if (section.hidden) clearBookmarkletResult();
   });
+  on("bm-generate", "onclick", () => void generateBookmarklet());
+  on("bm-revoke", "onclick", () => void revokeBookmarklet());
+  on("bm-copy", "onclick", () => void copyBookmarklet());
   on("btn-fetch", "onclick", fetchScript);
   on("btn-upload", "onclick", () => $("file-input").click());
   on("file-input", "onchange", uploadFile);

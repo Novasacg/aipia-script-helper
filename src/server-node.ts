@@ -5,6 +5,7 @@ import { createApp } from "./app.ts";
 import { activeLlmKey, loadConfig } from "./config.ts";
 import { nodeRichFileTextExtractor } from "./node/file-extract.ts";
 import { FsStore } from "./storage/fs-store.ts";
+import { purgeLegacyBookmarkletSessions } from "./core/bookmarklet-token.ts";
 
 const config = loadConfig(process.env);
 const fontAssetBase = (process.env.FONT_ASSET_BASE ?? "").replace(/\/+$/, "");
@@ -13,8 +14,13 @@ const fontAssetsCss = fontAssetBase
   ? notoSerifScCss.replaceAll("url(/fonts/", `url(${fontAssetBase}/fonts/`)
   : notoSerifScCss;
 
+const store = new FsStore(config.dataDir);
+// 书签凭据 v2 上线迁移(幂等):作废并删除旧版明文书签凭据。
+void purgeLegacyBookmarkletSessions(store).then(({ removed, flagged }) => {
+  if (removed) console.log(`[bookmarklet] 已作废旧版书签凭据 ${removed} 个(${flagged} 个账号将提示重新生成)`);
+}).catch((error) => console.error("[bookmarklet] 旧凭据清理失败", error));
 const app = createApp({
-  store: new FsStore(config.dataDir),
+  store,
   config,
   richFileTextExtractor: nodeRichFileTextExtractor,
 });

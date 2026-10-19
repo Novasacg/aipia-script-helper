@@ -12,7 +12,7 @@ async function openReader(page) {
   await page.route('**/api/**', async route => {
     const path = new URL(route.request().url()).pathname;
     let body;
-    if (path === '/api/me') body = { name: '预览', used: 0, limit: 10, bookmarkletImportEnabled: true, bookmarkletToken: 'preview-bookmarklet' };
+    if (path === '/api/me') body = { name: '预览', used: 0, limit: 10, bookmarkletImportEnabled: true, bookmarklet: { status: 'none', expiresAt: null } };
     else if (path === '/api/scripts') body = [{ id: doc.id, title: doc.title, source: doc.source, dialogueCount: paragraphs.length, hasAnnotations: true }];
     else if (path === '/api/scripts/visual') body = doc;
     else if (path === '/api/annotations/visual') body = { complete: true, items: Object.fromEntries(paragraphs.map(p => [p.id, { performance: '轻声，慢慢说完。', scene: '雨夜的书店。', subtext: '我想留下。' }])) };

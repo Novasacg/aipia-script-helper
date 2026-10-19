@@ -102,6 +102,7 @@
   --warn-bg: #352a18;
   --warn-ink: #d6a45e;
   --danger: #e06a5d;
+  --on-danger: #1b1916;
   --danger-soft: #3a2320;
   --danger-border: #6e3a34;
   --success: #5cb085;
@@ -271,6 +272,17 @@ html[data-view="reader"] #library { display: none; }
   border: 1px solid var(--line); cursor: grab;
 }
 .bookmarklet:hover { border-color: var(--accent); color: var(--accent); }
+.bm-status { margin: 0 0 10px; font-size: 12.5px; color: var(--ink-soft); }
+.bm-status.warn { color: var(--danger); }
+.bm-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.bm-result { margin-top: 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.bm-result[hidden] { display: none; }
+.bm-result .hint { flex-basis: 100%; margin: 0; }
+.bm-mobile { display: none; }
+@media (pointer: coarse) { .bm-mobile { display: block; } .bm-desktop { display: none; } }
+.chip-btn.danger { color: var(--danger); }
+.visually-hidden { position: absolute !important; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+.pia-btn-danger { padding: 8px 20px; font-size: 13px; font-weight: 600; color: var(--on-danger, #fff); background: var(--danger); border: none; border-radius: 9px; cursor: pointer; }
 
 /* 继续阅读:上次读到一半的那本 */
 .continue-card {

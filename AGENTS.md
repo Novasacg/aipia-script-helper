@@ -28,7 +28,7 @@ Run `npm run typecheck && npm test` after every change. Both must pass.
 - **All persistence goes through `KVStore`** (`storage/types.ts`). `FsStore` writes `.data/{namespace}/{key}.json`. `.data/` is all runtime data (gitignored).
 - **Three-layer cache + version invalidation.** `article:` (raw HTML, permanent) → `script:` (parsed) → `ann:` / `an:` (annotations + one complete analysis). Annotation keys validate `PROMPT_VERSION` + config/pipeline fingerprint. Analysis keys contain `contentHash.slice(0,8)` + `ANALYSIS_PROMPT_VERSION` + config fingerprint + full input fingerprint. When parser or prompts change, bump the matching version.
 - **`contentHash` is derived from paragraph `{id,type,role,text}`.** Parser changes that alter this hash will "lose" existing annotations/analysis (cache miss → recompute, costs LLM money).
-- **Cache namespaces:** `article:` `script:` `ann:{id}:{hash8}` `an:{id}:{hash8}:{fingerprint}` `user:` `session:` `lib:{slug}:{id}` (personal bookshelf) `quota:{slug}:{date}` `config:settings`. Old `an-score:` / `an-aiprob:` / `an-ovw:` / `ann-guide:` / `ann-rag:` data is only cleaned during hard deletion.
+- **Cache namespaces:** `article:` `script:` `ann:{id}:{hash8}` `an:{id}:{hash8}:{fingerprint}` `user:` `session:` `lib:{slug}:{id}` (personal bookshelf) `quota:{slug}:{date}` `config:settings` `bmtoken:{slug}` / `bmtoken-hash:{sha256}` (bookmarklet token v2: one per user, 90 days, hashed only; plaintext returned once by `POST /api/me/bookmarklet-token/rotate`). Legacy `bookmarklet-session*` keys are purged at startup. Old `an-score:` / `an-aiprob:` / `an-ovw:` / `ann-guide:` / `ann-rag:` data is only cleaned during hard deletion.
 
 ## LLM client quirks (`core/llm.ts`)
 

@@ -1,10 +1,11 @@
 import { getToken } from "./settings.js?v=2";
 
 export class HttpError extends Error {
-  constructor(status, message) {
+  constructor(status, message, code = "") {
     super(message);
     this.name = "HttpError";
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -37,7 +38,7 @@ async function req(path, opts = {}) {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const error = new HttpError(res.status, data.error || `HTTP ${res.status}`);
+    const error = new HttpError(res.status, data.error || `HTTP ${res.status}`, typeof data.code === "string" ? data.code : "");
     maybeUnauthorized(path, error);
     throw error;
   }
@@ -47,6 +48,9 @@ async function req(path, opts = {}) {
 export const api = {
   health: () => req("/api/health"),
   me: () => req("/api/me"),
+  // 书签凭据：明文只在 rotate 响应里出现一次
+  rotateBookmarkletToken: () => req("/api/me/bookmarklet-token/rotate", { method: "POST" }),
+  revokeBookmarkletToken: () => req("/api/me/bookmarklet-token", { method: "DELETE" }),
   login: (username, password) => req("/api/login", { method: "POST", body: { username, password } }),
   logout: () => req("/api/logout", { method: "POST" }).catch(() => ({})),
   listScripts: () => req("/api/scripts"),
@@ -103,7 +107,7 @@ async function emitSseFrame(frame, onEvent) {
 async function pumpSSE(res, onEvent, path = "") {
   if (!res.ok || !res.body) {
     const data = await res.json().catch(() => ({}));
-    const error = new HttpError(res.status, data.error || `HTTP ${res.status}`);
+    const error = new HttpError(res.status, data.error || `HTTP ${res.status}`, typeof data.code === "string" ? data.code : "");
     maybeUnauthorized(path, error);
     throw error;
   }

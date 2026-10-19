@@ -11,10 +11,11 @@
 export function bookmarkletHref(token) {
   if (!/^pia-b-[a-f0-9]+$/.test(token)) return "#";
   const endpoint = `${location.origin}/api/import`;
+  const host = location.host;
   const code = `(()=>{
 var H=location.hostname;
 if(H!=="aipiaxi.com"&&H!=="www.aipiaxi.com"){alert("请在爱Pia戏剧本页(aipiaxi.com)使用此书签");return;}
-var E=${JSON.stringify(endpoint)},T=${JSON.stringify(token)};
+var E=${JSON.stringify(endpoint)},T=${JSON.stringify(token)},O=${JSON.stringify(host)};
 var b=document.getElementById("__pia_imp");if(b)b.remove();
 b=document.createElement("div");b.id="__pia_imp";
 b.style.cssText="position:fixed;top:12px;right:12px;z-index:2147483647;background:#b85c38;color:#fff;padding:8px 14px;border-radius:8px;font:14px/1.4 sans-serif;box-shadow:0 2px 10px rgba(0,0,0,.3);max-width:80vw";
@@ -29,8 +30,8 @@ var t=setInterval(function(){
     clearInterval(t);b.textContent="爱Pia戏导入:上传中…";
     fetch(E,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({url:location.href,title:document.title,html:document.documentElement.outerHTML,token:T})})
     .then(function(r){return r.json().then(function(d){return {s:r.status,d:d};});})
-    .then(function(x){var d=x.d;done(d&&d.ok?("已导入《"+d.title+"》"+d.dialogueCount+"句台词"):("失败 — "+((d&&d.error)||("HTTP "+x.s))),!!(d&&d.ok));})
-    .catch(function(e){done("无法连接服务器 — "+e+"(请确认已在 piaxi.fun 登录并重新拖此书签)",false);});
+    .then(function(x){var d=x.d;done(d&&d.ok?("已导入《"+d.title+"》"+d.dialogueCount+"句台词"):(x.s===401?"书签已失效(可能已过期、被停用或已重新生成),请到 "+O+" 书架页「书签导入全文」重新生成，并替换书签栏里的旧书签":("失败 — "+((d&&d.error)||("HTTP "+x.s)))),!!(d&&d.ok));})
+    .catch(function(e){done("无法连接服务器 — "+e+"(请确认能访问 "+O+")",false);});
   }
 },500);
 })();`;

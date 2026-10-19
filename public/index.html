@@ -6,7 +6,7 @@
 <title>爱Pia戏剧本辅助</title>
 <script>(function(){try{var t=localStorage.getItem('pia.theme')||'auto';var d=t==='dark'||(t==='auto'&&matchMedia('(prefers-color-scheme: dark)').matches);document.documentElement.setAttribute('data-theme',d?'dark':'light');}catch(e){}})();</script>
 <link rel="stylesheet" href="/css/font-assets.css?v=2">
-<link rel="stylesheet" href="/css/app.css?v=84">
+<link rel="stylesheet" href="/css/app.css?v=85">
 </head>
 <body>
 <dialog id="login-gate" aria-labelledby="login-title" open>
@@ -59,8 +59,20 @@
       </button>
     </div>
     <div id="bookmarklet-section" class="bookmarklet-box" hidden>
-      <p class="hint">付费或折叠的剧本抓不全时用它:把下面的按钮<b>拖到浏览器书签栏</b>,到已登录的爱Pia戏剧本页点一下,全文就进书架了。</p>
-      <a id="bookmarklet" class="bookmarklet" href="#">📥 导入爱Pia戏剧本</a>
+      <p class="hint">付费或折叠的剧本抓不全时用它:生成个人书签，到已登录的爱Pia戏剧本页点一下，全文就进书架。</p>
+      <p id="bm-status" class="bm-status"></p>
+      <div class="bm-actions">
+        <button id="bm-generate" class="chip-btn" type="button">生成书签</button>
+        <button id="bm-revoke" class="chip-btn danger" type="button" hidden>停用书签</button>
+      </div>
+      <div id="bm-result" class="bm-result" hidden>
+        <a id="bookmarklet" class="bookmarklet" href="#" draggable="true" aria-describedby="bm-once">📥 导入爱Pia戏剧本</a>
+        <button id="bm-copy" class="chip-btn" type="button">复制书签代码</button>
+        <p id="bm-once" class="hint bm-once"><b>只显示这一次。</b>离开或刷新页面后看不到，需要的话重新生成。</p>
+        <p class="hint bm-desktop">把上面的按钮<b>拖到书签栏</b>;如有旧书签，删除后换成这个。</p>
+        <p class="hint bm-mobile">手机浏览器不能拖拽:①点「复制书签代码」②随便把一个网页加成书签 ③编辑这个书签，把网址整个替换成刚复制的内容(以 javascript: 开头)④到爱Pia戏剧本页，从书签打开它。</p>
+      </div>
+      <p id="bm-live" class="visually-hidden" role="status" aria-live="polite"></p>
     </div>
 
     <a id="continue-card" class="continue-card" href="#" hidden>
@@ -179,6 +191,6 @@
 
 <div id="status" class="status" role="status" aria-live="polite" hidden><span id="status-text"></span><button id="status-action" class="status-action" type="button" hidden></button></div>
 
-<script type="module" src="/js/main.js?v=106"></script>
+<script type="module" src="/js/main.js?v=107"></script>
 </body>
 </html>

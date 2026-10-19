@@ -14,8 +14,9 @@ import {
   createUser,
   deleteSession,
   deleteUser,
-  getOrCreateBookmarkletSession,
+  updateUser,
 } from "../src/core/users.ts";
+import { purgeLegacyBookmarkletSessions, rotateBookmarkletToken } from "../src/core/bookmarklet-token.ts";
 import {
   clearFailure,
   lockedSeconds,
@@ -24,41 +25,6 @@ import {
 } from "../src/routes/auth.ts";
 import { FsStore } from "../src/storage/fs-store.ts";
 
-class PausingSessionReadStore extends FsStore {
-  private armedSessionKey = "";
-  private paused = false;
-  private releaseRead!: () => void;
-  private markSessionRead!: () => void;
-  private markRefRead!: () => void;
-  readonly sessionReadStarted = new Promise<void>((resolve) => {
-    this.markSessionRead = resolve;
-  });
-  readonly bookmarkletRefRead = new Promise<void>((resolve) => {
-    this.markRefRead = resolve;
-  });
-  private readonly readGate = new Promise<void>((resolve) => {
-    this.releaseRead = resolve;
-  });
-
-  arm(sessionToken: string): void {
-    this.armedSessionKey = `session:${sessionToken}`;
-  }
-
-  release(): void {
-    this.releaseRead();
-  }
-
-  override async get(key: string): Promise<string | null> {
-    const value = await super.get(key);
-    if (this.armedSessionKey && key.startsWith("bookmarklet-session-ref:")) this.markRefRead();
-    if (!this.paused && key === this.armedSessionKey) {
-      this.paused = true;
-      this.markSessionRead();
-      await this.readGate;
-    }
-    return value;
-  }
-}
 
 test("ADMIN_TOKEN 不再授权,且空配置不回退匿名管理员", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "pia-auth-"));
@@ -126,110 +92,6 @@ test("不能删除或取消最后一个启用中的管理员", async (t) => {
   assert.ok(okDelete && !("error" in okDelete));
 });
 
-test("书签凭据不能作为主会话,且随主会话注销失效", async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), "pia-auth-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const store = new FsStore(dir);
-  const config = loadConfig({ DATA_DIR: dir });
-  const user = await createUser(store, {
-    name: "bookmarklet-user",
-    password: "secure-password",
-    dailyLimit: null,
-    isAdmin: true,
-  });
-  assert.ok(!("error" in user));
-
-  const session = await createSession(store, user.slug);
-  const bookmarklet = await getOrCreateBookmarkletSession(store, session);
-  assert.match(bookmarklet, /^pia-b-[a-f0-9]+$/);
-  assert.equal(await getOrCreateBookmarkletSession(store, session), bookmarklet);
-  assert.equal(await authenticate(store, config, bookmarklet), null);
-  assert.equal((await authenticateBookmarklet(store, config, bookmarklet))?.slug, user.slug);
-
-  await deleteSession(store, session);
-  assert.equal(await authenticateBookmarklet(store, config, bookmarklet), null);
-});
-
-test("/me 签发与 logout 并发时不留孤儿书签凭据", async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), "pia-session-race-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const store = new PausingSessionReadStore(dir);
-  const config = loadConfig({ DATA_DIR: dir });
-  const user = await createUser(store, {
-    name: "session-race-user",
-    password: "secure-password",
-    dailyLimit: null,
-    isAdmin: true,
-  });
-  assert.ok(!("error" in user));
-  const session = await createSession(store, user.slug);
-  store.arm(session);
-
-  const issuing = getOrCreateBookmarkletSession(store, session, user.slug);
-  await store.sessionReadStarted;
-  const loggingOut = deleteSession(store, session);
-  // 旧实现的 logout 会越过签发锁读取反向索引；新实现会在锁外等待。
-  await Promise.race([
-    store.bookmarkletRefRead,
-    new Promise<void>((resolve) => setTimeout(resolve, 50)),
-  ]);
-  store.release();
-
-  const [bookmarklet] = await Promise.all([issuing, loggingOut]);
-  assert.match(bookmarklet, /^pia-b-[a-f0-9]+$/);
-  assert.equal(await authenticateBookmarklet(store, config, bookmarklet), null);
-  assert.deepEqual(await store.list("bookmarklet-session:"), []);
-  assert.deepEqual(await store.list("bookmarklet-session-ref:"), []);
-});
-
-test("共享 ACCESS_TOKEN 退出不撤销全局书签，且 pia-s- 前缀不误判", async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), "pia-shared-logout-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const store = new FsStore(dir);
-  const sharedToken = "pia-s-shared-access-token";
-  const config = loadConfig({ DATA_DIR: dir, ACCESS_TOKEN: sharedToken });
-  const app = createApp({ store, config });
-  const headers = { authorization: `Bearer ${sharedToken}` };
-
-  const first = await app.request("/api/me", { headers });
-  const second = await app.request("/api/me", { headers });
-  const firstToken = String((await first.json() as { bookmarkletToken?: unknown }).bookmarkletToken ?? "");
-  const secondToken = String((await second.json() as { bookmarkletToken?: unknown }).bookmarkletToken ?? "");
-  assert.match(firstToken, /^pia-b-[a-f0-9]+$/);
-  assert.equal(secondToken, firstToken, "共享 parent 应复用同一受限凭据");
-
-  const logout = await app.request("/api/logout", { method: "POST", headers });
-  assert.equal(logout.status, 200);
-  assert.equal((await authenticateBookmarklet(store, config, firstToken))?.slug, "__shared__");
-  const afterLogout = await app.request("/api/me", { headers });
-  assert.equal(
-    String((await afterLogout.json() as { bookmarkletToken?: unknown }).bookmarkletToken ?? ""),
-    firstToken,
-  );
-});
-
-test("logout 先完成时后到的书签签发必须拒绝", async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), "pia-logout-first-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const store = new FsStore(dir);
-  const user = await createUser(store, {
-    name: "logout-first-user",
-    password: "secure-password",
-    dailyLimit: null,
-    isAdmin: true,
-  });
-  assert.ok(!("error" in user));
-  const session = await createSession(store, user.slug);
-
-  await deleteSession(store, session);
-  await assert.rejects(
-    getOrCreateBookmarkletSession(store, session, user.slug),
-    /主会话已失效/,
-  );
-  assert.deepEqual(await store.list("bookmarklet-session:"), []);
-  assert.deepEqual(await store.list("bookmarklet-session-ref:"), []);
-});
-
 test("删除账号级联清理会话、书架、配额、安全与审计数据", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "pia-delete-user-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -243,20 +105,8 @@ test("删除账号级联清理会话、书架、配额、安全与审计数据",
   });
   assert.ok(!("error" in user));
   const firstSession = await createSession(store, user.slug);
-  const secondSession = await createSession(store, user.slug);
-  const danglingRefSession = await createSession(store, user.slug);
-  const firstBookmarklet = await getOrCreateBookmarkletSession(store, firstSession);
-  const secondBookmarklet = await getOrCreateBookmarkletSession(store, secondSession);
-  await store.put("bookmarklet-session:pia-b-orphan", JSON.stringify({
-    parentToken: "missing-parent",
-    slug: user.slug,
-    createdAt: "2026-08-16T00:00:00.000Z",
-    expiresAt: "2027-08-16T00:00:00.000Z",
-  }));
-  await store.put(
-    `bookmarklet-session-ref:${await sha256Hex(danglingRefSession)}`,
-    JSON.stringify({ token: "pia-b-missing" }),
-  );
+  await createSession(store, user.slug);
+  const { token: firstBookmarklet } = await rotateBookmarkletToken(store, user.slug);
   await store.put(`lib:${user.slug}:shared-script`, JSON.stringify({ id: "shared-script" }));
   await store.put(`quota:${user.slug}:annotate:2026-08-15`, JSON.stringify({ used: 2 }));
   await store.put(`quota:${user.slug}:upload:2026-08-16`, JSON.stringify({ used: 1 }));
@@ -272,11 +122,10 @@ test("删除账号级联清理会话、书架、配额、安全与审计数据",
   assert.equal(await store.get(`seclogin:${user.slug}`), null);
   assert.equal(await store.get("audit:target"), null);
   assert.notEqual(await store.get("audit:other"), null);
-  assert.equal(await store.get("bookmarklet-session:pia-b-orphan"), null);
-  assert.deepEqual(await store.list("bookmarklet-session-ref:"), []);
+  assert.deepEqual([...await store.list("bmtoken:"), ...await store.list("bmtoken-hash:")], []);
+  assert.deepEqual(await store.list("session:"), []);
   assert.equal(await authenticate(store, config, firstSession), null);
   assert.equal(await authenticateBookmarklet(store, config, firstBookmarklet), null);
-  assert.equal(await authenticateBookmarklet(store, config, secondBookmarklet), null);
   assert.notEqual(await store.get("script:shared-script"), null, "全局剧本缓存不属于单个账号");
 
   const recreated = await createUser(store, {
@@ -355,13 +204,13 @@ test("书签导入路由只接受受限凭据与精确来源", async (t) => {
   const session = await createSession(store, user.slug);
   const app = createApp({ store, config });
 
-  const me = await app.request("/api/me", {
+  const rotated = await app.request("/api/me/bookmarklet-token/rotate", {
+    method: "POST",
     headers: { authorization: `Bearer ${session}` },
   });
-  assert.equal(me.status, 200);
-  const meBody = await me.json() as { bookmarkletToken?: unknown };
-  const bookmarklet = String(meBody.bookmarkletToken ?? "");
-  assert.match(bookmarklet, /^pia-b-[a-f0-9]+$/);
+  assert.equal(rotated.status, 200);
+  const bookmarklet = String((await rotated.json() as { token?: unknown }).token ?? "");
+  assert.match(bookmarklet, /^pia-b-[a-f0-9]{48}$/);
 
   const scopedAsBearer = await app.request("/api/me", {
     headers: { authorization: `Bearer ${bookmarklet}` },
@@ -393,124 +242,6 @@ test("书签导入路由只接受受限凭据与精确来源", async (t) => {
     body: JSON.stringify({ ...importBody, token: session }),
   });
   assert.equal(mainSessionCredential.status, 401);
-});
-
-test("书签凭据无法写入时不影响前台登录", async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), "pia-auth-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  class FailingBookmarkletStore extends FsStore {
-    override async put(key: string, value: string): Promise<void> {
-      if (key.startsWith("bookmarklet-session:")) throw new Error("模拟书签凭据存储不可写");
-      await super.put(key, value);
-    }
-  }
-  const store = new FailingBookmarkletStore(dir);
-  const config = loadConfig({ DATA_DIR: dir });
-  const user = await createUser(store, {
-    name: "bookmarklet-fallback-user",
-    password: "secure-password",
-    dailyLimit: null,
-    isAdmin: false,
-  });
-  assert.ok(!("error" in user));
-  const session = await createSession(store, user.slug);
-
-  const response = await createApp({ store, config }).request("/api/me", {
-    headers: { authorization: `Bearer ${session}` },
-  });
-  assert.equal(response.status, 200);
-  const body = await response.json() as { bookmarkletImportEnabled?: unknown; bookmarkletToken?: unknown };
-  assert.equal(body.bookmarkletImportEnabled, true);
-  assert.equal(body.bookmarkletToken, null);
-  assert.deepEqual(await store.list("bookmarklet-session:"), []);
-  assert.deepEqual(await store.list("bookmarklet-session-ref:"), []);
-});
-
-test("书签反向索引写入失败时不留孤儿凭据", async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), "pia-bookmarklet-ref-fail-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  class FailingBookmarkletRefStore extends FsStore {
-    override async put(key: string, value: string): Promise<void> {
-      if (key.startsWith("bookmarklet-session-ref:")) throw new Error("模拟反向索引存储不可写");
-      await super.put(key, value);
-    }
-  }
-  const store = new FailingBookmarkletRefStore(dir);
-  const config = loadConfig({ DATA_DIR: dir });
-  const user = await createUser(store, {
-    name: "bookmarklet-ref-failure-user",
-    password: "secure-password",
-    dailyLimit: null,
-    isAdmin: false,
-  });
-  assert.ok(!("error" in user));
-  const session = await createSession(store, user.slug);
-
-  const response = await createApp({ store, config }).request("/api/me", {
-    headers: { authorization: `Bearer ${session}` },
-  });
-  assert.equal(response.status, 200);
-  assert.equal((await response.json() as { bookmarkletToken?: unknown }).bookmarkletToken, null);
-  assert.deepEqual(await store.list("bookmarklet-session:"), []);
-  assert.deepEqual(await store.list("bookmarklet-session-ref:"), []);
-});
-
-test("子凭据清理失败也必须先使主会话失效，重试可收敛", async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), "pia-logout-cleanup-fail-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  class FailingChildDeleteOnceStore extends FsStore {
-    private armed = false;
-    arm(): void {
-      this.armed = true;
-    }
-    override async delete(key: string): Promise<void> {
-      if (this.armed && key.startsWith("bookmarklet-session:")) {
-        this.armed = false;
-        throw new Error("模拟子凭据删除失败");
-      }
-      await super.delete(key);
-    }
-  }
-  const store = new FailingChildDeleteOnceStore(dir);
-  const config = loadConfig({ DATA_DIR: dir });
-  const user = await createUser(store, {
-    name: "logout-cleanup-user",
-    password: "secure-password",
-    dailyLimit: null,
-    isAdmin: true,
-  });
-  assert.ok(!("error" in user));
-  const session = await createSession(store, user.slug);
-  const bookmarklet = await getOrCreateBookmarkletSession(store, session, user.slug);
-  store.arm();
-
-  await assert.rejects(deleteSession(store, session), /模拟子凭据删除失败/);
-  assert.equal(await store.get(`session:${session}`), null, "子项失败不得阻止主会话注销");
-  assert.equal(await authenticateBookmarklet(store, config, bookmarklet), null);
-  assert.deepEqual(await store.list("bookmarklet-session:"), []);
-  assert.deepEqual(await store.list("bookmarklet-session-ref:"), []);
-});
-
-test("注销会清理指向缺失子文档的悬空反向索引", async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), "pia-dangling-bookmarklet-ref-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const store = new FsStore(dir);
-  const user = await createUser(store, {
-    name: "dangling-ref-user",
-    password: "secure-password",
-    dailyLimit: null,
-    isAdmin: true,
-  });
-  assert.ok(!("error" in user));
-  const session = await createSession(store, user.slug);
-  await store.put(
-    `bookmarklet-session-ref:${await sha256Hex(session)}`,
-    JSON.stringify({ token: "pia-b-missing" }),
-  );
-
-  await deleteSession(store, session);
-  assert.equal(await store.get(`session:${session}`), null);
-  assert.deepEqual(await store.list("bookmarklet-session-ref:"), []);
 });
 
 test("登录限速:同账号连错后锁定,成功后清零", async (t) => {
@@ -577,4 +308,105 @@ test("登录限速:IP 维度独立计数", () => {
   // clearFailure 可单独清某一桶
   clearFailure(map, "1.2.3.4");
   assert.equal(lockedSeconds(map.get("1.2.3.4"), now), 0);
+});
+
+test("书签凭据 v2:/api/me 只给状态;rotate 一次性返回明文并作废旧凭据;DELETE 吊销", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pia-bm-v2-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new FsStore(dir);
+  const config = loadConfig({ DATA_DIR: dir });
+  const user = await createUser(store, { name: "bm-v2-user", password: "secure-password", dailyLimit: null, isAdmin: false });
+  assert.ok(!("error" in user));
+  const session = await createSession(store, user.slug);
+  const app = createApp({ store, config });
+  const auth = { authorization: `Bearer ${session}` };
+  const me = async () => (await (await app.request("/api/me", { headers: auth })).json()) as Record<string, any>;
+
+  const before = await me();
+  assert.equal("bookmarkletToken" in before, false, "/api/me 不再返回明文");
+  assert.deepEqual(before.bookmarklet, { status: "none", expiresAt: null });
+
+  const first = await (await app.request("/api/me/bookmarklet-token/rotate", { method: "POST", headers: auth })).json() as { token: string; expiresAt: string };
+  const ttl = new Date(first.expiresAt).getTime() - Date.now();
+  assert.ok(ttl > 89 * 86400_000 && ttl <= 90 * 86400_000, "90 天有效");
+  assert.equal((await me()).bookmarklet.status, "active");
+  assert.equal((await authenticateBookmarklet(store, config, first.token))?.slug, user.slug);
+  // 只存哈希：数据目录里找不到明文
+  const keys = [...await store.list("bmtoken:"), ...await store.list("bmtoken-hash:")];
+  assert.equal(keys.length, 2);
+  for (const key of keys) {
+    assert.equal(key.includes(first.token), false);
+    assert.equal(String(await store.get(key)).includes(first.token), false);
+  }
+
+  const second = await (await app.request("/api/me/bookmarklet-token/rotate", { method: "POST", headers: auth })).json() as { token: string };
+  assert.notEqual(second.token, first.token);
+  assert.equal(await authenticateBookmarklet(store, config, first.token), null, "重新生成后旧书签立即失效");
+  assert.equal((await authenticateBookmarklet(store, config, second.token))?.slug, user.slug);
+  assert.equal(await authenticate(store, config, second.token), null, "书签凭据不能当主会话");
+
+  // 注销主会话不影响书签(独立凭据);改密/停用会吊销
+  const imported = () => app.request("/api/import", {
+    method: "POST",
+    headers: { origin: "https://www.aipiaxi.com", "content-type": "application/json" },
+    body: JSON.stringify({ token: first.token, url: "https://www.aipiaxi.com/article-detail/1", html: "<html></html>" }),
+  });
+  const invalid = await imported();
+  assert.equal(invalid.status, 401);
+  assert.equal((await invalid.json() as { code?: string }).code, "bookmarklet_token_invalid");
+
+  const revoked = await app.request("/api/me/bookmarklet-token", { method: "DELETE", headers: auth });
+  assert.equal(revoked.status, 200);
+  assert.equal(await authenticateBookmarklet(store, config, second.token), null);
+  assert.equal((await me()).bookmarklet.status, "none");
+
+  const third = await rotateBookmarkletToken(store, user.slug);
+  await updateUser(store, user.slug, { password: "another-password" });
+  assert.equal(await authenticateBookmarklet(store, config, third.token), null, "改密后书签失效");
+});
+
+test("书签凭据 v2:过期状态;共享口令 rotate 返回 409", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pia-bm-v2-shared-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new FsStore(dir);
+  const config = loadConfig({ DATA_DIR: dir, ACCESS_TOKEN: "shared-secret-token" });
+  const app = createApp({ store, config });
+  const shared = { authorization: "Bearer shared-secret-token" };
+  const me = await (await app.request("/api/me", { headers: shared })).json() as { bookmarklet: unknown };
+  assert.deepEqual(me.bookmarklet, { status: "unsupported", expiresAt: null });
+  const rotate = await app.request("/api/me/bookmarklet-token/rotate", { method: "POST", headers: shared });
+  assert.equal(rotate.status, 409);
+  assert.equal((await rotate.json() as { code: string }).code, "shared_identity_unsupported");
+
+  const user = await createUser(store, { name: "bm-expire", password: "secure-password", dailyLimit: null, isAdmin: false });
+  assert.ok(!("error" in user));
+  const old = await rotateBookmarkletToken(store, user.slug, Date.now() - 91 * 86400_000);
+  assert.equal(await authenticateBookmarklet(store, config, old.token), null);
+  const session = await createSession(store, user.slug);
+  const view = await (await app.request("/api/me", { headers: { authorization: `Bearer ${session}` } })).json() as { bookmarklet: { status: string; expiresAt: string } };
+  assert.equal(view.bookmarklet.status, "expired");
+  assert.equal(view.bookmarklet.expiresAt, old.expiresAt);
+});
+
+test("书签凭据 v2 迁移：旧明文凭据全部删除，归属账号提示「旧书签已失效」,重新生成后清除提示", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pia-bm-v2-legacy-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new FsStore(dir);
+  const config = loadConfig({ DATA_DIR: dir });
+  const user = await createUser(store, { name: "bm-legacy", password: "secure-password", dailyLimit: null, isAdmin: false });
+  assert.ok(!("error" in user));
+  const session = await createSession(store, user.slug);
+  await store.put("bookmarklet-session:pia-b-aaaa", JSON.stringify({ parentToken: session, createdAt: "x", expiresAt: "2099-01-01T00:00:00.000Z" }));
+  await store.put("bookmarklet-session:pia-b-bbbb", JSON.stringify({ parentToken: "shared", slug: "__shared__", createdAt: "x", expiresAt: "2099-01-01T00:00:00.000Z" }));
+  await store.put(`bookmarklet-session-ref:${await sha256Hex(session)}`, JSON.stringify({ token: "pia-b-aaaa" }));
+  assert.deepEqual(await purgeLegacyBookmarkletSessions(store), { removed: 2, flagged: 1 });
+  assert.deepEqual([...await store.list("bookmarklet-session:"), ...await store.list("bookmarklet-session-ref:")], []);
+  assert.deepEqual(await purgeLegacyBookmarkletSessions(store), { removed: 0, flagged: 0 }, "幂等");
+  assert.equal(await authenticateBookmarklet(store, config, "pia-b-aaaa"), null);
+  const app = createApp({ store, config });
+  const auth = { authorization: `Bearer ${session}` };
+  const me = async () => ((await (await app.request("/api/me", { headers: auth })).json()) as { bookmarklet: Record<string, unknown> }).bookmarklet;
+  assert.deepEqual(await me(), { status: "none", expiresAt: null, legacyRevoked: true });
+  await app.request("/api/me/bookmarklet-token/rotate", { method: "POST", headers: auth });
+  assert.equal((await me()).legacyRevoked, undefined);
 });

@@ -7,7 +7,8 @@ import { createApp } from "../src/app.ts";
 import { loadConfig } from "../src/config.ts";
 import { listLibrary } from "../src/core/library.ts";
 import { ingestPage, loadScript } from "../src/core/script-service.ts";
-import { createSession, createUser, getOrCreateBookmarkletSession } from "../src/core/users.ts";
+import { createUser } from "../src/core/users.ts";
+import { rotateBookmarkletToken } from "../src/core/bookmarklet-token.ts";
 import { FsStore } from "../src/storage/fs-store.ts";
 
 const ID = "778899";
@@ -30,8 +31,7 @@ async function setup(t: TestContext) {
   const tokenFor = async (name: string, isAdmin = false) => {
     const user = await createUser(store, { name, password: "secure-password", dailyLimit: null, isAdmin });
     assert.ok(!("error" in user));
-    const session = await createSession(store, user.slug);
-    return { slug: user.slug, token: await getOrCreateBookmarkletSession(store, session) };
+    return { slug: user.slug, token: (await rotateBookmarkletToken(store, user.slug)).token };
   };
   const post = (token: string, html: string) => app.request("/api/import", {
     method: "POST",

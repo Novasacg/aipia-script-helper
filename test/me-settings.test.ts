@@ -112,7 +112,7 @@ test("/api/me 返回精确 DTO，且限额按管理员 > 用户 > 后台 > 环�
     used: 0,
     limit: 5,
     bookmarkletImportEnabled: false,
-    bookmarkletToken: null,
+    bookmarklet: { status: "none", expiresAt: null },
   });
 
   await seedIdentity(store, {

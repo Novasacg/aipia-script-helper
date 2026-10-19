@@ -109,3 +109,69 @@ export function askHint({ title = "重新生成", desc = "", placeholder = "", c
     ta.focus();
   });
 }
+
+let confirmSeq = 0;
+/**
+ * 确认弹窗(破坏性操作):初始焦点在「取消」;Esc / 点遮罩 = 取消;关闭后焦点回到触发按钮。
+ * 返回 Promise<boolean>。
+ */
+export function askConfirm({ title = "确认", body = "", confirmText = "确定", danger = false } = {}) {
+  return new Promise((resolve) => {
+    const trigger = document.activeElement;
+    const id = `pia-confirm-${++confirmSeq}`;
+    const dialog = document.createElement("dialog");
+    dialog.className = "pia-modal-dialog";
+    if (danger) dialog.setAttribute("role", "alertdialog");
+    dialog.setAttribute("aria-labelledby", `${id}-title`);
+    dialog.setAttribute("aria-describedby", `${id}-body`);
+    dialog.innerHTML = `
+      <div class="pia-modal">
+        <div class="pia-modal-head">
+          <h3 id="${id}-title"></h3>
+          <button class="pia-modal-x" type="button" title="关闭" aria-label="关闭" data-close>✕</button>
+        </div>
+        <div class="pia-modal-body">
+          <p class="pia-hint pia-hint-top" id="${id}-body"></p>
+        </div>
+        <div class="pia-modal-foot">
+          <button class="pia-btn-ghost" type="button" data-cancel>取消</button>
+          <button class="${danger ? "pia-btn-danger" : "pia-btn-go"}" type="button" data-go></button>
+        </div>
+      </div>`;
+    dialog.querySelector("h3").textContent = title;
+    dialog.querySelector(`#${id}-body`).textContent = body;
+    dialog.querySelector("[data-go]").textContent = confirmText;
+
+    let settled = false;
+    let result = false;
+    const finalize = () => {
+      if (settled) return;
+      settled = true;
+      dialog.remove();
+      if (trigger?.isConnected && typeof trigger.focus === "function") {
+        try { trigger.focus({ preventScroll: true }); } catch { trigger.focus(); }
+      }
+      resolve(result);
+    };
+    const done = (value) => {
+      result = value;
+      if (dialog.open) dialog.close();
+      else finalize();
+    };
+    dialog.addEventListener("cancel", (e) => { e.preventDefault(); done(false); });
+    dialog.addEventListener("close", finalize, { once: true });
+    dialog.addEventListener("keydown", (e) => trapFocus(e, dialog));
+    dialog.addEventListener("click", (e) => {
+      if (e.target === dialog || e.target.closest?.("[data-close],[data-cancel]")) done(false);
+      else if (e.target.closest?.("[data-go]")) done(true);
+    });
+    document.body.appendChild(dialog);
+    try {
+      dialog.showModal();
+    } catch (error) {
+      finalize();
+      throw error;
+    }
+    dialog.querySelector("[data-cancel]").focus();
+  });
+}

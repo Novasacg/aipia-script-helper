@@ -62,7 +62,10 @@ export function importRoutes(deps: AppDeps): Hono {
     const identity = await authenticateBookmarklet(store, config, String(body.token ?? ""));
     if (!identity) {
       log(`REJECT 401 token=${body.token ? "有但无效" : "缺失"}`);
-      return c.json({ error: "书签凭据已失效,请登录 piaxi.fun 后重新拖取书签" }, 401);
+      return c.json({
+        error: "书签已失效(可能已过期、被停用或已重新生成),请到 piaxi.fun 书架页「书签导入全文」重新生成，并替换书签栏里的旧书签",
+        code: "bookmarklet_token_invalid",
+      }, 401);
     }
     const sourceUrl = String(body.url ?? "");
     let sourceOrigin = "";
