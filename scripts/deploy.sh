@@ -49,7 +49,7 @@ echo "== 备份 → $BACKUP"
 remote "set -e; mkdir -p '$BACKUP'; cd /opt/pia; cp -a src public package.json package-lock.json '$BACKUP'/"
 
 echo "== 上传"
-COPYFILE_DISABLE=1 tar czf - --exclude='._*' --exclude='.DS_Store' --exclude='*.bak' "${FILES[@]}" \
+COPYFILE_DISABLE=1 tar czf - --no-mac-metadata --no-xattrs --exclude='._*' --exclude='.DS_Store' --exclude='*.bak' "${FILES[@]}" \
   | remote "set -e; cd /opt/pia; mkdir -p .deploy-$TS; tar xzf - -C .deploy-$TS; \
       find .deploy-$TS -name '._*' -delete; \
       rm -rf src public; mv .deploy-$TS/src src; mv .deploy-$TS/public public; \
