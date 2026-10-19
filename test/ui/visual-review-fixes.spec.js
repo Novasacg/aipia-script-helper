@@ -64,7 +64,14 @@ test('dense annotated scripts keep useful reading space across resolution bounda
   ]) {
     await test.step(width + '×' + height, async () => {
       await page.setViewportSize({ width, height });
-      await expect(page.locator('#analysis-panel')).toBeInViewport({ visible: width >= 1180 });
+      // 宽屏(≥1180)分析是右侧栏；更窄时是屏外抽屉(translateX + visibility:hidden),未打开时不可见。
+      const panel = page.locator('#analysis-panel');
+      if (width >= 1180) {
+        await expect(panel).toBeInViewport();
+      } else {
+        await expect(panel).not.toBeInViewport();
+        await expect(panel).toBeHidden();
+      }
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width + 1);
       const firstLine = await page.locator('.dialogue').first().boundingBox();
       // Even short landscape and zoomed windows expose the beginning of the script.
