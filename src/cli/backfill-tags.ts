@@ -10,7 +10,7 @@
  *   --no-upstream         不向爱Pia戏补抓上游 tag
  */
 import { activeLlmKey, loadConfig } from "../config.ts";
-import { fetchArticleDetail } from "../core/fetcher.ts";
+import { fetchArticleDetail, setAipiaxiAuthKey } from "../core/fetcher.ts";
 import { configForTask } from "../core/settings.ts";
 import { generateTags, loadTags, saveAiTags, tagInputFingerprint, TAG_PROMPT_VERSION } from "../core/tags.ts";
 import { FsStore } from "../storage/fs-store.ts";
@@ -46,6 +46,7 @@ function parse(args: string[]): Options {
 async function main() {
   const opts = parse(process.argv.slice(2));
   const base = loadConfig(process.env);
+  setAipiaxiAuthKey(base.aipiaxiAuthKey);
   const store = new FsStore(base.dataDir);
   const config = await configForTask(store, base, "tag");
   if (opts.generate && !activeLlmKey(config)) throw new Error("分类标签任务没有可用的模型密钥");
