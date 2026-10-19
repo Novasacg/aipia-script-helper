@@ -12,6 +12,10 @@ export function renderScript(container, doc) {
   const mainRoles = doc.roles.filter((r) => !r.voiceEffect);
   const roleCh = Math.min(4, Math.max(2, ...(mainRoles.length ? mainRoles : doc.roles).map((r) => nameLen(r.name))));
   container.style.setProperty("--role-w", `${roleCh}em`);
+  // 制作信息(编剧/CV 名单、版权、招募群等)只在显示层收进一行可展开的折叠;段落和编号不变
+  const clutterRanges = Array.isArray(doc.clutter?.ranges) ? doc.clutter.ranges : [];
+  const rangeOf = (index) => clutterRanges.find((r) => index >= r.start && index <= r.end) ?? null;
+  let fold = null;
 
   for (const p of doc.paragraphs) {
     // 原文里的空标题/空行只会在版面上留一块空白
@@ -149,7 +153,24 @@ export function renderScript(container, doc) {
     }
     // 分析证据使用稳定的正文 #index 定位；所有可见段落都可被点击跳转，不只台词。
     el.dataset.paragraphIndex = String(p.index);
-    container.appendChild(el);
+    const range = rangeOf(p.index);
+    if (!range) {
+      fold = null;
+      container.appendChild(el);
+      continue;
+    }
+    if (!fold || fold.range !== range) {
+      const details = document.createElement("details");
+      details.className = "clutter-fold";
+      const summary = document.createElement("summary");
+      summary.className = "clutter-summary";
+      details.append(summary);
+      container.appendChild(details);
+      fold = { range, details, summary, count: 0 };
+    }
+    fold.details.append(el);
+    if (p.type !== "boundary") fold.count++;
+    fold.summary.textContent = `制作信息 · ${fold.count} 段`;
   }
   return { lineEls };
 }

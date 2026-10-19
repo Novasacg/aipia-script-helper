@@ -1,7 +1,7 @@
 import { HttpError, annotateSSE, api, setUnauthorizedHandler, uploadFileSSE, watchAnnotationSSE } from "./api.js?v=13";
 import { applyAnnotations, clearLineToggle, initAnnotationControls, syncAnnotationToggles } from "./annotations.js?v=10";
 import { bookmarkletHref } from "./bookmarklet.js?v=3";
-import { applyMyRoles, renderScript } from "./reader.js?v=12";
+import { applyMyRoles, renderScript } from "./reader.js?v=13";
 import { createRequestScope } from "./request-scope.js?v=1";
 import { renderRoleChips, roleColor } from "./roles.js?v=4";
 import {
@@ -10,7 +10,7 @@ import {
 } from "./settings.js?v=2";
 import { initThemeSegments } from "./theme.js?v=3";
 import { initReaderFontSize, initReaderBold } from "./reader-font.js?v=5";
-import { openPrintExport } from "./print-export.js?v=22";
+import { openPrintExport } from "./print-export.js?v=23";
 import { askConfirm, askHint } from "./prompt-dialog.js?v=3";
 import { aiStyleColor, aiStyleScore, aiTraceColor, aiTraceIndex, appendAiAssessment, appendAiStyle } from "./ai-assessment.js?v=6";
 import { focusEvidenceTarget } from "./evidence-focus.js?v=1";
@@ -1317,7 +1317,9 @@ function revealAnalysisReference(ref) {
     showStatus("这处引用与当前正文不匹配，请重新生成分析。", true);
     return;
   }
-  const target = [...$("reader").children].find((element) => element.dataset.paragraphIndex === String(paragraph.index));
+  const target = [...$("reader").querySelectorAll("[data-paragraph-index]")].find((element) => element.dataset.paragraphIndex === String(paragraph.index));
+  const fold = target?.closest("details.clutter-fold");
+  if (fold) fold.open = true; // 引用落在折叠的制作信息里时先展开
   if (!target) {
     showStatus("这处原文暂时无法定位。", true);
     return;

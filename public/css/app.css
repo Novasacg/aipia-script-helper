@@ -612,6 +612,18 @@ body.reader-bold #reader { -webkit-text-stroke: 0.3px currentColor; }
 .narration.center { margin-bottom: 4px; font-size: 0.94em; line-height: 1.7; }
 .heading { text-align: center; font-weight: 600; margin: 20px 0 10px; font-size: 1.08em; letter-spacing: 0.06em; }
 #reader > .heading:first-child, #reader > .prelude:first-child { margin-top: 4px; }
+/* 制作信息折叠：一行安静的小字，点开看原文;无三角、无悬停/按下反馈，只保留键盘焦点环 */
+.clutter-fold { margin: 6px 0; }
+.clutter-fold > summary {
+  display: block; list-style: none; cursor: default; user-select: none;
+  color: var(--muted); font-size: 13px; line-height: 1.6; padding: 2px 0;
+  -webkit-tap-highlight-color: transparent;
+}
+.clutter-fold > summary::-webkit-details-marker { display: none; }
+.clutter-fold > summary::marker { content: ""; }
+.clutter-fold > summary:focus { outline: none; }
+.clutter-fold > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+.clutter-fold[open] > summary { margin-bottom: 4px; }
 .prelude {
   text-align: center; font-weight: 600; color: var(--accent);
   border-top: 1px solid var(--line); border-bottom: 1px solid var(--line);
@@ -1209,6 +1221,7 @@ body.has-mine .pia-export-root .dialogue:not(.mine) .text { color: var(--ink) !i
 /* ── 导出 PDF(浏览器打印增强) ── */
 @page { margin: 11mm 15mm; } /* 默认;runExport 会按版式注入 size 覆盖 */
 @media print {
+  .clutter-fold:not(.print-keep) { display: none; }
   /* 一律浅色纸面(覆盖深色主题) */
   :root, :root[data-theme="dark"] {
     --on-accent: #fff; --on-tag: #fff;

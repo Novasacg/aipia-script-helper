@@ -63,7 +63,20 @@ const DEFAULTS = {
   performance: true,
   scene: true,
   subtext: true,
+  credits: false,
 };
+
+/** 制作信息折叠：默认不导出;勾选时去掉「制作信息 · N 段」那一行，原文按普通段落排版 */
+function applyCreditsPref(root, include) {
+  for (const fold of root.querySelectorAll("details.clutter-fold")) {
+    if (!include) {
+      fold.remove();
+      continue;
+    }
+    fold.querySelector(":scope > summary")?.remove();
+    fold.replaceWith(...fold.childNodes);
+  }
+}
 
 function loadPrefs() {
   const ann = getAnnPrefs();
@@ -129,6 +142,7 @@ export function openPrintExport(getState) {
   const prefs = loadPrefs();
   if (!hasAnalysis) prefs.analysis = false;
   if (!hasMine) prefs.highlightMine = false;
+  const hasCredits = Boolean(snapshot.reader?.querySelector(".clutter-fold"));
 
   modalOpen = true;
   const trigger = document.activeElement;
@@ -162,6 +176,7 @@ export function openPrintExport(getState) {
           <label class="pia-check"><input type="checkbox" data-k="cover"> <span>封面页(标题 · 简介 · 角色表 · 日期)</span></label>
           <label class="pia-check"><input type="checkbox" data-k="analysis"> <span>剧本分析(简介 · 人物 · 评分)</span><span class="pia-na" data-na-analysis hidden>未生成</span></label>
           <label class="pia-check"><input type="checkbox" data-k="highlightMine"> <span>高亮「我的角色」</span><span class="pia-na" data-na-mine hidden>未设置</span></label>
+          <label class="pia-check" data-credits-row hidden><input type="checkbox" data-k="credits"> <span>制作信息(编剧、后期、版权等)</span></label>
         </div>
         <div class="pia-field">
           <div class="pia-field-label">台词标注</div>
@@ -187,7 +202,7 @@ export function openPrintExport(getState) {
   renderLayoutHint();
   dialog.querySelectorAll('input[name="pe-layout"]').forEach((r) => (r.onchange = renderLayoutHint));
 
-  for (const key of ["cover", "analysis", "highlightMine", "performance", "scene", "subtext"]) {
+  for (const key of ["cover", "analysis", "highlightMine", "performance", "scene", "subtext", "credits"]) {
     const input = q(`input[data-k="${key}"]`);
     input.checked = Boolean(prefs[key]);
   }
@@ -195,6 +210,7 @@ export function openPrintExport(getState) {
     q('input[data-k="analysis"]').disabled = true;
     q("[data-na-analysis]").hidden = false;
   }
+  q("[data-credits-row]").hidden = !hasCredits;
   if (!hasMine) {
     q('input[data-k="highlightMine"]').disabled = true;
     q("[data-na-mine]").hidden = false;
@@ -212,6 +228,7 @@ export function openPrintExport(getState) {
     performance: q('input[data-k="performance"]').checked,
     scene: q('input[data-k="scene"]').checked,
     subtext: q('input[data-k="subtext"]').checked,
+    credits: hasCredits && q('input[data-k="credits"]').checked,
   });
 
   const restoreFocus = () => {
@@ -386,6 +403,7 @@ function buildExportRoot(snapshot, prefs) {
     const clone = reader.cloneNode(true);
     clone.removeAttribute("id");
     clone.classList.add("export-reader");
+    applyCreditsPref(clone, Boolean(prefs.credits));
     for (const toggle of clone.querySelectorAll(".ann-toggle")) toggle.remove();
     // 折叠态台词行是可点开关;导出纸面上只是普通文本
     for (const line of clone.querySelectorAll(".dialogue.ann-foldable")) {
@@ -641,6 +659,7 @@ async function runImageDownload(snapshot, prefs) {
 async function runSystemPrint(snapshot, prefs) {
   exportBusy = true;
   const root = snapshot.main.cloneNode(true);
+  applyCreditsPref(root, Boolean(prefs.credits));
   for (const img of root.querySelectorAll("img")) img.loading = "eager";
   for (const block of root.querySelectorAll(".line-block, .para")) block.style.contentVisibility = "visible";
   const added = [];
