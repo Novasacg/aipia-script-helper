@@ -1,6 +1,6 @@
-import type { Context } from "hono";
 import type { KVStore } from "../storage/types.ts";
 import { getJson, putJson } from "../storage/types.ts";
+import { withAccountWrite } from "./account-lifecycle.ts";
 
 export type AuditAction =
   | "login"
@@ -24,19 +24,6 @@ export interface AuditEvent {
 interface GeoInfo {
   region: string; // 展示用:国家 省 市
   regionKey: string; // 去重用:国家/省(同省不同市不算两地区,降低误报)
-}
-
-/**
- * 真实客户端 IP。Caddy 反代会把客户端 IP 追加到 X-Forwarded-For 末尾,
- * 取**最后一跳**(Caddy 实际观测到的连接来源)而非第一跳——第一跳可被客户端伪造。
- */
-export function clientIp(c: Context): string {
-  const xff = c.req.header("x-forwarded-for");
-  if (xff) {
-    const parts = xff.split(",").map((s) => s.trim()).filter(Boolean);
-    if (parts.length) return parts[parts.length - 1];
-  }
-  return c.req.header("x-real-ip")?.trim() || "";
 }
 
 const isPrivate = (ip: string) =>
@@ -91,14 +78,12 @@ function eventKey(ts: string): string {
   return `audit:${safe}-${rand}`;
 }
 
-export async function logEvent(
+async function persistEvent(
   store: KVStore,
-  evt: Omit<AuditEvent, "ts" | "region"> & { region?: string },
+  evt: Omit<AuditEvent, "ts">,
 ): Promise<void> {
-  let region = evt.region;
-  if (region === undefined) region = (await lookupGeo(store, evt.ip)).region;
   const ts = new Date().toISOString();
-  const full: AuditEvent = { ...evt, region, ts };
+  const full: AuditEvent = { ...evt, ts };
   await putJson(store, eventKey(ts), full);
   // 偶尔修剪,控制总量
   if (Math.random() < 0.03) {
@@ -109,20 +94,12 @@ export async function logEvent(
   }
 }
 
-/** 从 Hono 上下文取已鉴权身份并记录一条事件(业务接口用) */
-export async function recordAction(
+export async function logEvent(
   store: KVStore,
-  c: Context,
-  action: AuditAction,
-  target?: string,
+  evt: Omit<AuditEvent, "ts" | "region"> & { region?: string },
 ): Promise<void> {
-  const identity = c.get("identity") as { slug: string; name: string } | undefined;
-  if (!identity) return;
-  try {
-    await logEvent(store, { slug: identity.slug, name: identity.name, action, target, ip: clientIp(c) });
-  } catch {
-    /* 审计失败不影响主流程 */
-  }
+  const region = evt.region ?? (await lookupGeo(store, evt.ip)).region;
+  await withAccountWrite(store, evt.slug, () => persistEvent(store, { ...evt, region }));
 }
 
 export async function recentEvents(store: KVStore, limit = 200): Promise<AuditEvent[]> {
@@ -150,25 +127,39 @@ export async function recordLogin(
   ip: string,
 ): Promise<void> {
   const geo = await lookupGeo(store, ip);
-  const now = new Date().toISOString();
-  const key = `seclogin:${user.slug}`;
-  const rec = (await getJson<LoginSecurity>(store, key)) ?? {
-    slug: user.slug,
-    name: user.name,
-    regions: {},
-  };
-  rec.name = user.name;
-  const r = rec.regions[geo.regionKey];
-  if (r) {
-    r.lastIp = ip || r.lastIp;
-    r.lastAt = now;
-    r.count += 1;
-    r.region = geo.region;
-  } else {
-    rec.regions[geo.regionKey] = { region: geo.region, lastIp: ip, firstAt: now, lastAt: now, count: 1 };
-  }
-  await putJson(store, key, rec);
-  await logEvent(store, { slug: user.slug, name: user.name, action: "login", ip, region: geo.region });
+  await withAccountWrite(store, user.slug, async () => {
+    const now = new Date().toISOString();
+    const key = `seclogin:${user.slug}`;
+    const rec = (await getJson<LoginSecurity>(store, key)) ?? {
+      slug: user.slug,
+      name: user.name,
+      regions: {},
+    };
+    rec.name = user.name;
+    const region = rec.regions[geo.regionKey];
+    if (region) {
+      region.lastIp = ip || region.lastIp;
+      region.lastAt = now;
+      region.count += 1;
+      region.region = geo.region;
+    } else {
+      rec.regions[geo.regionKey] = {
+        region: geo.region,
+        lastIp: ip,
+        firstAt: now,
+        lastAt: now,
+        count: 1,
+      };
+    }
+    await putJson(store, key, rec);
+    await persistEvent(store, {
+      slug: user.slug,
+      name: user.name,
+      action: "login",
+      ip,
+      region: geo.region,
+    });
+  });
 }
 
 export interface SecurityRow {

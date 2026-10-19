@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile, unlink, readdir } from "node:fs/promises";
+import { mkdir, readFile, writeFile, unlink, readdir, rename } from "node:fs/promises";
 import { join, dirname } from "node:path";
 import type { KVStore } from "./types.ts";
 
@@ -39,8 +39,17 @@ export class FsStore implements KVStore {
 
   async put(key: string, value: string): Promise<void> {
     const file = this.fileFor(key);
-    await mkdir(dirname(file), { recursive: true });
-    await writeFile(file, value, "utf8");
+    const dir = dirname(file);
+    await mkdir(dir, { recursive: true });
+    // 同目录 tmp + rename:崩溃/杀进程不会留下半截 JSON(同文件系统上 rename 原子)。
+    const tmp = join(dir, `.${encodeURIComponent(key)}.${process.pid}.${Date.now()}.tmp`);
+    try {
+      await writeFile(tmp, value, "utf8");
+      await rename(tmp, file);
+    } catch (err) {
+      await unlink(tmp).catch(() => {});
+      throw err;
+    }
   }
 
   async delete(key: string): Promise<void> {

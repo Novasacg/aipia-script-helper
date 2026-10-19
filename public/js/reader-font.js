@@ -7,14 +7,17 @@
 const KEY = "pia.readerFontSize";
 const MIN = 13;
 const MAX = 22;
-const DEF = 16;
+// Only the default follows available space. An explicit reading preference wins.
+const mobileScreen = matchMedia("(max-width: 768px)");
+const compactScreen = matchMedia("(max-width: 1440px), (max-height: 800px)");
+const defaultFontSize = () => mobileScreen.matches ? 16 : compactScreen.matches ? 14 : 15;
 const BOLD_KEY = "pia.readerBold";
 
 const clamp = (n) => Math.min(MAX, Math.max(MIN, n));
 
 export const getReaderFontSize = () => {
   const v = parseInt(localStorage.getItem(KEY), 10);
-  return Number.isFinite(v) ? clamp(v) : DEF;
+  return Number.isFinite(v) ? clamp(v) : defaultFontSize();
 };
 
 const applyFontSize = (fs) => document.documentElement.style.setProperty("--reader-fs", fs + "px");
@@ -41,6 +44,8 @@ export function initReaderFontSize(decBtn, incBtn, label) {
     render();
   };
   render();
+  mobileScreen.addEventListener("change", render);
+  compactScreen.addEventListener("change", render);
   decBtn.onclick = () => set(getReaderFontSize() - 1);
   incBtn.onclick = () => set(getReaderFontSize() + 1);
 }

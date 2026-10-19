@@ -1,13 +1,19 @@
-import { annotateSSE, api, uploadFileSSE } from "./api.js?v=2";
-import { applyAnnotations, initAnnotationControls } from "./annotations.js?v=1";
-import { bookmarkletHref } from "./bookmarklet.js";
-import { applyMyRoles, renderScript } from "./reader.js?v=3";
-import { renderRoleChips, roleColor } from "./roles.js";
-import { getMyRoles, getToken, setMyRoles, setToken } from "./settings.js";
-import { initThemeToggle } from "./theme.js";
-import { initReaderFontSize, initReaderBold } from "./reader-font.js?v=2";
-import { openPrintExport } from "./print-export.js?v=7";
-import { askHint } from "./prompt-dialog.js?v=1";
+import { HttpError, annotateSSE, api, setUnauthorizedHandler, uploadFileSSE, watchAnnotationSSE } from "./api.js?v=9";
+import { applyAnnotations, initAnnotationControls, syncAnnotationToggles } from "./annotations.js?v=8";
+import { bookmarkletHref } from "./bookmarklet.js?v=2";
+import { applyMyRoles, renderScript } from "./reader.js?v=12";
+import { createRequestScope } from "./request-scope.js?v=1";
+import { renderRoleChips, roleColor } from "./roles.js?v=4";
+import {
+  forgetRecent, getAnalysisOpen, getMyRoles, getReadPos, getRecent,
+  setAnalysisOpen, setMyRoles, setReadPos, setToken, touchRecent,
+} from "./settings.js?v=2";
+import { initThemeSegments } from "./theme.js?v=3";
+import { initReaderFontSize, initReaderBold } from "./reader-font.js?v=5";
+import { openPrintExport } from "./print-export.js?v=20";
+import { askHint } from "./prompt-dialog.js?v=2";
+import { aiTraceColor, aiTraceIndex, appendAiAssessment } from "./ai-assessment.js?v=5";
+import { focusEvidenceTarget } from "./evidence-focus.js?v=1";
 
 const $ = (id) => document.getElementById(id);
 
@@ -18,169 +24,440 @@ const on = (id, event, handler) => {
   else console.warn(`元素缺失,跳过绑定: #${id}(页面可能是旧缓存,请强制刷新)`);
 };
 
-let current = null; // { doc, lineEls }
-let annotating = false;
-let annotateController = null; // 进行中标注的 AbortController(暂停用)
-let annStatus = "none"; // none(未标) | partial(部分,可续标) | complete(已完成)
-let analysisState = { score: null, aiprob: null, overview: null };
-let generatingPart = {};
+const readerScope = createRequestScope();
+let current = null; // { doc, lineEls, readerToken }
+let annotationRun = null;
+let annotationRunSeq = 0;
+let annotationProgressHideTimer = null;
+let annStatus = "none"; // none(未标) | partial(部分,可续标) | complete(已完成) | loading | error
+let annotationItems = {};
+let analysisState = null;
+let analysisLoading = false;
+let analysisLoadError = "";
+let analysisError = "";
+let analysisRun = null;
+let analysisRunSeq = 0;
+let analysisSheetOpen = false;
+const wideAnalysisQuery = matchMedia("(min-width: 1180px)");
+let listRequestSeq = 0;
+let libraryItems = null; // 最近一次拉到的书架;null = 还没加载
+let libraryScrollY = 0;
+let enteredFromLibrary = false; // 从书架点进来的:返回键直接退回历史,地址栏不留痕
+const ANNOTATION_REVEAL_INTERVAL_MS = 40;
 
-/* ── 状态提示 ── */
+/* ── 状态提示(可带一个操作按钮,如「撤销」) ── */
 let statusTimer;
-function showStatus(message, sticky = false) {
+let statusAction = null;
+function showStatus(message, options = false) {
+  const { sticky = false, action = null } = typeof options === "object" ? options : { sticky: options };
   const el = $("status");
-  el.textContent = message;
+  $("status-text").textContent = message;
+  const actionBtn = $("status-action");
+  statusAction = action;
+  actionBtn.hidden = !action;
+  actionBtn.textContent = action?.label ?? "";
+  el.classList.toggle("has-action", Boolean(action));
   el.hidden = false;
   clearTimeout(statusTimer);
-  if (!sticky) statusTimer = setTimeout(() => (el.hidden = true), 5000);
+  if (!sticky) statusTimer = setTimeout(hideStatus, action ? 7000 : 5000);
+}
+function hideStatus() {
+  clearTimeout(statusTimer);
+  statusAction = null;
+  $("status").hidden = true;
 }
 
-/* ── 剧本列表 ── */
+const isAbortError = (err) => err?.name === "AbortError";
+const isMissingError = (err) => err instanceof HttpError && err.status === 404;
+const isReaderCurrent = (readerToken) =>
+  readerScope.isCurrent(readerToken) && current?.readerToken === readerToken;
+
+function readerRequest(readerToken, request) {
+  const controller = new AbortController();
+  const unregister = readerScope.register(readerToken, controller);
+  return Promise.resolve()
+    .then(() => request(controller.signal))
+    .finally(unregister);
+}
+
+const settle = (promise) => promise.then(
+  (value) => ({ value, error: null }),
+  (error) => ({ value: null, error }),
+);
+
+/* ── 两个视图:书架(首页)/ 阅读 ── */
+const currentView = () => document.documentElement.dataset.view === "reader" ? "reader" : "library";
+
+function setView(view) {
+  const prev = currentView();
+  if (prev === "library" && view === "reader") libraryScrollY = scrollY;
+  document.documentElement.dataset.view = view;
+  closePopover({ restoreFocus: false });
+  syncViewInert();
+  if (prev !== view && view === "library") {
+    // 阅读进度和「最近读过」排序都在本地,回到书架就地重画,不必等网络
+    renderLibrary();
+    requestAnimationFrame(() => scrollTo(0, libraryScrollY));
+  }
+}
+
+function syncViewInert() {
+  const view = currentView();
+  $("library").inert = !readerUnlocked || view !== "library";
+  $("main").inert = !readerUnlocked || view !== "reader";
+  syncAnalysisPanel();
+}
+
+function setReaderEmpty(message) {
+  const reader = $("reader");
+  reader.textContent = "";
+  if (!message) return;
+  const empty = document.createElement("div");
+  empty.className = "empty-state";
+  empty.textContent = message;
+  reader.append(empty);
+}
+
+function clearCurrent({ clearHash = false } = {}) {
+  const readerToken = readerScope.advance();
+
+  if (annotationRun?.progressTimer) clearInterval(annotationRun.progressTimer);
+  cancelAnnotationReveal(annotationRun);
+  annotationRun = null;
+  if (annotationProgressHideTimer) clearTimeout(annotationProgressHideTimer);
+  annotationProgressHideTimer = null;
+
+  if (analysisRun?.timer) clearInterval(analysisRun.timer);
+  analysisRun = null;
+  analysisState = null;
+  analysisLoading = false;
+  analysisLoadError = "";
+  analysisError = "";
+  analysisSheetOpen = false;
+  annStatus = "none";
+  annotationItems = {};
+  current = null;
+  closePopover({ restoreFocus: false });
+  titleObserver?.disconnect();
+
+  $("reader-header").hidden = true;
+  $("analysis-panel").hidden = true;
+  $("reader-title").textContent = "";
+  $("bar-title").textContent = "";
+  $("reader-bar").classList.remove("show-title");
+  setDescription("");
+  $("source-badge").textContent = "";
+  $("source-badge").hidden = true;
+  $("role-chips").textContent = "";
+  setAnnProgress("");
+  setAnnMeter(null);
+  document.body.classList.remove("has-mine");
+  document.title = "爱Pia戏剧本辅助";
+  setReaderEmpty("");
+  renderAnnButtons();
+  syncAnalysisPanel();
+  updateNextMine();
+
+  if (clearHash && location.hash) {
+    history.replaceState(null, "", `${location.pathname}${location.search}`);
+  }
+  return readerToken;
+}
+
+/* ── 书架 ── */
+
+/** 和服务端 extractArticleId 同规则:纯数字本号,或 aipiaxi 详情页链接 */
+function scriptRef(input) {
+  const s = input.trim();
+  if (/^\d+$/.test(s)) return s;
+  try {
+    const u = new URL(s);
+    if (!/(^|\.)aipiaxi\.com$/.test(u.hostname)) return null;
+    const m = u.pathname.match(/^\/article-detail\/(\d+)/) ??
+      u.pathname.match(/^\/article\/(\d+)\/detail/) ??
+      u.pathname.match(/^\/Index\/post\/id\/(\d+)/i);
+    return m ? m[1] : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 最近打开的排最前,其余保持服务端(加入书架时间)的顺序 */
+function sortedLibrary() {
+  if (!libraryItems) return [];
+  const recent = getRecent();
+  return libraryItems
+    .map((item, index) => ({ item, index, at: recent[item.id] ?? 0 }))
+    .sort((a, b) => b.at - a.at || a.index - b.index)
+    .map(({ item }) => item);
+}
+
+function libraryMatches() {
+  const query = $("script-url").value.trim();
+  const items = sortedLibrary();
+  if (!query) return items;
+  const ref = scriptRef(query);
+  if (ref) return items.filter((item) => String(item.id) === ref);
+  const q = query.toLowerCase();
+  return items.filter((item) => item.title.toLowerCase().includes(q) || String(item.id).includes(q));
+}
+
+function syncOmni() {
+  const query = $("script-url").value.trim();
+  const ref = query ? scriptRef(query) : null;
+  const btn = $("btn-fetch");
+  const hint = $("omni-hint");
+  $("omni-clear").hidden = !$("script-url").value;
+  if (btn.dataset.busy) return;
+  if (!query) {
+    btn.textContent = "添加";
+    btn.disabled = false;
+    hint.textContent = "";
+  } else if (ref) {
+    const owned = libraryItems?.some((item) => String(item.id) === ref);
+    btn.textContent = owned ? "打开" : "添加";
+    btn.disabled = false;
+    hint.textContent = owned ? `本号 ${ref} 已在书架,回车直接打开` : `回车添加本号 ${ref}`;
+  } else {
+    const count = libraryMatches().length;
+    btn.textContent = "打开";
+    btn.disabled = count === 0;
+    hint.textContent = count
+      ? `书架里找到 ${count} 个,回车打开第一个`
+      : "书架里没有匹配的剧本。添加新剧本请粘贴本号或爱Pia戏链接";
+  }
+}
+
+/** 「3 小时前」这类粗略时间,书架上够用了 */
+function timeAgo(ts) {
+  const minutes = Math.round((Date.now() - ts) / 60000);
+  if (minutes < 2) return "刚刚";
+  if (minutes < 60) return `${minutes} 分钟前`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 24) return `${hours} 小时前`;
+  const days = Math.round(hours / 24);
+  return days < 30 ? `${days} 天前` : new Date(ts).toLocaleDateString("zh-CN");
+}
+
+/** 书架顶部的「继续阅读」:上次读到一半的那本,一键接着读 */
+function renderContinueCard() {
+  const card = $("continue-card");
+  const recent = getRecent();
+  const query = $("script-url").value.trim();
+  const last = query ? null : sortedLibrary().find((item) => recent[item.id]);
+  const pos = last ? getReadPos(last.id) : null;
+  card.hidden = !last || !pos || pos.p < 3 || pos.p >= 97;
+  if (card.hidden) return;
+  card.href = `#${encodeURIComponent(last.id)}`;
+  card.onclick = (event) => {
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    enteredFromLibrary = true;
+  };
+  $("continue-title").textContent = last.title;
+  $("continue-meta").textContent = `读到 ${pos.p}% · ${timeAgo(recent[last.id])}`;
+  $("continue-progress").style.width = `${pos.p}%`;
+}
+
+function renderLibrary() {
+  renderContinueCard();
+  const ul = $("script-list");
+  // 重绘会换掉节点:记住键盘焦点停在哪一本的哪个按钮上,画完放回去
+  const active = document.activeElement;
+  const focusedRow = active instanceof Element ? active.closest("#script-list li[data-id]") : null;
+  const focusPart = active?.classList?.contains("del") ? ".del" : ".grow";
+  ul.textContent = "";
+  $("shelf-count").textContent = libraryItems?.length ? String(libraryItems.length) : "";
+  const empty = (text) => {
+    const li = document.createElement("li");
+    li.className = "empty";
+    li.textContent = text;
+    ul.append(li);
+  };
+  if (!libraryItems) return empty("正在加载书架…");
+  if (!libraryItems.length) return empty("书架还是空的。在上面粘贴爱Pia戏剧本链接或本号,剧本就会出现在这里");
+
+  const items = libraryMatches();
+  if (!items.length) return empty("没有匹配的剧本");
+  for (const item of items) ul.append(libraryRow(item));
+  if (focusedRow) {
+    const row = [...ul.children].find((li) => li.dataset.id === focusedRow.dataset.id);
+    row?.querySelector(focusPart)?.focus({ preventScroll: true });
+  }
+  syncOmni();
+}
+
+function libraryRow(item) {
+  const li = document.createElement("li");
+  li.dataset.id = item.id;
+
+  const grow = document.createElement("a");
+  grow.className = "grow";
+  grow.href = `#${encodeURIComponent(item.id)}`;
+  // 用浏览器原生的 hash 跳转(可新标签打开、可后退);hashchange 负责打开
+  grow.onclick = (event) => {
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    enteredFromLibrary = true;
+  };
+  const name = document.createElement("span");
+  name.className = "name";
+  name.textContent = item.title;
+  name.title = item.title;
+  const meta = document.createElement("span");
+  meta.className = "meta";
+  const bits = [item.source === "upload" ? "文件导入" : `本号 ${item.id}`, `${item.dialogueCount} 句`];
+  meta.append(document.createTextNode(bits.join(" · ")));
+  if (item.hasAnnotations) {
+    const mark = document.createElement("span");
+    mark.className = "ann-mark";
+    mark.textContent = "已标注";
+    meta.append(mark);
+  }
+  if (item.maybeTruncated) {
+    const warn = document.createElement("span");
+    warn.className = "meta-warn";
+    warn.textContent = "可能不完整";
+    meta.append(warn);
+  }
+  const pos = getReadPos(item.id);
+  if (pos?.p >= 3) {
+    const read = document.createElement("span");
+    read.className = "meta-read";
+    read.textContent = pos.p >= 97 ? "已读完" : `读到 ${pos.p}%`;
+    meta.append(read);
+  }
+  grow.append(name, meta);
+
+  const del = document.createElement("button");
+  del.type = "button";
+  del.className = "del";
+  del.innerHTML = '<svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M7 7l10 10M17 7 7 17"/></svg>';
+  del.title = "移出书架";
+  del.setAttribute("aria-label", `移出《${item.title}》`);
+  del.onclick = (event) => {
+    event.stopPropagation();
+    void removeFromShelf(item);
+  };
+  li.append(grow, del);
+  return li;
+}
+
 async function refreshList() {
+  if (!readerUnlocked) return;
+  const requestSeq = ++listRequestSeq;
+  const isCurrentRequest = () => readerUnlocked && requestSeq === listRequestSeq;
   try {
     const list = await api.listScripts();
-    const ul = $("script-list");
-    ul.textContent = "";
-    if (list.length === 0) {
+    if (!isCurrentRequest()) return;
+    const next = Array.isArray(list) ? list : [];
+    // 内容没变就不重画,滚动和焦点都不动
+    if (libraryItems && JSON.stringify(next) === JSON.stringify(libraryItems)) return;
+    libraryItems = next;
+    renderLibrary();
+  } catch (err) {
+    if (!isCurrentRequest()) return;
+    if (!libraryItems) {
+      libraryItems = null;
+      $("script-list").textContent = "";
       const li = document.createElement("li");
       li.className = "empty";
-      li.textContent = "书架为空,抓取或导入剧本后会出现在这里";
-      ul.appendChild(li);
-      return;
+      li.textContent = `书架加载失败:${err.message}`;
+      $("script-list").append(li);
     }
-    for (const item of list) {
-      const li = document.createElement("li");
-      li.dataset.id = item.id;
-      if (current?.doc.id === item.id) li.classList.add("active");
-
-      const grow = document.createElement("div");
-      grow.className = "grow";
-      const name = document.createElement("div");
-      name.className = "name";
-      name.textContent = (item.hasAnnotations ? "✨ " : "") + item.title;
-      const meta = document.createElement("div");
-      meta.className = "meta";
-      meta.textContent =
-        `本号 ${item.id} · ${item.dialogueCount}句台词 · ${sourceLabel(item.source)}` +
-        (item.maybeTruncated ? " · 可能不完整" : "");
-      grow.append(name, meta);
-
-      const del = document.createElement("button");
-      del.className = "del";
-      del.textContent = "✕";
-      del.title = "移出我的书架";
-      del.onclick = async (e) => {
-        e.stopPropagation();
-        if (!confirm(`把《${item.title}》移出我的书架?(不影响他人,重新打开链接即可找回)`)) return;
-        await api.deleteScript(item.id);
-        if (current?.doc.id === item.id) {
-          current = null;
-          $("reader-header").hidden = true;
-          $("analysis-panel").hidden = true;
-          $("reader").innerHTML = '<div class="empty-state">从左侧添加或选择一个剧本开始</div>';
-        }
-        refreshList();
-      };
-
-      li.append(grow, del);
-      li.onclick = () => {
-        openScript(item.id);
-        closeSidebar();
-      };
-      ul.appendChild(li);
-    }
-  } catch (err) {
-    showStatus(`加载列表失败:${err.message}`);
+    showStatus(`加载书架失败:${err.message}`);
   }
 }
 
-const sourceLabel = (s) =>
-  ({ "public-fetch": "公开抓取", "cookie-fetch": "Cookie代抓", bookmarklet: "书签导入", upload: "文件导入" })[s] ?? s;
-
-/* ── 打开剧本 ── */
-async function openScript(id) {
-  // 三个请求并行发起:标注/分析只依赖 id,不必等正文返回再串行请求
-  // (云端逐个往返是"加载缓慢"的主因;并行后总耗时≈单次往返)
-  const scriptP = api.getScript(id);
-  const annP = api.getAnnotations(id).catch(() => null);
-  const anaP = api.getAnalysis(id).catch(() => null);
+/** 移出书架不再弹确认框:立刻生效,提示里给「撤销」(重新打开即放回书架) */
+async function removeFromShelf(item) {
   try {
-    const doc = await scriptP;
-    showDoc(doc);
-    // 打开成功后把地址栏同步到 #本号(便于复制分享、刷新保持、浏览器后退);
-    // 用 pushState 不会触发 hashchange、不会二次加载,且仅在 hash 实际变化时入栈——
-    // 后退/前进触发的打开(此时 location.hash 已等于目标)不再入栈,天然防循环。
-    const hash = "#" + encodeURIComponent(id);
-    if (location.hash !== hash) history.pushState(null, "", hash);
-    annStatus = "none"; // 新剧本先重置,标注缓存到了再更新
-    renderAnnButtons();
-    refreshList();
-    const ann = await annP;
-    if (ann && ann.items && Object.keys(ann.items).length) {
-      applyAnnotations(current.lineEls, ann.items);
-      annStatus = ann.complete === false ? "partial" : "complete";
-    } else {
-      annStatus = "none";
-    }
-    renderAnnButtons();
-    const a = await anaP;
-    if (a) {
-      analysisState = { score: a.score ?? null, aiprob: a.aiprob ?? null, overview: a.overview ?? null };
-    }
-    renderAnalysisPanel(); // 面板已在 showDoc 常驻显示,这里只更新已生成的内容
+    await api.deleteScript(item.id);
   } catch (err) {
-    showStatus(`打开失败:${err.message}`);
+    if (!isAbortError(err)) showStatus(`移出书架失败:${err.message}`, true);
+    return;
   }
-}
-
-function showDoc(doc) {
-  const { lineEls } = renderScript($("reader"), doc);
-  current = { doc, lineEls };
-
-  $("reader-header").hidden = false;
-  analysisState = { score: null, aiprob: null, overview: null };
-  generatingPart = {};
-  showAnalysis(); // 分析面板常驻:打开剧本即显示三块,各块按需生成
-  $("reader-title").textContent = doc.title;
-  $("reader-desc").textContent = doc.description;
-  const badge = $("source-badge");
-  badge.textContent = sourceLabel(doc.source) + (doc.maybeTruncated ? " · 可能不完整,建议用书签导入全文" : "");
-  badge.className = "badge" + (doc.maybeTruncated ? " warn" : "");
-
-  showDocChips(doc);
-  applyMyRoles($("reader"), getMyRoles(doc.id));
-  document.title = `${doc.title} - 爱Pia戏剧本辅助`;
-}
-
-function showDocChips(doc) {
-  const realRoles = doc.roles.filter((r) => !r.voiceEffect); // 干音角色是音效,不上"我的角色"
-  renderRoleChips($("role-chips"), realRoles, getMyRoles(doc.id), (roleName) => {
-    const cur = getMyRoles(doc.id);
-    const next = cur.includes(roleName) ? cur.filter((r) => r !== roleName) : [...cur, roleName];
-    setMyRoles(doc.id, next);
-    applyMyRoles($("reader"), next);
-    showDocChips(doc);
+  if (current?.doc.id === item.id) {
+    clearCurrent({ clearHash: true });
+    enteredFromLibrary = false;
+    setView("library");
+  }
+  forgetRecent(item.id);
+  if (libraryItems) libraryItems = libraryItems.filter((entry) => entry.id !== item.id);
+  renderLibrary();
+  showStatus(`已移出《${item.title}》`, {
+    action: {
+      label: "撤销",
+      run: async () => {
+        try {
+          await api.getScript(item.id); // 打开即收回书架
+          showStatus(`《${item.title}》已放回书架`);
+        } catch (err) {
+          showStatus(`撤销失败:${err.message}`, true);
+        }
+        await refreshList();
+      },
+    },
   });
+  void refreshList();
 }
 
-/* ── 抓取 ── */
+/** 从书架打开:走 hash,浏览器后退键自然回到书架 */
+function openFromLibrary(id) {
+  enteredFromLibrary = true;
+  const hash = `#${encodeURIComponent(id)}`;
+  if (location.hash === hash) openFromHash();
+  else location.hash = hash;
+}
+
+function goLibrary() {
+  if (enteredFromLibrary && location.hash) {
+    history.back();
+    return;
+  }
+  clearCurrent({ clearHash: true });
+  setView("library");
+  void refreshList();
+}
+
+/** 输入框:粘贴本号/链接即可添加;输入文字则在书架里搜索 */
 async function fetchScript() {
-  const input = $("script-url").value.trim();
-  if (!input) return showStatus("请输入剧本链接或数字 ID");
+  const input = $("script-url");
+  const query = input.value.trim();
+  if (!query) {
+    input.focus();
+    showStatus("粘贴爱Pia戏剧本链接或本号即可添加");
+    return;
+  }
+  const ref = scriptRef(query);
+  if (!ref) {
+    const first = libraryMatches()[0];
+    if (first) openFromLibrary(first.id);
+    else showStatus("书架里没有匹配的剧本;添加新剧本请粘贴本号或链接");
+    return;
+  }
   const btn = $("btn-fetch");
   btn.disabled = true;
+  btn.dataset.busy = "1";
+  btn.textContent = "添加中…";
+  const startToken = readerScope.current();
   try {
-    const doc = await api.addScript(input);
-    showDoc(doc);
-    $("script-url").value = "";
-    refreshList();
-    closeSidebar();
-    showStatus(doc.fromCache ? "已从缓存打开" : "抓取成功");
-    openScript(doc.id);
+    const doc = await api.addScript(query);
+    input.value = "";
+    void refreshList();
+    // 期间用户已经打开了别的剧本:不抢走,给个入口
+    if (!readerScope.isCurrent(startToken) || currentView() !== "library") {
+      showStatus(`已加入书架:《${doc.title || doc.id}》`, {
+        action: { label: "打开", run: () => openFromLibrary(doc.id) },
+      });
+      return;
+    }
+    if (!doc.fromCache) showStatus("已添加到书架");
+    openFromLibrary(doc.id);
   } catch (err) {
     showStatus(err.message, true);
   } finally {
+    delete btn.dataset.busy;
     btn.disabled = false;
+    syncOmni();
   }
 }
 
@@ -188,193 +465,773 @@ async function fetchScript() {
 async function uploadFile() {
   const input = $("file-input");
   const file = input.files && input.files[0];
-  if (!file) return showStatus("请先选择要导入的文件");
+  if (!file) return;
   const btn = $("btn-upload");
   btn.disabled = true;
   showStatus(`正在处理《${file.name}》…`, true);
   let result = null;
   let errMsg = null;
+  const startToken = readerScope.current();
   try {
     await uploadFileSSE(file, (event, data) => {
-      if (event === "stage") {
-        showStatus(data.message, true);
-      } else if (event === "progress") {
-        showStatus(`AI 整理中 ${data.done}/${data.total} 段…`, true);
-      } else if (event === "done") {
-        result = data;
-      } else if (event === "error") {
-        errMsg = data?.message ?? "导入失败";
-      }
+      if (event === "stage") showStatus(data.message, true);
+      else if (event === "progress") showStatus(`AI 整理中 ${data.done}/${data.total} 段…`, true);
+      else if (event === "done") result = data;
+      else if (event === "error") errMsg = data?.message ?? "导入失败";
     });
     if (errMsg) {
       showStatus(`导入失败:${errMsg}`, true);
     } else if (result) {
-      input.value = "";
-      refreshList();
-      closeSidebar();
-      showStatus(`已导入《${result.title}》(${result.dialogueCount} 句台词)`);
-      openScript(result.id);
+      void refreshList();
+      const done = `已导入《${result.title}》(${result.dialogueCount} 句台词)`;
+      if (!readerScope.isCurrent(startToken) || currentView() !== "library") {
+        showStatus(done, { action: { label: "打开", run: () => openFromLibrary(result.id) } });
+        return;
+      }
+      showStatus(done);
+      openFromLibrary(result.id);
     } else {
       showStatus("导入未完成,请重试", true);
     }
   } catch (err) {
     showStatus(`导入失败:${err.message}`, true);
   } finally {
+    input.value = "";
     btn.disabled = false;
   }
 }
 
-/* ── AI 标注:可暂停 / 续标 / 重标 ── */
+/** 爱Pia戏的 meta 简介以「标题,X发布的一个pia戏剧本,在爱pia戏网。剧情:」开头,只留剧情部分 */
+function cleanDescription(description, title) {
+  const text = (description || "").trim();
+  const plot = text.match(/发布的一个pia戏剧本[，,]\s*在爱pia戏网[。.]\s*(?:剧情[:：])?\s*([\s\S]*)$/i);
+  const cleaned = (plot ? plot[1] : text).trim();
+  return cleaned === (title || "").trim() ? "" : cleaned;
+}
 
-/** 按 annotating + annStatus 渲染标注按钮的形态 */
-function renderAnnButtons() {
-  const annBtn = $("btn-annotate"), reBtn = $("btn-reannotate");
-  if (!annBtn || !reBtn) return;
-  annBtn.disabled = false;
-  if (annotating) {
-    annBtn.hidden = false; annBtn.textContent = "⏸ 暂停";
-    reBtn.hidden = true;
-  } else if (annStatus === "complete") {
-    annBtn.hidden = true;
-    reBtn.hidden = false; reBtn.textContent = "重新标注";
-  } else if (annStatus === "partial") {
-    annBtn.hidden = false; annBtn.textContent = "▶ 继续标注";
-    reBtn.hidden = false; reBtn.textContent = "重新标注";
-  } else {
-    annBtn.hidden = false; annBtn.textContent = "✨ 生成 AI 标注";
-    reBtn.hidden = true;
+/** 简介默认收成两行;只有确实被截断时才显示「展开」 */
+function setDescription(text) {
+  const desc = $("reader-desc");
+  const toggle = $("desc-toggle");
+  desc.textContent = text;
+  desc.hidden = !text;
+  desc.classList.remove("expanded");
+  toggle.hidden = true;
+  toggle.setAttribute("aria-expanded", "false");
+  toggle.textContent = "展开";
+  if (!text) return;
+  requestAnimationFrame(() => {
+    toggle.hidden = desc.scrollHeight <= desc.clientHeight + 2;
+  });
+}
+
+/* ── 打开剧本 ── */
+async function openScript(id) {
+  const readerToken = clearCurrent();
+  setView("reader");
+  scrollTo(0, 0);
+  // 书架里已有的信息先上屏,正文到了再补全,点进来不会对着空白等
+  const known = libraryItems?.find((item) => String(item.id) === String(id));
+  if (known) {
+    $("bar-title").textContent = known.title;
+    document.title = `${known.title} - 爱Pia戏剧本辅助`;
+  }
+  setReaderEmpty("正在加载剧本…");
+  // 三个请求并行发起:标注/分析只依赖 id,不必等正文返回再串行请求
+  const scriptP = readerRequest(readerToken, (signal) => api.getScript(id, { signal }));
+  const annP = settle(readerRequest(readerToken, (signal) => api.getAnnotations(id, { signal })));
+  const anaP = settle(readerRequest(readerToken, (signal) => api.getAnalysis(id, { signal })));
+  try {
+    const doc = await scriptP;
+    if (!readerScope.isCurrent(readerToken)) return;
+    showDoc(doc, readerToken);
+    // 打开成功后把地址栏同步到 #本号(便于复制分享、刷新保持、浏览器后退);
+    // 后退/前进触发的打开(此时 location.hash 已等于目标)不再入栈,天然防循环。
+    const hash = "#" + encodeURIComponent(id);
+    if (location.hash !== hash) history.pushState(null, "", hash);
+    touchRecent(doc.id);
+    void refreshList();
+
+    await Promise.all([
+      (async () => {
+        const { value: ann, error } = await annP;
+        if (!isReaderCurrent(readerToken)) return;
+        if (error) {
+          if (isAbortError(error)) return;
+          if (isMissingError(error)) annStatus = "none";
+          else {
+            annStatus = "error";
+            showStatus(`加载标注失败:${error.message}`, true);
+          }
+        } else if (ann?.items && Object.keys(ann.items).length) {
+          annotationItems = { ...ann.items };
+          applyAnnotations(current.lineEls, ann.items);
+          annStatus = ann.complete === false ? "partial" : "complete";
+        } else {
+          // An empty partial has nothing the user can resume from.
+          annotationItems = {};
+          annStatus = "none";
+        }
+        renderAnnButtons();
+        // 标注插进正文会撑高版面,等它们上屏后再回到上次读到的位置
+        restoreReadingPos(doc.id, readerToken);
+        updateNextMine();
+        // 后台还在标(刷新前发起的,或别人正在标同一本):自动接回进度
+        if (!error && ann?.running) void annotate(false, undefined, { mode: "watch", running: ann.running });
+      })(),
+      (async () => {
+        const { value: analysis, error } = await anaP;
+        if (!isReaderCurrent(readerToken)) return;
+        analysisLoading = false;
+        if (error) {
+          if (isAbortError(error)) return;
+          if (isMissingError(error)) analysisLoadError = "";
+          else {
+            analysisLoadError = error.message || "加载失败";
+            showStatus(`加载分析失败:${analysisLoadError}`, true);
+          }
+        } else analysisState = analysis ?? null;
+        renderAnalysisPanel();
+      })(),
+    ]);
+  } catch (err) {
+    if (!readerScope.isCurrent(readerToken) || isAbortError(err)) return;
+    readerScope.cancel(readerToken);
+    setReaderEmpty("打开失败,请返回书架重试");
+    showStatus(`打开失败:${err.message}`, true);
   }
 }
 
+function showDoc(doc, readerToken) {
+  if (!readerScope.isCurrent(readerToken)) return;
+  const { lineEls } = renderScript($("reader"), doc);
+  if (!readerScope.isCurrent(readerToken)) return;
+  current = { doc, lineEls, readerToken };
+
+  $("reader-header").hidden = false;
+  annStatus = "loading";
+  analysisState = null;
+  analysisLoading = true;
+  analysisLoadError = "";
+  analysisError = "";
+  analysisRun = null;
+  $("analysis-panel").hidden = false;
+  renderAnalysisPanel();
+  $("reader-title").textContent = doc.title;
+  $("bar-title").textContent = doc.title;
+  setDescription(cleanDescription(doc.description, doc.title));
+  const badge = $("source-badge");
+  badge.hidden = !doc.maybeTruncated;
+  badge.textContent = doc.maybeTruncated ? "可能不完整 · 建议用书签导入全文" : "";
+
+  showDocChips(doc);
+  applyMyRoles($("reader"), getMyRoles(doc.id));
+  syncAnnotationToggles($("reader"));
+  document.title = `${doc.title} - 爱Pia戏剧本辅助`;
+  renderAnnButtons();
+  observeTitle();
+  updateNextMine();
+}
+
+function showDocChips(doc) {
+  const realRoles = doc.roles.filter((r) => !r.voiceEffect); // 干音角色是音效,不上"我的角色"
+  const container = $("role-chips");
+  renderRoleChips(container, realRoles, getMyRoles(doc.id), (roleName) => {
+    const cur = getMyRoles(doc.id);
+    const next = cur.includes(roleName) ? cur.filter((r) => r !== roleName) : [...cur, roleName];
+    setMyRoles(doc.id, next);
+    applyMyRoles($("reader"), next);
+    syncAnnotationToggles($("reader"));
+    // 保留原来的节点，让键盘焦点继续停在刚切换的角色上。
+    realRoles.forEach((role, index) => {
+      const chip = container.children[index];
+      const selected = next.includes(role.name);
+      chip.classList.toggle("mine", selected);
+      chip.setAttribute("aria-pressed", String(selected));
+    });
+    updateNextMine();
+  });
+}
+
+/* ── 顶栏标题:页头大标题滚出视野后,顶栏才显示小标题 ── */
+let titleObserver = null;
+function observeTitle() {
+  titleObserver?.disconnect();
+  if (!("IntersectionObserver" in window)) {
+    $("reader-bar").classList.add("show-title");
+    return;
+  }
+  const barHeight = $("reader-bar").offsetHeight || 52;
+  titleObserver = new IntersectionObserver(([entry]) => {
+    $("reader-bar").classList.toggle("show-title", !entry.isIntersecting);
+  }, { rootMargin: `-${barHeight}px 0px 0px 0px` });
+  titleObserver.observe($("reader-title"));
+}
+
+/* ── 阅读位置:记住读到哪,下次打开接着读 ── */
+// 阅读线比跳转落点(scroll-margin-top = 顶栏 + 14px)略低:跳过去的那段算「正在读」,反复打开不会往前漂
+const readingLineY = () => $("reader-bar").getBoundingClientRect().bottom + 18;
+
+/** 视口顶部(顶栏下沿)正在读的段落 */
+function topBlock() {
+  const blocks = $("reader").children;
+  const y = readingLineY();
+  let lo = 0;
+  let hi = blocks.length - 1;
+  let found = null;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (blocks[mid].getBoundingClientRect().bottom > y) {
+      found = blocks[mid];
+      hi = mid - 1;
+    } else lo = mid + 1;
+  }
+  return found;
+}
+
+let posSaveTimer = null;
+function scheduleSavePos() {
+  if (posSaveTimer || !current) return;
+  posSaveTimer = setTimeout(() => {
+    posSaveTimer = null;
+    if (!current || currentView() !== "reader") return;
+    const block = topBlock();
+    const index = Number(block?.dataset.paragraphIndex);
+    const max = document.documentElement.scrollHeight - innerHeight;
+    const percent = max > 0 ? Math.round(Math.min(1, Math.max(0, scrollY / max)) * 100) : 0;
+    setReadPos(current.doc.id, { i: Number.isFinite(index) ? index : 0, p: percent });
+  }, 500);
+}
+
+function restoreReadingPos(id, readerToken) {
+  const pos = getReadPos(id);
+  // 用户已经自己往下翻了就不打扰
+  if (!pos || pos.p < 3 || pos.p >= 97 || scrollY > 40) return;
+  const target = $("reader").querySelector(`[data-paragraph-index="${pos.i}"]`);
+  if (!target) return;
+  // 长正文有 content-visibility,先跳一次让浏览器落实布局,下一帧再校正
+  target.scrollIntoView({ block: "start" });
+  requestAnimationFrame(() => {
+    if (!isReaderCurrent(readerToken)) return;
+    target.scrollIntoView({ block: "start" });
+    showStatus(`接着上次读到的位置(${pos.p}%)`, {
+      action: { label: "从头读", run: () => scrollTo({ top: 0, behavior: "smooth" }) },
+    });
+  });
+}
+
+/* ── 我的下一句:选了角色后,一键跳到自己下一句台词(快捷键 N / Shift+N 上一句) ── */
+function findMine(direction) {
+  const lines = [...$("reader").querySelectorAll(".dialogue.mine")];
+  const y = readingLineY();
+  if (direction > 0) return lines.find((el) => el.getBoundingClientRect().top > y + 6) ?? null;
+  return lines.reverse().find((el) => el.getBoundingClientRect().top < y - 6) ?? null;
+}
+
+let nextMineFrame = 0;
+function updateNextMine() {
+  if (nextMineFrame) return;
+  nextMineFrame = requestAnimationFrame(() => {
+    nextMineFrame = 0;
+    const btn = $("next-mine");
+    const active = Boolean(current) && currentView() === "reader" && document.body.classList.contains("has-mine");
+    const next = active ? findMine(1) : null;
+    btn.hidden = !next;
+    document.body.classList.toggle("has-next-mine", Boolean(next));
+    if (next) btn.style.setProperty("--dot", next.style.color || "var(--accent)");
+  });
+}
+
+function jumpToMine(direction = 1) {
+  const target = findMine(direction);
+  if (!target) {
+    showStatus(direction > 0 ? "后面没有你的台词了" : "前面没有你的台词了");
+    return;
+  }
+  const far = Math.abs(target.getBoundingClientRect().top - readingLineY()) > innerHeight * 2;
+  target.scrollIntoView({ block: "start", behavior: far || prefersReducedMotion() ? "auto" : "smooth" });
+  target.classList.remove("jump-flash");
+  void target.offsetWidth;
+  target.classList.add("jump-flash");
+  setTimeout(() => target.classList.remove("jump-flash"), 1600);
+}
+
+const prefersReducedMotion = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+/* ── 弹出层:账号菜单 / 显示设置 / 更多。同一时间只开一个,点外面或 Esc 收起 ── */
+let openPop = null;
+const POP_FOCUSABLE = "button:not([disabled]):not([tabindex='-1']), input:not([disabled]), a[href]";
+
+function showPopover(button, panel) {
+  closePopover({ restoreFocus: false });
+  panel.hidden = false;
+  button.setAttribute("aria-expanded", "true");
+  openPop = { button, panel };
+  const first = [...panel.querySelectorAll(POP_FOCUSABLE)].find((el) => el.getClientRects().length > 0);
+  first?.focus({ preventScroll: true });
+}
+
+function closePopover({ restoreFocus = true } = {}) {
+  if (!openPop) return;
+  const { button, panel } = openPop;
+  openPop = null;
+  const hadFocus = panel.contains(document.activeElement);
+  panel.hidden = true;
+  button.setAttribute("aria-expanded", "false");
+  if (restoreFocus && hadFocus) button.focus({ preventScroll: true });
+}
+
+function bindPopover(buttonId, panelId) {
+  const button = $(buttonId);
+  const panel = $(panelId);
+  if (!button || !panel) return;
+  button.addEventListener("click", () => {
+    if (openPop?.panel === panel) closePopover();
+    else showPopover(button, panel);
+  });
+  panel.addEventListener("focusout", (event) => {
+    const next = event.relatedTarget;
+    if (openPop?.panel === panel && next && !panel.contains(next) && next !== button) {
+      closePopover({ restoreFocus: false });
+    }
+  });
+}
+
+/** 菜单项:先收起菜单(焦点回到触发按钮),再执行动作,弹窗关闭后焦点能回来 */
+function menuAction(id, action) {
+  on(id, "onclick", () => {
+    closePopover();
+    action();
+  });
+}
+
+/* ── AI 标注:服务端后台任务。刷新/关页面只断开观看,任务照常跑完;只有「暂停」才真正停止 ── */
+
+const ANNOTATION_REATTACH_DELAYS_MS = [1000, 2000, 4000, 8000, 15000];
+let backgroundHintShown = false;
+
+/** 服务端用 error 事件明确报告的失败(区别于网络断开) */
+class AnnotationServerError extends Error {}
+
+/** 正文里有标注时才显示演/景/心快捷开关 */
+function syncAnnPresence() {
+  document.body.classList.toggle("has-ann-content", Object.keys(annotationItems).length > 0);
+}
+
+/** 按当前标注 run + annStatus 渲染标注按钮的形态 */
+function renderAnnButtons() {
+  const annBtn = $("btn-annotate"), reBtn = $("btn-reannotate");
+  if (!annBtn || !reBtn) return;
+  syncAnnPresence();
+  const run = annotationRun && isAnnotationRunCurrent(annotationRun) ? annotationRun : null;
+  let label = "";
+  let title = "";
+  let quiet = false;
+  if (!current) label = "";
+  else if (run) {
+    label = run.cancelRequested ? "正在暂停…" : run.canCancel ? "暂停" : "他人标注中";
+    title = run.canCancel ? "暂停后已标部分会保留,随时可以继续" : "这次标注由别人发起,完成后会自动显示";
+    quiet = true;
+  } else if (annStatus === "error") label = "重试加载标注";
+  else if (annStatus === "partial") {
+    label = "继续标注";
+    title = "接着上次停下的地方继续生成";
+  } else if (annStatus === "none") {
+    label = "生成标注";
+    title = "AI 为每句台词写 演(表演)/ 景(场景)/ 心(潜台词)提示";
+  }
+  annBtn.hidden = !label;
+  annBtn.textContent = label;
+  annBtn.title = title;
+  annBtn.classList.toggle("quiet", quiet);
+  annBtn.disabled = Boolean(run && (!run.canCancel || run.cancelRequested));
+  reBtn.disabled = Boolean(run) || !(annStatus === "complete" || annStatus === "partial");
+}
+
+/** short:手机顶栏放不下整句时显示的简写(如「21/201」) */
+function setAnnProgress(text, title = "", short = "") {
+  const progress = $("ann-progress");
+  progress.textContent = text;
+  progress.title = title;
+  progress.hidden = !text;
+  if (short) progress.dataset.short = short;
+  else delete progress.dataset.short;
+}
+
+/** 顶栏下沿的细进度条;null 隐藏,0~1 为比例,"busy" 为不确定进度 */
+function setAnnMeter(value) {
+  const meter = $("ann-meter");
+  meter.hidden = value === null;
+  meter.classList.toggle("busy", value === "busy");
+  meter.firstElementChild.style.width = typeof value === "number" ? `${Math.round(value * 1000) / 10}%` : "";
+}
+
+function isAnnotationRunCurrent(run) {
+  return annotationRun === run &&
+    isReaderCurrent(run.readerToken) &&
+    current?.doc.id === run.scriptId &&
+    current?.lineEls === run.lineEls;
+}
+
 /** 清空屏幕上的旧标注(重新标注前用) */
-function clearAnnotations() {
-  if (!current) return;
-  for (const lineEl of current.lineEls.values()) {
+function clearAnnotations(lineEls = current?.lineEls) {
+  if (!lineEls) return;
+  for (const lineEl of lineEls.values()) {
     lineEl.classList.remove("has-ann");
+    lineEl.querySelector(":scope > .ann-toggle")?.remove();
+    lineEl.removeAttribute("tabindex");
+    lineEl.removeAttribute("role");
+    lineEl.removeAttribute("aria-label");
     const bar = lineEl.nextElementSibling;
     if (bar && bar.classList.contains("ann-bar")) bar.remove();
   }
 }
 
-/** 暂停:中断标注流(已标部分已落盘,可续标) */
-function pauseAnnotate() {
-  if (annotateController) annotateController.abort();
+function restoreAnnotationSnapshot(run) {
+  if (!isAnnotationRunCurrent(run)) return;
+  clearAnnotations(run.lineEls);
+  annotationItems = { ...run.previousItems };
+  applyAnnotations(run.lineEls, annotationItems);
+  annStatus = run.previousStatus;
 }
 
-async function annotate(force, hint) {
-  if (!current || annotating) return;
-  if (force) clearAnnotations(); // 重新标注:先清空屏幕旧标注
-  annotating = true;
-  annotateController = new AbortController();
+/** 暂停:请服务端停止后台任务。已标部分由服务端落盘,结果经流里的 cancelled 事件送达 */
+async function pauseAnnotate() {
+  const run = annotationRun;
+  if (!run || !isAnnotationRunCurrent(run) || !run.canCancel || run.cancelRequested) return;
+  run.cancelRequested = true;
   renderAnnButtons();
-  const progress = $("ann-progress");
-  progress.hidden = false;
-  progress.textContent = "排队中…";
   try {
-    await annotateSSE(current.doc.id, {
-      force,
-      hint,
-      signal: annotateController.signal,
-      onEvent: (event, data) => {
-        if (event === "progress") {
-          progress.textContent = `模型阅读剧本中…(共 ${data.total} 行)`;
-        } else if (event === "item") {
-          applyAnnotations(current.lineEls, { [data.id]: data.item });
-          progress.textContent = `标注中 ${data.done}/${data.total} 行…`;
-        } else if (event === "done") {
-          applyAnnotations(current.lineEls, data.doc.items);
-          annStatus = data.doc.complete === false ? "partial" : "complete";
-          const skipped = data.doc.skipped?.length ? `,${data.doc.skipped.length} 行未生成` : "";
-          progress.textContent = data.fromCache ? "已加载共享缓存 ✓" : `完成 ✓${skipped}`;
-          refreshList();
-        } else if (event === "error") {
-          progress.textContent = "";
-          showStatus(data?.message ?? "标注失败", true);
-        }
-      },
-    });
+    await api.cancelAnnotation(run.scriptId);
   } catch (err) {
-    if (err?.name === "AbortError") {
-      annStatus = "partial"; // 暂停:已标部分保留,可继续
-      progress.textContent = "已暂停,点「继续标注」接着标";
+    if (!isAnnotationRunCurrent(run)) return;
+    run.cancelRequested = false;
+    renderAnnButtons();
+    // 404:任务刚好已经结束,流里会收到 done
+    if (!(err instanceof HttpError && err.status === 404)) showStatus(`暂停失败:${err.message}`, true);
+  }
+}
+
+function cancelAnnotationReveal(run) {
+  const wait = run?.revealWait;
+  if (!wait) return;
+  clearTimeout(wait.timer);
+  run.revealWait = null;
+  wait.resolve(false);
+}
+
+async function waitForAnnotationReveal(run) {
+  const waitMs = Math.max(0, run.lastRevealAt + ANNOTATION_REVEAL_INTERVAL_MS - Date.now());
+  if (waitMs > 0) {
+    const ready = await new Promise((resolve) => {
+      const wait = {
+        timer: setTimeout(() => {
+          if (run.revealWait === wait) run.revealWait = null;
+          resolve(true);
+        }, waitMs),
+        resolve,
+      };
+      run.revealWait = wait;
+    });
+    if (!ready) return false;
+  }
+  if (!isAnnotationRunCurrent(run)) return false;
+  run.lastRevealAt = Date.now();
+  return true;
+}
+
+/**
+ * 跑一次标注会话。
+ * - start:发起生成;若别的标签页/用户已在标同一本,服务端自动让我们旁观。
+ * - watch:只接回进行中的后台任务(刷新后、断线重连时),不会发起新的生成。
+ */
+async function annotate(force, hint, { mode = "start", running = null, attempt = 0 } = {}) {
+  if (!current || annotationRun || annStatus === "loading" || annStatus === "error") return;
+  const controller = new AbortController();
+  const run = {
+    readerToken: current.readerToken,
+    scriptId: current.doc.id,
+    lineEls: current.lineEls,
+    controller,
+    unregister: null,
+    runId: ++annotationRunSeq,
+    mode,
+    attempt,
+    force: running ? Boolean(running.force) : force,
+    canCancel: running ? running.canCancel !== false : true,
+    previousStatus: annStatus,
+    previousItems: { ...annotationItems },
+    receivedItem: false,
+    cancelRequested: false,
+    terminal: "pending",
+    progressTimer: null,
+    revealWait: null,
+    lastRevealAt: 0,
+  };
+  run.unregister = readerScope.register(run.readerToken, controller);
+  annotationRun = run;
+  if (annotationProgressHideTimer) clearTimeout(annotationProgressHideTimer);
+  annotationProgressHideTimer = null;
+  renderAnnButtons();
+  const backgroundNote = "标注在服务器后台进行,刷新或关闭页面都不会中断";
+  const startedAt = running?.startedAt ? Date.parse(running.startedAt) || Date.now() : Date.now();
+  // 有条目进度时显示「标注中 21/201」;还没有逐条结果时带上秒数,让人知道还活着
+  let counter = null;
+  let waiting = "";
+  const elapsed = () => `${Math.max(0, Math.round((Date.now() - startedAt) / 1000))}s`;
+  const renderLive = () => {
+    if (!isAnnotationRunCurrent(run)) return;
+    if (counter?.total) {
+      setAnnProgress(`标注中 ${counter.done}/${counter.total}`, `${backgroundNote} · 已用 ${elapsed()}`, `${counter.done}/${counter.total}`);
+      setAnnMeter(counter.done / counter.total);
+    } else if (waiting) {
+      setAnnProgress(`${waiting} ${elapsed()}`, backgroundNote, elapsed());
+      setAnnMeter("busy");
+    }
+  };
+  const setCounter = (progress) => {
+    if (progress?.total && progress.done) counter = { done: progress.done, total: progress.total };
+    else {
+      counter = null;
+      waiting = progress?.total ? "模型处理中" : "后台标注中";
+    }
+    renderLive();
+  };
+  const setFinal = (text, toast = "") => {
+    if (!isAnnotationRunCurrent(run)) return;
+    counter = null;
+    waiting = "";
+    setAnnProgress(text);
+    setAnnMeter(null);
+    if (toast) showStatus(toast);
+  };
+  run.progressTimer = setInterval(renderLive, 1000);
+  if (mode === "watch") setCounter(running?.progress);
+  else {
+    waiting = "排队中";
+    renderLive();
+  }
+  if (mode === "start" && !backgroundHintShown) {
+    backgroundHintShown = true;
+    showStatus(backgroundNote);
+  }
+
+  const applyItems = (items) => {
+    const applicable = Object.fromEntries(Object.entries(items ?? {}).filter(([id]) => run.lineEls.has(id)));
+    if (!Object.keys(applicable).length) return;
+    run.receivedItem = true;
+    Object.assign(annotationItems, applicable);
+    applyAnnotations(run.lineEls, applicable);
+    syncAnnPresence();
+  };
+
+  const onEvent = async (event, data) => {
+    if (!isAnnotationRunCurrent(run)) return;
+    if (event === "snapshot") {
+      // 接回进行中的任务:一次性补上已生成的条目,之后逐条上屏
+      run.canCancel = data?.canCancel !== false;
+      run.force = Boolean(data?.force);
+      if (run.force && Object.keys(data?.items ?? {}).length) {
+        clearAnnotations(run.lineEls);
+        annotationItems = {};
+      }
+      applyItems(data?.items);
+      setCounter(data?.progress);
+      renderAnnButtons();
+    } else if (event === "progress") {
+      if (!counter) {
+        waiting = data.chunk && data.chunks ? `模型处理中 ${data.chunk}/${data.chunks} 组` : "模型处理中";
+        renderLive();
+      }
+    } else if (event === "item") {
+      if (!data?.id || !data?.item || !run.lineEls.has(data.id)) return;
+      if (!(await waitForAnnotationReveal(run))) return;
+      if (run.force && !run.receivedItem) {
+        clearAnnotations(run.lineEls);
+        annotationItems = {};
+      }
+      applyItems({ [data.id]: data.item });
+      setCounter({ done: data.done, total: data.total });
+    } else if (event === "done") {
+      const items = data?.doc?.items;
+      if (!items || typeof items !== "object") throw new AnnotationServerError("标注结果格式无效");
+      const hasApplicableItem = Object.keys(items).some((id) => run.lineEls.has(id));
+      // A successful force result is authoritative, including an empty result.
+      if (run.force && !run.receivedItem) clearAnnotations(run.lineEls);
+      if (hasApplicableItem) run.receivedItem = true;
+      annotationItems = { ...items };
+      applyAnnotations(run.lineEls, items);
+      annStatus = data.doc.complete === false ? "partial" : "complete";
+      run.terminal = "done";
+      const skipped = data.doc.skipped?.length ? `,${data.doc.skipped.length} 行未生成` : "";
+      if (data.preserved) setFinal("已保留原标注", "重新标注没能全部完成,已保留原标注");
+      else setFinal(data.fromCache ? "已加载 ✓" : `完成 ✓${skipped}`);
+      void refreshList();
+    } else if (event === "cancelled") {
+      // 服务端已停下:有进度就可续标;force 或没保存下进度则恢复原样
+      run.terminal = "cancelled";
+      if (run.force || !data?.saved) restoreAnnotationSnapshot(run);
+      if (data?.saved) annStatus = "partial";
+      setFinal("已暂停", data?.message ?? "");
+    } else if (event === "idle") {
+      // 接回时任务已经结束:按缓存的最终状态收尾
+      run.terminal = "done";
+      const doc = data?.doc;
+      if (doc?.items && Object.keys(doc.items).length) {
+        if (run.force) clearAnnotations(run.lineEls);
+        annotationItems = {};
+        applyItems(doc.items);
+        annStatus = doc.complete === false ? "partial" : "complete";
+      } else {
+        annStatus = Object.keys(annotationItems).length ? run.previousStatus : "none";
+      }
+      setFinal(annStatus === "complete" ? "已完成 ✓" : annStatus === "partial" ? "已暂停" : "");
+      void refreshList();
+    } else if (event === "error") {
+      const error = new AnnotationServerError(data?.message ?? "标注失败");
+      controller.abort();
+      throw error;
+    }
+  };
+
+  try {
+    if (mode === "watch") {
+      await watchAnnotationSSE(run.scriptId, { signal: controller.signal, onEvent });
     } else {
-      progress.textContent = "";
+      await annotateSSE(run.scriptId, { force, hint, signal: controller.signal, onEvent });
+    }
+    if (isAnnotationRunCurrent(run) && run.terminal === "pending") run.terminal = "lost";
+  } catch (err) {
+    if (!isAnnotationRunCurrent(run)) return;
+    if (err instanceof AnnotationServerError || err instanceof HttpError) {
+      if (run.force) restoreAnnotationSnapshot(run);
+      else annStatus = run.receivedItem ? "partial" : run.previousStatus;
+      run.terminal = "failed";
+      setFinal("");
       showStatus(`标注失败:${err.message}`, true);
+    } else if (!isAbortError(err)) {
+      // 网络抖动/休眠断线:服务端任务不受影响,稍后自动接回
+      run.terminal = "lost";
     }
   } finally {
-    annotating = false;
-    annotateController = null;
-    renderAnnButtons();
-    setTimeout(() => (progress.hidden = true), 8000);
-  }
-}
-
-/* ── 剧本分析:评分 / AI率 / 简介 三块各自独立生成 ── */
-/** 仅这些分析块在「重新生成」时收集改进建议;评分/AI率是客观判断,不收集(避免迎合用户而失真) */
-const HINT_PLACEHOLDER = {
-  overview: "例如:简介别剧透结局 / 人物小传再细一点",
-};
-const ANALYSIS_PARTS = [
-  { key: "score", title: "剧本评分" },
-  { key: "aiprob", title: "AI率" },
-  { key: "overview", title: "剧本简介与人物" },
-];
-
-/** 显示分析面板并渲染三块(常驻;各块按需各自生成) */
-function showAnalysis() {
-  if (!current) return;
-  $("analysis-panel").hidden = false;
-  renderAnalysisPanel();
-}
-
-function renderAnalysisPanel() {
-  const body = $("analysis-body");
-  body.textContent = "";
-  for (const part of ANALYSIS_PARTS) body.append(buildAnalysisBlock(part.key, part.title));
-}
-
-function buildAnalysisBlock(key, title) {
-  const data = analysisState[key];
-  const busy = Boolean(generatingPart[key]);
-  const wrap = document.createElement("div");
-  wrap.className = "analysis-block";
-
-  const head = document.createElement("div");
-  head.className = "analysis-block-head";
-  const h = document.createElement("h4");
-  h.textContent = title;
-  const btn = document.createElement("button");
-  btn.className = "ghost mini";
-  btn.disabled = busy;
-  btn.textContent = busy ? "生成中…" : data ? "重新生成" : "生成";
-  btn.onclick = async () => {
-    if (!data) return generatePart(key, false); // 首次生成
-    // 评分/AI率是客观判断,重新生成不收集主观建议;仅简介支持带建议重写
-    if (!(key in HINT_PLACEHOLDER)) {
-      if (confirm("忽略已有结果,重新生成?")) generatePart(key, true);
-      return;
+    clearInterval(run.progressTimer);
+    cancelAnnotationReveal(run);
+    run.unregister?.();
+    if (isAnnotationRunCurrent(run)) {
+      annotationRun = null;
+      if (run.terminal === "lost") {
+        scheduleAnnotationReattach(run);
+      } else {
+        renderAnnButtons();
+        annotationProgressHideTimer = setTimeout(() => {
+          if (
+            readerScope.isCurrent(run.readerToken) &&
+            current?.readerToken === run.readerToken &&
+            annotationRunSeq === run.runId &&
+            !annotationRun
+          ) {
+            setAnnProgress("");
+          }
+        }, 8000);
+        void refreshMe();
+      }
     }
-    const hint = await askHint({
-      title: `重新生成 · ${title}`,
-      desc: "不满意?补充改进建议,AI 会参考(可留空直接重生成)",
-      placeholder: HINT_PLACEHOLDER[key],
-    });
-    if (hint !== null) generatePart(key, true, hint);
-  };
-  head.append(h, btn);
-  wrap.append(head);
-
-  const content = document.createElement("div");
-  content.className = "analysis-block-body";
-  if (busy && !data) {
-    content.innerHTML = `<p class="hint" data-gen="${key}">生成中… 0s</p>`;
-  } else if (!data) {
-    content.innerHTML = '<p class="hint">尚未生成</p>';
-  } else {
-    renderBlockContent(key, data, content);
   }
-  wrap.append(content);
-  return wrap;
+}
+
+/** 连接断了但后台任务可能还在跑:按退避间隔重新接回,超过次数后提示手动刷新 */
+function scheduleAnnotationReattach(run) {
+  const delayMs = ANNOTATION_REATTACH_DELAYS_MS[run.attempt];
+  setAnnMeter(null);
+  if (delayMs === undefined) {
+    annStatus = run.receivedItem ? "partial" : run.previousStatus;
+    renderAnnButtons();
+    setAnnProgress("连接中断");
+    showStatus("连接不上服务器,标注仍在后台进行,稍后刷新页面查看", true);
+    return;
+  }
+  annStatus = run.previousStatus;
+  renderAnnButtons();
+  setAnnProgress("重新连接中…", "连接中断,正在重新接回后台标注");
+  setTimeout(() => {
+    if (!readerScope.isCurrent(run.readerToken) || current?.doc.id !== run.scriptId || annotationRun) return;
+    void annotate(false, undefined, {
+      mode: "watch",
+      running: { force: run.force, canCancel: run.canCancel },
+      attempt: run.attempt + 1,
+    });
+  }, delayMs);
+}
+
+/* ── 剧本分析:宽屏是右侧栏(可收起并记忆),窄屏是按需弹出的面板 ── */
+
+function isAnalysisVisible() {
+  if (!current) return false;
+  return wideAnalysisQuery.matches ? getAnalysisOpen() : analysisSheetOpen;
+}
+
+function syncAnalysisPanel() {
+  const panel = $("analysis-panel");
+  const wide = wideAnalysisQuery.matches;
+  const visible = isAnalysisVisible() && currentView() === "reader";
+  const sheet = visible && !wide;
+  document.body.classList.toggle("analysis-open", visible);
+  document.body.classList.toggle("analysis-sheet", sheet);
+  $("btn-analysis").setAttribute("aria-expanded", String(visible));
+  $("btn-analysis").classList.toggle("busy", Boolean(analysisRun));
+  $("sheet-mask").hidden = !sheet;
+  // 弹出面板是模态的:背后的阅读区暂时不可操作
+  for (const id of ["reader-bar", "reader-col", "next-mine"]) $(id).inert = sheet;
+  if (sheet) {
+    panel.setAttribute("role", "dialog");
+    panel.setAttribute("aria-modal", "true");
+  } else {
+    panel.removeAttribute("role");
+    panel.removeAttribute("aria-modal");
+  }
+  $("analysis-close").title = wide ? "收起分析栏" : "关闭";
+}
+
+function openAnalysis() {
+  if (!current) return;
+  if (wideAnalysisQuery.matches) setAnalysisOpen(true);
+  else analysisSheetOpen = true;
+  syncAnalysisPanel();
+  $("analysis-heading").focus({ preventScroll: true });
+}
+
+function closeAnalysis({ restoreFocus = true } = {}) {
+  const hadFocus = $("analysis-panel").contains(document.activeElement);
+  if (wideAnalysisQuery.matches) setAnalysisOpen(false);
+  else analysisSheetOpen = false;
+  syncAnalysisPanel();
+  if (restoreFocus && hadFocus) $("btn-analysis").focus({ preventScroll: true });
+}
+
+function scoreColor(value) {
+  return value >= 80 ? "var(--success)" : value >= 60 ? "var(--perf)" : "var(--danger)";
+}
+
+function revealAnalysisReference(ref) {
+  // 用当前正文的稳定 id 确认引用，再定位已渲染的 index；不把模型文字拼入 CSS 选择器。
+  const paragraph = current?.doc.paragraphs.find((item) => item.id === ref.paragraphId && item.index === ref.index);
+  if (!paragraph) {
+    showStatus("这处引用与当前正文不匹配，请重新生成分析。", true);
+    return;
+  }
+  const target = [...$("reader").children].find((element) => element.dataset.paragraphIndex === String(paragraph.index));
+  if (!target) {
+    showStatus("这处原文暂时无法定位。", true);
+    return;
+  }
+  if (!wideAnalysisQuery.matches) closeAnalysis({ restoreFocus: false });
+  const hadTabindex = target.hasAttribute("tabindex");
+  if (!hadTabindex) {
+    target.tabIndex = -1;
+    target.addEventListener("blur", () => target.removeAttribute("tabindex"), { once: true });
+  }
+  focusEvidenceTarget(target);
+  target.focus({ preventScroll: true });
 }
 
 function statBox(value, label, color, hint) {
@@ -393,161 +1250,339 @@ function statBox(value, label, color, hint) {
 }
 
 function truncNote() {
+  const note = document.createElement("p");
+  note.className = "ai-meta";
+  note.textContent = "⚠ 仅基于可见片段(疑似截断/付费预览),仅供参考";
+  return note;
+}
+
+function analysisSection(content, title) {
+  const section = document.createElement("section");
+  section.className = "analysis-section";
+  const heading = document.createElement("h4");
+  heading.textContent = title;
+  section.append(heading);
+  content.append(section);
+  return section;
+}
+
+function paragraphEl(text, className) {
   const p = document.createElement("p");
-  p.className = "ai-meta";
-  p.textContent = "⚠ 仅基于可见片段(疑似截断/付费预览),仅供参考";
+  if (className) p.className = className;
+  p.textContent = text;
   return p;
 }
 
-function appendAiEvidence(content, title, items) {
-  if (!Array.isArray(items) || items.length === 0) return;
-  const wrap = document.createElement("div");
-  wrap.className = "ai-evidence";
-  const head = document.createElement("div");
-  head.className = "ai-evidence-title";
-  head.textContent = title;
-  wrap.append(head);
-  const list = document.createElement("ul");
-  for (const item of items) {
-    const li = document.createElement("li");
-    const refs = Array.isArray(item.indices) ? item.indices.map((index) => `#${index}`).join("、") : "";
-    li.textContent = refs ? `${refs}：${item.reason}` : item.reason;
-    list.append(li);
-  }
-  wrap.append(list);
-  content.append(wrap);
-}
+/** 先放读本最有用的简介/人物/演绎建议,评分与 AI 痕迹作为参考放最后 */
+function renderAnalysisContent(data, content) {
+  if (data.truncated) content.append(truncNote());
 
-function renderBlockContent(key, data, content) {
-  if (key === "score") {
-    const scoreColor = (value) =>
-      value >= 80 ? "var(--success)" : value >= 60 ? "var(--perf)" : "var(--danger)";
-    const m = document.createElement("div");
-    m.className = "ai-metrics";
-    m.append(statBox(data.aiScore, "综合评分", scoreColor(data.aiScore)));
-    if (Number.isFinite(data.artScore)) m.append(statBox(data.artScore, "艺术分", scoreColor(data.artScore)));
-    if (Number.isFinite(data.playScore)) m.append(statBox(data.playScore, "体验分", scoreColor(data.playScore)));
-    content.append(m);
-    if (data.scoreComment) {
-      const c = document.createElement("p");
-      c.className = "ai-comment";
-      c.textContent = data.scoreComment;
-      content.append(c);
-    }
-    if (data.truncated) content.append(truncNote());
-  } else if (key === "aiprob") {
-    // v33:模型内部按早期疑似度规则权衡 AI / 非 AI 证据;页面只保留一个结果与可核对的 AI 证据。
-    // 颜色按后端档位色调;旧缓存无 aiBand/aiTone 时按分数兜底推导。
-    const score = data.aiProbability;
-    const TONE_COLOR = {
-      human: "var(--success)",
-      "lean-human": "var(--success)",
-      mixed: "var(--perf)",
-      "lean-ai": "var(--danger)",
-      ai: "var(--danger)",
-    };
-    const tone =
-      data.aiTone ||
-      (score >= 81 ? "ai" : score >= 61 ? "lean-ai" : score >= 41 ? "mixed" : score >= 21 ? "lean-human" : "human");
-    const band =
-      data.aiBand ||
-      (score >= 81 ? "AI痕迹很强" : score >= 61 ? "AI痕迹明显" : score >= 41 ? "两可" : score >= 21 ? "痕迹较弱" : "未见明显痕迹");
-    const color = TONE_COLOR[tone] || "var(--perf)";
+  if (data.overview) analysisSection(content, "剧情简介").append(paragraphEl(data.overview));
 
-    const m = document.createElement("div");
-    m.className = "ai-metrics";
-    m.append(statBox(score + "%", band, color));
-    content.append(m);
-
-    appendAiEvidence(content, "AI 证据", data.aiSignals);
-    if (!Array.isArray(data.aiSignals) || data.aiSignals.length === 0) {
-      const empty = document.createElement("p");
-      empty.className = "ai-comment";
-      empty.textContent = "未检出可列举的系统性 AI 证据。";
-      content.append(empty);
-    }
-    const disc = document.createElement("p");
-    disc.className = "ai-meta";
-    disc.textContent = "内容不一定准确，仅供参考。";
-    content.append(disc);
-    if (data.truncated) content.append(truncNote());
-  } else {
-    const op = document.createElement("p");
-    op.textContent = data.overview;
-    content.append(op);
-    const colorOf = new Map((current?.doc.roles ?? []).map((r) => [r.name, roleColor(r.colorIndex)]));
-    for (const ch of data.characters ?? []) {
+  if (Array.isArray(data.characters) && data.characters.length) {
+    const section = analysisSection(content, "人物小传");
+    const colorOf = new Map((current?.doc.roles ?? []).map((role) => [role.name, roleColor(role.colorIndex)]));
+    for (const character of data.characters) {
       const card = document.createElement("div");
       card.className = "char-card";
-      const name = document.createElement("h4");
-      name.textContent = ch.name;
-      name.style.color = colorOf.get(ch.name) ?? "var(--ink)";
-      const profile = document.createElement("p");
-      profile.textContent = ch.profile;
-      card.append(name, profile);
-      content.append(card);
+      const name = document.createElement("h5");
+      name.textContent = character.name;
+      name.style.color = colorOf.get(character.name) ?? "var(--ink)";
+      card.append(name, paragraphEl(character.profile));
+      section.append(card);
     }
   }
+
+  const tips = Array.isArray(data.performanceTips) ? data.performanceTips.filter(Boolean) : [];
+  if (tips.length) {
+    const list = document.createElement("ol");
+    list.className = "tip-list";
+    for (const tip of tips) {
+      const item = document.createElement("li");
+      item.textContent = tip;
+      list.append(item);
+    }
+    analysisSection(content, "演绎建议").append(list);
+  }
+
+  const overallScore = Number(data.overallScore);
+  const aiProbability = aiTraceIndex(data);
+  const currentAiAssessment = data.aiAssessment?.version === 2;
+  const review = analysisSection(content, "文本评估");
+  const metrics = document.createElement("div");
+  metrics.className = "ai-metrics";
+  metrics.append(
+    statBox(
+      Number.isFinite(overallScore) ? Math.round(overallScore) : "—",
+      "综合评分",
+      scoreColor(overallScore),
+    ),
+    statBox(
+      aiProbability ?? "—",
+      currentAiAssessment ? "AI 痕迹指数" : "旧版 AI 痕迹",
+      aiTraceColor(currentAiAssessment ? aiProbability : null),
+      currentAiAssessment ? "基于原文依据的规则指数，不是作者使用 AI 的概率" : "旧版结果，与新规则指数不可直接比较",
+    ),
+  );
+  review.append(metrics);
+  if (data.scoreComment) review.append(paragraphEl(data.scoreComment, "ai-comment"));
+  appendAiAssessment(review, data, revealAnalysisReference);
 }
 
-async function generatePart(key, force, hint) {
-  if (!current || generatingPart[key]) return;
-  const docId = current.doc.id; // 锁定发起时的剧本;切本后回包不得落到新剧本面板
-  const stale = () => !current || current.doc.id !== docId;
-  generatingPart[key] = true;
+function renderAnalysisPanel() {
+  syncAnalysisPanel();
+  const body = $("analysis-body");
+  body.textContent = "";
+  if (analysisLoading) {
+    body.append(paragraphEl("正在加载分析…", "hint"));
+    return;
+  }
+  if (analysisLoadError) {
+    const retry = document.createElement("button");
+    retry.className = "ghost mini";
+    retry.textContent = "重试加载";
+    const readerToken = current?.readerToken;
+    const scriptId = current?.doc.id;
+    retry.onclick = () => {
+      if (readerToken && scriptId && isReaderCurrent(readerToken)) void openScript(scriptId);
+    };
+    body.append(paragraphEl(`加载分析失败:${analysisLoadError}`, "hint"), retry);
+    return;
+  }
+
+  if (analysisRun && !analysisState) {
+    const pending = document.createElement("div");
+    pending.className = "analysis-pending";
+    const spinner = document.createElement("span");
+    spinner.className = "analysis-spinner";
+    spinner.setAttribute("aria-hidden", "true");
+    const message = paragraphEl("生成中… 0s", "hint");
+    message.dataset.gen = "analysis";
+    pending.append(spinner, message);
+    body.append(pending, paragraphEl("通常需要一两分钟,可以先读正文,好了会提示你。", "hint"));
+    return;
+  }
+
+  if (!analysisState) {
+    const empty = document.createElement("div");
+    empty.className = "analysis-empty";
+    empty.append(paragraphEl("读一遍完整剧本,生成剧情简介、人物小传、演绎建议和文本评分。", "hint"));
+    if (analysisError) empty.append(paragraphEl(`生成失败:${analysisError}`, "analysis-error"));
+    const button = document.createElement("button");
+    button.className = "analysis-generate";
+    button.textContent = analysisError ? "重试生成" : "生成分析";
+    button.onclick = () => void generateAnalysis(false);
+    empty.append(button);
+    body.append(empty);
+    return;
+  }
+
+  const content = document.createElement("div");
+  content.className = "analysis-content";
+  renderAnalysisContent(analysisState, content);
+  body.append(content);
+
+  const foot = document.createElement("div");
+  foot.className = "analysis-foot";
+  if (analysisError) foot.append(paragraphEl(`上次重新生成失败:${analysisError}`, "analysis-error"));
+  const regen = document.createElement("button");
+  regen.className = "link";
+  regen.disabled = Boolean(analysisRun);
+  regen.textContent = analysisRun ? "重新生成中…" : "重新生成分析";
+  regen.onclick = () => {
+    if (!confirm("忽略已有结果,重新生成完整分析?(会消耗一次今日分析额度)")) return;
+    void generateAnalysis(true);
+  };
+  foot.append(regen);
+  body.append(foot);
+}
+
+function isAnalysisRunCurrent(run) {
+  return analysisRun === run &&
+    isReaderCurrent(run.readerToken) &&
+    current?.doc.id === run.scriptId;
+}
+
+async function generateAnalysis(force) {
+  if (!current || analysisRun) return;
+  const controller = new AbortController();
+  const run = {
+    runId: ++analysisRunSeq,
+    readerToken: current.readerToken,
+    scriptId: current.doc.id,
+    controller,
+    unregister: null,
+    timer: null,
+  };
+  run.unregister = readerScope.register(run.readerToken, controller);
+  analysisRun = run;
+  analysisError = "";
   renderAnalysisPanel();
-  const t0 = Date.now();
-  const timer = setInterval(() => {
-    if (stale()) return; // 已切到别的剧本,别改新剧本的计时占位
-    const el = document.querySelector(`p[data-gen="${key}"]`);
-    if (el) el.textContent = `生成中… ${Math.round((Date.now() - t0) / 1000)}s`;
+
+  const startedAt = Date.now();
+  run.timer = setInterval(() => {
+    if (!isAnalysisRunCurrent(run)) return;
+    const message = document.querySelector('p[data-gen="analysis"]');
+    if (message) message.textContent = `生成中… ${Math.round((Date.now() - startedAt) / 1000)}s`;
   }, 1000);
+
   try {
-    const result = await api.generateAnalysisPart(docId, key, force, hint);
-    if (stale()) return; // 回包到达时已切本→丢弃,避免把 A 的分数渲染进 B
-    analysisState[key] = result;
-    showStatus(result.fromCache ? "已加载缓存" : "生成完成");
-  } catch (err) {
-    if (stale()) return;
-    showStatus(`生成失败:${err.message}`, true);
+    const result = await api.generateAnalysis(run.scriptId, force, { signal: controller.signal });
+    if (!isAnalysisRunCurrent(run)) return;
+    analysisState = result;
+    const message = result.fromCache ? "已加载分析" : "分析生成完成";
+    if (isAnalysisVisible()) showStatus(message);
+    else showStatus(message, { action: { label: "查看", run: openAnalysis } });
+  } catch (error) {
+    if (!isAnalysisRunCurrent(run) || isAbortError(error)) return;
+    analysisError = error.message || "生成失败";
+    showStatus(`生成失败:${analysisError}`, true);
   } finally {
-    clearInterval(timer);
-    if (!stale()) {
-      generatingPart[key] = false;
+    clearInterval(run.timer);
+    run.unregister?.();
+    if (isAnalysisRunCurrent(run)) {
+      analysisRun = null;
       renderAnalysisPanel();
+      void refreshMe();
     }
   }
 }
 
 /* ── 我的身份与今日用量 ── */
+function renderMe(me) {
+  const quota = `今日标注 ${me.used}${me.limit > 0 ? `/${me.limit}` : ""} 次`;
+  const exhausted = me.limit > 0 && me.used >= me.limit;
+  $("me-status").textContent = quota;
+  $("me-status").classList.toggle("warn", exhausted);
+  $("account-name").textContent = me.name || "我的";
+  $("account-quota").textContent = exhausted ? `${quota}(已用完,明天再来)` : quota;
+  $("admin-link").hidden = !me.isAdmin;
+}
+
 async function refreshMe() {
-  const el = $("me-status");
-  if (!el) return;
+  if (!readerUnlocked) return;
   try {
     const me = await api.me();
-    el.textContent =
-      `${me.name} · 今日标注 ${me.used}${me.limit > 0 ? `/${me.limit}` : ""} 次` +
-      (me.limit > 0 && me.used >= me.limit ? "(已用完,明天再来)" : "");
+    if (readerUnlocked) renderMe(me);
   } catch {
-    el.textContent = "口令未验证或无效";
+    /* 用量只是提示,失败不打扰 */
   }
 }
 
 /* ── 登录门:口令验证通过才进入应用 ── */
-/** 支持 piaxi.fun/#本号 直接打开剧本(分享链接 / 管理后台「打开」按钮) */
+let readerUnlocked = false;
+let handlingUnauthorized = false;
+
+function clearSessionView() {
+  readerUnlocked = false;
+  // 已发出的列表请求可能在登录门出现后才返回，不能恢复旧身份的书架。
+  listRequestSeq += 1;
+  libraryItems = null;
+  $("script-list").textContent = "";
+  $("shelf-count").textContent = "";
+  $("me-status").textContent = "";
+  $("account-quota").textContent = "";
+  $("admin-link").hidden = true;
+  $("continue-card").hidden = true;
+  syncBookmarkletImport({ bookmarkletImportEnabled: false });
+}
+
+function prepareLoginGate() {
+  const gate = $("login-gate");
+  gate.hidden = false;
+  gate.addEventListener("cancel", (event) => event.preventDefault());
+  gate.addEventListener("keydown", (event) => trapFocusWithin(event, gate));
+  // HTML 先用 open 防止鉴权前闪出应用，脚本接管后转为真正的 modal dialog。
+  if (gate.open) gate.close();
+  gate.showModal();
+  readerUnlocked = false;
+  syncViewInert();
+}
+
+/** 会话过期/被吊销:清本地 token、取消在飞请求、清空阅读区、回到登录门 */
+function handleUnauthorized() {
+  if (handlingUnauthorized) return;
+  handlingUnauthorized = true;
+  try {
+    setToken("");
+    // 登录后仍需打开分享链接或会话失效前正在阅读的剧本。
+    clearCurrent();
+    showLoginGate({ focus: true });
+    const err = $("login-error");
+    if (err) err.textContent = "登录已失效,请重新登录";
+    showStatus("登录已失效,请重新登录", true);
+  } finally {
+    handlingUnauthorized = false;
+  }
+}
+
+setUnauthorizedHandler(handleUnauthorized);
+
+function showLoginGate({ focus = false } = {}) {
+  const gate = $("login-gate");
+  clearSessionView();
+  gate.hidden = false;
+  if (!gate.open) gate.showModal();
+  syncViewInert();
+  if (focus) requestAnimationFrame(() => $("login-username")?.focus());
+}
+
+function hideLoginGate() {
+  const gate = $("login-gate");
+  if (gate.open) gate.close();
+  gate.hidden = true;
+  readerUnlocked = true;
+  syncViewInert();
+}
+
+/** 地址栏 #本号 决定视图:有本号读剧本(分享链接 / 管理后台「打开」),没有就是书架 */
 function openFromHash() {
-  const id = decodeURIComponent((location.hash || "").replace(/^#/, "")).trim();
-  if (id) openScript(id);
+  if (!readerUnlocked) return;
+  const raw = (location.hash || "").replace(/^#/, "");
+  if (!raw) {
+    enteredFromLibrary = false;
+    clearCurrent();
+    setView("library");
+    return;
+  }
+  try {
+    const id = decodeURIComponent(raw).trim();
+    if (id) void openScript(id);
+    else {
+      clearCurrent();
+      setView("library");
+    }
+  } catch {
+    clearCurrent();
+    setView("library");
+    showStatus("链接中的剧本本号无效", true);
+  }
+}
+
+function syncBookmarkletImport(me) {
+  const section = $("bookmarklet-section");
+  const link = $("bookmarklet");
+  const help = $("btn-bookmarklet-help");
+  const enabled = me?.bookmarkletImportEnabled !== false;
+  const token = typeof me?.bookmarkletToken === "string" && me.bookmarkletToken.startsWith("pia-b-")
+    ? me.bookmarkletToken
+    : "";
+  if (help) help.hidden = !enabled;
+  if (section && !enabled) {
+    section.hidden = true;
+    help?.setAttribute("aria-expanded", "false");
+  }
+  if (link) {
+    link.href = enabled && token ? bookmarkletHref(token) : "#";
+    link.setAttribute("aria-disabled", String(enabled && !token));
+  }
 }
 
 function unlock(me) {
-  $("login-gate").hidden = true;
-  if ($("bookmarklet")) $("bookmarklet").href = bookmarkletHref(getToken());
-  const el = $("me-status");
-  if (el) {
-    el.textContent =
-      `${me.name} · 今日标注 ${me.used}${me.limit > 0 ? `/${me.limit}` : ""} 次`;
-  }
+  hideLoginGate();
+  syncBookmarkletImport(me);
+  renderMe(me);
+  renderLibrary();
   refreshList();
   openFromHash();
 }
@@ -561,7 +1596,7 @@ async function tryRestore() {
     me = await api.me();
   } catch (e) {
     if (e instanceof TypeError) err.textContent = "无法连接服务器,请确认服务已启动";
-    $("login-gate").hidden = false;
+    showLoginGate({ focus: true });
     return;
   }
   // 身份已确认:即使后续界面初始化出错也先放行,不困在登录门
@@ -569,7 +1604,7 @@ async function tryRestore() {
     unlock(me);
   } catch (e) {
     console.error("界面初始化异常", e);
-    $("login-gate").hidden = true;
+    hideLoginGate();
     showStatus(`界面初始化出错:${e?.message || e}(请强制刷新 Cmd+Shift+R)`, true);
   }
 }
@@ -590,15 +1625,67 @@ async function doLogin() {
   }
 }
 
-/* ── 移动端侧栏 ── */
-const openSidebar = () => document.body.classList.add("sidebar-open");
-const closeSidebar = () => document.body.classList.remove("sidebar-open");
+const FOCUSABLE = [
+  "a[href]",
+  "summary",
+  "button:not([disabled])",
+  "input:not([disabled])",
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  "[tabindex]:not([tabindex='-1'])",
+].join(",");
+
+function trapFocusWithin(event, container) {
+  if (event.key !== "Tab") return;
+  const controls = [...container.querySelectorAll(FOCUSABLE)]
+    .filter((element) => element.getClientRects().length > 0 && !element.closest("[inert]"));
+  if (!controls.length) return;
+  // 焦点在不可 Tab 的元素上(如程序聚焦的标题)时也算在头部,前后都绕回面板内
+  const index = controls.indexOf(document.activeElement);
+  if (event.shiftKey && index <= 0) {
+    event.preventDefault();
+    controls[controls.length - 1].focus();
+  } else if (!event.shiftKey && (index === -1 || index === controls.length - 1)) {
+    event.preventDefault();
+    controls[0].focus();
+  }
+}
+
+const isTyping = (target) =>
+  target instanceof HTMLElement && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName));
+
+/** 全局快捷键:Esc 收起弹层,/ 搜书架,N 下一句我的台词 */
+function onGlobalKey(event) {
+  if (event.defaultPrevented || !readerUnlocked || document.querySelector("dialog[open]")) return;
+  if (event.key === "Escape") {
+    if (openPop) {
+      event.preventDefault();
+      closePopover();
+    } else if (document.body.classList.contains("analysis-sheet")) {
+      event.preventDefault();
+      closeAnalysis();
+    }
+    return;
+  }
+  if (event.metaKey || event.ctrlKey || event.altKey || isTyping(event.target)) return;
+  if (event.key === "/" && currentView() === "library") {
+    event.preventDefault();
+    $("script-url").focus();
+  } else if ((event.key === "n" || event.key === "N") && currentView() === "reader" &&
+    document.body.classList.contains("has-mine") && !document.body.classList.contains("analysis-sheet")) {
+    event.preventDefault();
+    jumpToMine(event.shiftKey ? -1 : 1);
+  }
+}
 
 /* ── 初始化 ── */
 function init() {
+  history.scrollRestoration = "manual";
+  // 登录门盖着整页,这里先按地址栏选好视图,放行时不闪一下另一个视图
+  document.documentElement.dataset.view = location.hash.length > 1 ? "reader" : "library";
   initAnnotationControls();
-  const themeBtn = $("theme-toggle");
-  if (themeBtn) initThemeToggle(themeBtn);
+  prepareLoginGate();
+  initThemeSegments();
   const fsDec = $("font-dec"), fsInc = $("font-inc");
   if (fsDec && fsInc) initReaderFontSize(fsDec, fsInc, $("font-val"));
   const fsBold = $("font-bold");
@@ -612,46 +1699,124 @@ function init() {
   on("login-username", "onkeydown", (e) => {
     if (e.key === "Enter") $("login-password").focus();
   });
-  on("btn-logout", "onclick", async () => {
+
+  // 书架
+  bindPopover("account-btn", "account-menu");
+  menuAction("btn-logout", async () => {
     if (!confirm("退出登录?")) return;
+    clearSessionView();
+    clearCurrent({ clearHash: true });
+    syncViewInert();
     await api.logout();
     setToken("");
     localStorage.removeItem("pia.adminSession"); // 管理后台的独立会话一并清掉
     localStorage.removeItem("pia.adminToken"); // 清理旧版本遗留键
     location.reload();
   });
-
   on("bookmarklet", "onclick", (e) => {
     e.preventDefault();
     showStatus("请把这个按钮【拖动】到浏览器书签栏,然后到爱Pia戏剧本页点击它");
   });
-
+  on("btn-bookmarklet-help", "onclick", () => {
+    const section = $("bookmarklet-section");
+    section.hidden = !section.hidden;
+    $("btn-bookmarklet-help").setAttribute("aria-expanded", String(!section.hidden));
+  });
   on("btn-fetch", "onclick", fetchScript);
-  on("btn-upload", "onclick", uploadFile);
+  on("btn-upload", "onclick", () => $("file-input").click());
+  on("file-input", "onchange", uploadFile);
+  const clearOmni = () => {
+    $("script-url").value = "";
+    renderLibrary();
+    syncOmni();
+  };
   on("script-url", "onkeydown", (e) => {
-    if (e.key === "Enter") fetchScript();
+    if (e.key === "Enter" && !e.isComposing) fetchScript();
+    else if (e.key === "Escape" && e.target.value) {
+      e.preventDefault();
+      clearOmni();
+    }
+  });
+  on("omni-clear", "onclick", () => {
+    clearOmni();
+    $("script-url").focus();
+  });
+  on("script-url", "oninput", () => {
+    renderLibrary();
+    syncOmni();
   });
   on("btn-refresh-list", "onclick", refreshList);
+
+  // 阅读顶栏
+  on("btn-back", "onclick", goLibrary);
   on("btn-annotate", "onclick", () => {
-    if (annotating) pauseAnnotate();
+    if (annotationRun && isAnnotationRunCurrent(annotationRun)) void pauseAnnotate();
+    else if (annStatus === "error" && current) void openScript(current.doc.id);
     else annotate(false); // 未标→生成;部分→继续(续标)
   });
-  on("btn-print", "onclick", () =>
-    openPrintExport(() => ({ doc: current?.doc, analysis: analysisState })),
-  );
-  on("btn-reannotate", "onclick", async () => {
+  on("btn-analysis", "onclick", () => (isAnalysisVisible() ? closeAnalysis() : openAnalysis()));
+  on("analysis-close", "onclick", () => closeAnalysis());
+  on("sheet-mask", "onclick", () => closeAnalysis());
+  bindPopover("btn-display", "display-panel");
+  bindPopover("btn-more", "more-menu");
+  menuAction("btn-reannotate", async () => {
+    const readerToken = current?.readerToken;
+    if (!readerToken) return;
     const hint = await askHint({
       title: "重新生成标注",
       desc: "不满意?补充改进建议,AI 会参考(可留空直接重生成)",
       placeholder: "例如:语气更口语 / 潜台词挖深一点 / 少些套话",
     });
-    if (hint !== null) annotate(true, hint);
+    if (hint !== null && isReaderCurrent(readerToken)) annotate(true, hint);
+  });
+  menuAction("btn-print", () =>
+    openPrintExport(() => ({ doc: current?.doc, analysis: analysisState })),
+  );
+  menuAction("btn-copy-link", async () => {
+    if (!current) return;
+    const url = `${location.origin}/#${encodeURIComponent(current.doc.id)}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      showStatus("链接已复制,对方登录后即可打开");
+    } catch {
+      showStatus(`复制失败,请手动复制:${url}`, true);
+    }
+  });
+  menuAction("btn-remove", () => {
+    if (!current) return;
+    const { id, title } = current.doc;
+    void removeFromShelf({ id, title });
+  });
+  on("next-mine", "onclick", () => jumpToMine(1));
+  on("desc-toggle", "onclick", () => {
+    const expanded = $("reader-desc").classList.toggle("expanded");
+    $("desc-toggle").textContent = expanded ? "收起" : "展开";
+    $("desc-toggle").setAttribute("aria-expanded", String(expanded));
+  });
+  on("status-action", "onclick", () => {
+    const action = statusAction;
+    hideStatus();
+    action?.run();
   });
 
-  on("sidebar-toggle", "onclick", () =>
-    document.body.classList.contains("sidebar-open") ? closeSidebar() : openSidebar(),
-  );
-  on("sidebar-mask", "onclick", closeSidebar);
+  document.addEventListener("pointerdown", (event) => {
+    if (!openPop) return;
+    if (openPop.panel.contains(event.target) || openPop.button.contains(event.target)) return;
+    closePopover({ restoreFocus: false });
+  });
+  document.addEventListener("keydown", onGlobalKey);
+  $("analysis-panel").addEventListener("keydown", (event) => {
+    if (document.body.classList.contains("analysis-sheet")) trapFocusWithin(event, $("analysis-panel"));
+  });
+  wideAnalysisQuery.addEventListener("change", () => {
+    analysisSheetOpen = false;
+    syncAnalysisPanel();
+  });
+  window.addEventListener("scroll", () => {
+    if (currentView() !== "reader") return;
+    scheduleSavePos();
+    updateNextMine();
+  }, { passive: true });
   window.addEventListener("hashchange", openFromHash);
 
   // 已存会话自动登录,否则停在登录门

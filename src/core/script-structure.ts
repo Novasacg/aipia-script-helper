@@ -1,6 +1,8 @@
 import { z } from "zod";
 import type { AppConfig } from "../config.ts";
-import { createLlmClient, type LlmClient } from "./llm.ts";
+import { createLlmClient } from "./llm.ts";
+import type { LlmClient } from "./llm-types.ts";
+import { splitTextChunks } from "./text-chunks.ts";
 import {
   buildStructureInstruction,
   STRUCTURE_JSON_NOTE,
@@ -17,28 +19,22 @@ interface Para {
   text: string;
 }
 
+/** 可安全展示给上传者的结构化业务错误。 */
+export class ScriptStructureError extends Error {}
+
 // 每块上限:字符数 + 行数双限。行数限制是关键——短行密集的文本(技术文档、短台词剧本)
 // 若只按字符切,一块可能塞进几百行,模型要输出同样多的 JSON 段落对象,输出体积膨胀到超模型输出上限被截断。
 const CHUNK_CHARS = 3500;
 const CHUNK_LINES = 100;
+export const MAX_STRUCTURE_ATTEMPTS = 100;
+
+interface AttemptBudget {
+  used: number;
+}
 
 /** 按行切分:任一块不超过 CHUNK_CHARS 字符且不超过 CHUNK_LINES 行 */
 export function splitChunks(text: string): string[] {
-  const chunks: string[] = [];
-  let cur: string[] = [];
-  let curLen = 0;
-  const flush = () => {
-    if (cur.length) chunks.push(cur.join("\n"));
-    cur = [];
-    curLen = 0;
-  };
-  for (const line of text.split("\n")) {
-    if (cur.length && (curLen + line.length + 1 > CHUNK_CHARS || cur.length >= CHUNK_LINES)) flush();
-    cur.push(line);
-    curLen += line.length + 1;
-  }
-  flush();
-  return chunks.length ? chunks : [text];
+  return splitTextChunks(text, { maxChars: CHUNK_CHARS, maxLines: CHUNK_LINES });
 }
 
 /** 在中点附近的换行处把块切两半(供截断后重试) */
@@ -58,7 +54,7 @@ function collectParas(rawJson: string, roleOrder: string[]): Para[] {
   try {
     parsed = StructureOut.parse(JSON.parse(rawJson));
   } catch {
-    throw new Error("AI 整理输出格式不合规,请重试");
+    throw new ScriptStructureError("AI 整理输出格式不合规,请重试");
   }
   const out: Para[] = [];
   for (const p of parsed.paragraphs) {
@@ -77,22 +73,31 @@ async function structureChunk(
   client: LlmClient,
   chunk: string,
   roleOrder: string[],
+  budget: AttemptBudget,
+  signal?: AbortSignal,
   depth = 0,
 ): Promise<Para[]> {
+  budget.used += 1;
+  if (budget.used > MAX_STRUCTURE_ATTEMPTS) {
+    throw new ScriptStructureError("AI 整理重试次数过多,请把该文件拆成几个小文件后重试");
+  }
   const result = await client.complete({
     system: STRUCTURE_SYSTEM_PROMPT,
     jsonNote: STRUCTURE_JSON_NOTE,
     schema: STRUCTURE_JSON_SCHEMA,
     context: `<script_text>\n${chunk}\n</script_text>`,
     instruction: buildStructureInstruction(roleOrder),
+    signal,
   });
   if (result.text === null) {
     if (depth >= 4 || chunk.length < 400) {
-      throw new Error("AI 整理时输出过长无法完成,请把该文件拆成几个小文件后重试");
+      throw new ScriptStructureError("AI 整理时输出过长无法完成,请把该文件拆成几个小文件后重试");
     }
     const out: Para[] = [];
     for (const half of splitInTwo(chunk)) {
-      if (half.trim()) out.push(...(await structureChunk(client, half, roleOrder, depth + 1)));
+      if (half.trim()) {
+        out.push(...(await structureChunk(client, half, roleOrder, budget, signal, depth + 1)));
+      }
     }
     return out;
   }
@@ -106,21 +111,23 @@ async function structureChunk(
 export async function structureToArticleHtml(
   rawText: string,
   config: AppConfig,
-  onProgress?: (done: number, total: number) => void,
+  onProgress?: (done: number, total: number) => void | Promise<void>,
+  signal?: AbortSignal,
 ): Promise<{ articleHtml: string; dialogueCount: number; roleNames: string[] }> {
   const client = createLlmClient(config);
   const chunks = splitChunks(rawText);
   const all: Para[] = [];
   const roleOrder: string[] = [];
+  const budget: AttemptBudget = { used: 0 };
 
-  onProgress?.(0, chunks.length);
+  await onProgress?.(0, chunks.length);
   let done = 0;
   for (const chunk of chunks) {
-    all.push(...(await structureChunk(client, chunk, roleOrder)));
-    onProgress?.(++done, chunks.length);
+    all.push(...(await structureChunk(client, chunk, roleOrder, budget, signal)));
+    await onProgress?.(++done, chunks.length);
   }
 
-  if (all.length === 0) throw new Error("没能识别出任何剧本内容");
+  if (all.length === 0) throw new ScriptStructureError("没能识别出任何剧本内容");
 
   const body = all
     .map((p) =>

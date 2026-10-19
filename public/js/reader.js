@@ -1,4 +1,4 @@
-import { roleColor } from "./roles.js";
+import { roleColor } from "./roles.js?v=4";
 
 /**
  * 渲染 ScriptDoc 到容器;返回 { lineEls: Map<段落id, 台词行元素> } 供标注注入。
@@ -7,8 +7,15 @@ export function renderScript(container, doc) {
   container.textContent = "";
   const lineEls = new Map();
   const colorOf = new Map(doc.roles.map((r) => [r.name, roleColor(r.colorIndex)]));
+  // 角色名列宽取主要角色里最长的名字(2–4 字),台词起始位置对齐;更长的名字自然顶开
+  const nameLen = (name) => [...name].length;
+  const mainRoles = doc.roles.filter((r) => !r.voiceEffect);
+  const roleCh = Math.min(4, Math.max(2, ...(mainRoles.length ? mainRoles : doc.roles).map((r) => nameLen(r.name))));
+  container.style.setProperty("--role-w", `${roleCh}em`);
 
   for (const p of doc.paragraphs) {
+    // 原文里的空标题/空行只会在版面上留一块空白
+    if (!["dialogue", "image", "boundary"].includes(p.type) && !String(p.text ?? "").trim()) continue;
     let el;
     switch (p.type) {
       case "dialogue": {
@@ -33,6 +40,13 @@ export function renderScript(container, doc) {
           v.setAttribute("aria-label", "预录人声音效");
           text.append(v);
         }
+        if (p.cue) {
+          const cue = document.createElement("span");
+          cue.className = "cue";
+          cue.textContent = p.cue;
+          cue.title = `BGM ${p.cue} 处播放`;
+          text.append(cue);
+        }
         text.append(document.createTextNode(p.text));
         line.append(role);
         line.append(text);
@@ -40,6 +54,19 @@ export function renderScript(container, doc) {
         el = document.createElement("div");
         el.className = "line-block";
         el.append(line);
+        break;
+      }
+      case "cast": {
+        el = document.createElement("div");
+        el.className = "cast para";
+        const name = document.createElement("span");
+        name.className = "cast-name";
+        name.textContent = p.role ?? "";
+        name.style.color = colorOf.get(p.role) ?? "var(--ink)";
+        const desc = document.createElement("span");
+        desc.className = "cast-desc";
+        desc.textContent = p.text;
+        el.append(name, desc);
         break;
       }
       case "narration": {
@@ -51,19 +78,13 @@ export function renderScript(container, doc) {
       case "sound": {
         el = document.createElement("p");
         el.className = "para";
-        const pill = document.createElement("span");
-        pill.className = "pill";
-        pill.textContent = `🔊 ${p.text}`;
-        el.append(pill);
+        el.append(cuePill("pill", "音效", p.text));
         break;
       }
       case "bgm": {
         el = document.createElement("p");
         el.className = "para";
-        const pill = document.createElement("span");
-        pill.className = "pill bgm";
-        pill.textContent = `🎵 ${p.text}`;
-        el.append(pill);
+        el.append(cuePill("pill bgm", "BGM", p.text));
         break;
       }
       case "announce": {
@@ -106,8 +127,15 @@ export function renderScript(container, doc) {
         img.className = "script-img";
         img.loading = "lazy";
         img.referrerPolicy = "no-referrer";
+        img.alt = "剧本插图";
         img.src = p.src;
-        img.onerror = () => el.remove();
+        // 保留段落节点(含 data-paragraph-index),坏图只换占位,避免证据跳转失效。
+        img.onerror = () => {
+          const ph = document.createElement("span");
+          ph.className = "script-img-fallback";
+          ph.textContent = "[插图加载失败]";
+          img.replaceWith(ph);
+        };
         el.append(img);
         break;
       }
@@ -119,9 +147,25 @@ export function renderScript(container, doc) {
       default:
         continue;
     }
+    // 分析证据使用稳定的正文 #index 定位；所有可见段落都可被点击跳转，不只台词。
+    el.dataset.paragraphIndex = String(p.index);
     container.appendChild(el);
   }
   return { lineEls };
+}
+
+function cuePill(className, label, text) {
+  const pill = document.createElement("span");
+  pill.className = className;
+  // 原文已写「BGM1」「音效:…」时不再重复加类别标签
+  if (!text.trim().toUpperCase().startsWith(label.toUpperCase())) {
+    const kind = document.createElement("span");
+    kind.className = "pill-kind";
+    kind.textContent = label;
+    pill.append(kind);
+  }
+  pill.append(document.createTextNode(text));
+  return pill;
 }
 
 /** 应用"我的角色"高亮 */

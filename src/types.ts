@@ -9,7 +9,9 @@ export type ParagraphType =
   | "lyrics"
   | "heading"
   | "image"
-  | "boundary";
+  | "boundary"
+  /** 人物介绍(「人物角色」段里的 `角色:简介`):保留角色名供配色,不计台词、不标注 */
+  | "cast";
 
 export type ScriptSource = "public-fetch" | "cookie-fetch" | "bookmarklet" | "upload";
 
@@ -23,6 +25,8 @@ export interface Paragraph {
   align?: "center";
   voiceEffect?: boolean;
   src?: string;
+  /** 干音行首的 BGM 时间点(如 `00:34`),从角色名前剥离出来单独展示 */
+  cue?: string;
 }
 
 export interface RoleInfo {
@@ -72,7 +76,10 @@ export interface AnnotationDoc {
   scriptId: string;
   contentHash: string;
   promptVersion: number;
+  /** 完整标注上下文指纹;v1/v2 历史缓存可能缺失。 */
+  inputFingerprint?: string;
   model: string;
+  configFingerprint: string;
   generatedAt: string;
   usage: {
     inputTokens: number;
@@ -88,53 +95,86 @@ export interface AnnotationDoc {
   complete?: boolean;
 }
 
-/* ── 剧本分析:评分 / AI率 / 简介 三块独立缓存 ── */
+/* ── 剧本分析:一次请求返回完整结果 ── */
 export interface AnalysisUsage {
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
   cacheWriteTokens: number;
 }
-interface AnalysisBlock {
+export interface AnalysisCharacter {
+  name: string;
+  profile: string;
+}
+
+export type AiEvidenceKind =
+  | "context_break"
+  | "unearned_turn"
+  | "interaction_loop"
+  | "voice_convergence"
+  | "audio_medium_mismatch"
+  | "formulaic_progression"
+  | "generation_residue";
+
+export interface AiEvidenceRef {
+  index: number;
+  /** 服务端核对原文后填入，模型不能指定 DOM 定位目标。 */
+  paragraphId: string;
+  quote: string;
+}
+
+export interface AiEvidence {
+  kind: AiEvidenceKind;
+  explanation: string;
+  alternative: string;
+  /** 对文本现象的判断，不表示对 AI 创作来源的确信程度。 */
+  verdict: "unexplained" | "ambiguous";
+  refs: AiEvidenceRef[];
+}
+
+export interface AiAssessment {
+  version: 1 | 2;
+  status: "assessed" | "insufficient";
+  /** 仅描述已采纳证据的位置，不表示整本 AI 生成的比例。 */
+  scope: "local" | "distributed" | "undetermined";
+  evidence: AiEvidence[];
+  counterEvidence: Array<{
+    /** v2 必填；历史 v1 结果可能没有限定反证对象及边界。 */
+    kind?: AiEvidenceKind;
+    claim?: string;
+    limitation?: string;
+    explanation: string;
+    refs: AiEvidenceRef[];
+  }>;
+  limitations: string[];
+}
+
+export interface AnalysisDoc {
   scriptId: string;
   contentHash: string;
   promptVersion: number;
+  /** 完整分析输入指纹;v1 历史缓存可能缺失。 */
+  inputFingerprint?: string;
   model: string;
   configFingerprint: string;
   generatedAt: string;
   usage: AnalysisUsage;
   /** 剧本疑似截断(付费预览等),结果仅基于可见片段 */
   truncated?: boolean;
-}
-export interface ScoreDoc extends AnalysisBlock {
-  aiScore: number;
-  artScore: number;
-  playScore: number;
-  scoreComment: string;
-}
-export interface AiProbEvidence {
-  indices: number[];
-  reason: string;
-}
-export interface AiProbDoc extends AnalysisBlock {
-  /** AI 痕迹强度 0–100(数字越大越像 AI;不是作者来源概率,也不是质量分) */
-  aiProbability: number;
-  /** 展示档名:未见明显痕迹 / 痕迹较弱 / 两可 / AI痕迹明显 / AI痕迹很强 */
-  aiBand?: string;
-  /** 档位色调:human / lean-human / mixed / lean-ai / ai */
-  aiTone?: string;
-  /** 一两句话依据 */
-  aiReason: string;
-  /** 模型给出的关键证据段落 */
-  aiSignals: AiProbEvidence[];
-  /** 模型用于抵消误报的非 AI 证据;参与判断并保存,网页不展示 */
-  humanSignals?: AiProbEvidence[];
-  /** 媒介适配提醒(听觉同音),单独展示、不进 AI 痕迹分 */
-  adaptationSignals?: AiProbEvidence[];
-}
-export interface OverviewDoc extends AnalysisBlock {
+  /** 不剧透结局的全局简介 */
   overview: string;
-  characters: { name: string; profile: string }[];
+  /** 核心上麦角色的小传 */
+  characters: AnalysisCharacter[];
+  /** 可直接用于开本的演绎建议 */
+  performanceTips: string[];
+  /** 剧本文本综合评分，与 AI 痕迹指数无关 */
+  overallScore: number;
+  scoreComment: string;
+  /** 未经来源校准的痕迹指数；证据不足时为 null，不是作者使用 AI 的概率。 */
+  aiProbability: number | null;
+  aiReason: string;
+  /** v2 分析新增；旧结果可以没有。 */
+  aiAssessment?: AiAssessment;
 }
 
 export interface ScriptSummary {

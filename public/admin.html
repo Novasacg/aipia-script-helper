@@ -5,125 +5,136 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>管理后台 - 爱Pia戏剧本辅助</title>
 <script>(function(){try{var t=localStorage.getItem('pia.theme')||'auto';var d=t==='dark'||(t==='auto'&&matchMedia('(prefers-color-scheme: dark)').matches);document.documentElement.setAttribute('data-theme',d?'dark':'light');}catch(e){}})();</script>
-<link rel="stylesheet" href="/css/app.css?v=27">
-<link rel="stylesheet" href="/css/admin.css?v=9">
+<link rel="stylesheet" href="/css/app.css?v=83">
+<link rel="stylesheet" href="/css/admin.css?v=25">
 </head>
 <body class="admin">
 
-<div id="login-gate">
+<dialog id="login-gate" aria-labelledby="admin-login-title" open>
   <div class="login-card">
-    <h1>⚙️ 管理后台</h1>
+    <h1 id="admin-login-title">管理后台</h1>
     <p class="hint">请用管理员账号登录</p>
     <input id="login-username" type="text" placeholder="账号" autocomplete="username">
     <input id="login-password" type="password" placeholder="密码" autocomplete="current-password">
-    <button id="login-submit">登录</button>
-    <p id="login-error" class="login-error"></p>
+    <button id="login-submit">登 录</button>
+    <p id="login-error" class="login-error" role="alert"></p>
   </div>
-</div>
+</dialog>
 
 <div id="panels" hidden>
   <aside id="admin-nav">
-    <div class="brand">⚙️ 爱Pia戏<br>管理后台</div>
-    <nav>
-      <button class="nav-item active" data-tab="overview">📊 概览</button>
-      <button class="nav-item" data-tab="scripts">📚 剧本审阅</button>
-      <button class="nav-item" data-tab="security">🛡️ 账号安全 <span class="dot"></span></button>
-      <button class="nav-item" data-tab="audit">📜 行为日志</button>
-      <button class="nav-item" data-tab="presets">🧩 AI 模型</button>
-      <button class="nav-item" data-tab="models">🤖 模型与设置</button>
-      <button class="nav-item" data-tab="users">👥 用户管理</button>
+    <div class="brand"><span class="admin-brand-mark" aria-hidden="true">戏</span><span class="admin-brand-copy"><strong>爱Pia戏</strong><span>管理后台</span></span></div>
+    <nav aria-label="后台分区">
+      <span class="nav-section-label">日常管理</span>
+<button class="nav-item active" data-tab="overview"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/></svg>工作台</button>
+<button class="nav-item" data-tab="scripts"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5.5c-2.8-1.8-5.9-2-9-.8v14c3.1-1.2 6.2-1 9 .8 2.8-1.8 5.9-2 9-.8v-14c-3.1-1.2-6.2-1-9 .8Zm0 0v14"/></svg>剧本管理</button>
+<button class="nav-item" data-tab="users"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 21v-2a6.5 6.5 0 0 1 13 0v2M16 4.8a3.5 3.5 0 0 1 0 6.5M21.5 21v-2a6.5 6.5 0 0 0-3.5-5.8"/></svg>用户管理<span class="dot" title="有疑似共享的账号"></span></button>
+      <span class="nav-section-label">系统设置</span>
+<button class="nav-item" data-tab="presets"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="3"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/><rect x="10" y="10" width="4" height="4" rx=".5"/></svg>AI 模型</button>
+<button class="nav-item" data-tab="settings"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7h4m6 0h8M3 17h10m6 0h2"/><circle cx="10" cy="7" r="3"/><circle cx="16" cy="17" r="3"/></svg>站点设置</button>
+<button class="nav-item" data-tab="audit"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 8h6M9 12h6M9 16h4"/></svg>操作日志</button>
     </nav>
-    <div class="nav-foot">
-      <span id="admin-who"></span>
-      <a href="#" id="theme-toggle">🖥️ 跟随系统</a>
-      <a href="/">← 返回阅读器</a>
-      <a href="#" id="btn-admin-logout">退出登录</a>
-    </div>
+    <label class="admin-mobile-section" for="admin-section-select"><span>管理分区</span><select id="admin-section-select" aria-label="管理分区">
+<option value="overview">工作台</option><option value="scripts">剧本管理</option><option value="users">用户管理</option><option value="presets">AI 模型</option><option value="settings">站点设置</option><option value="audit">操作日志</option>
+    </select></label>
+    <div class="nav-foot"><span id="admin-who"></span><a href="#" id="theme-toggle">跟随系统</a><a href="/">← 返回阅读器</a><a href="#" id="btn-admin-logout">退出登录</a></div>
   </aside>
-
-  <main id="admin-content">
-    <div class="inner">
-
-      <!-- 概览 -->
-      <section class="tab-panel" data-tab="overview">
-        <h1 class="page-title">概览</h1>
-        <p class="page-sub">站点数据与今日用量一览。</p>
-        <div class="card">
-          <div id="overview" class="stats-row"></div>
+  <main id="admin-content"><div class="inner">
+    <section class="tab-panel" data-tab="overview">
+<header class="page-heading"><div><h1 class="page-title" tabindex="-1">工作台</h1><p class="page-sub">今天谁在用、各项 AI 任务是否就绪。</p></div><div class="page-actions"><button class="ghost" data-go="users">管理用户</button><button class="ghost" data-go="presets">AI 模型</button></div></header>
+      <div id="overview" class="stats-row"></div>
+      <div id="overview-health" class="overview-callout" hidden><div><strong id="overview-health-title"></strong><p id="overview-health-desc"></p></div><button class="ghost" data-go="presets/providers">去配置 →</button></div>
+      <div class="overview-grid">
+        <div class="card"><div class="card-head"><h2>AI 任务</h2><button class="text-action" data-go="presets">调整 →</button></div><p class="hint">各任务当前使用的模型。「就绪」只表示已填密钥,连通性请在 AI 模型页测试。</p>
+          <div class="table-wrap"><table id="overview-models"><thead><tr><th>任务</th><th>模型</th><th>状态</th></tr></thead><tbody></tbody></table></div>
         </div>
-        <div class="card">
-          <h2>各任务使用的模型</h2>
-          <p class="hint">6 个 AI 任务当前各自生效的模型。未配置可用凭据的会标红。</p>
-          <div class="table-wrap">
-            <table id="overview-models">
-              <thead><tr><th>任务</th><th>模型</th><th>模型 ID</th><th>协议</th><th>状态</th></tr></thead>
-              <tbody></tbody>
-            </table>
+        <div class="card"><div class="card-head"><h2>今日用量</h2><span class="badge">已用 / 上限</span></div><p class="hint" id="overview-usage-summary">今天有使用记录的账号。</p>
+          <div class="table-wrap"><table id="usage-table"><thead><tr><th>用户</th><th>标注</th><th>分析</th><th>导入</th></tr></thead><tbody></tbody></table></div>
+        </div>
+      </div>
+    </section>
+    <section class="tab-panel" data-tab="scripts" hidden>
+<header class="page-heading"><div><h1 class="page-title" tabindex="-1">剧本管理</h1><p class="page-sub">全站共享的剧本缓存。用户移出书架不影响这里;在这里删除会从所有人书架移除。</p></div><div class="page-actions"><button id="btn-refresh-scripts" class="ghost" aria-label="刷新剧本列表">刷新列表</button></div></header>
+      <div class="card"><div class="card-head"><h2>全部剧本 <span id="admin-script-count" class="badge"></span></h2></div>
+        <div class="filter-bar"><input id="script-search" type="search" placeholder="搜索剧本标题或本号" aria-label="搜索剧本"><select id="script-source" aria-label="按剧本来源筛选"><option value="">全部来源</option><option value="public-fetch">公开抓取</option><option value="cookie-fetch">Cookie 代抓</option><option value="bookmarklet">书签导入</option><option value="upload">文件导入</option></select></div>
+        <div class="table-wrap"><table id="admin-script-table"><thead><tr><th>剧本</th><th>本号</th><th>台词</th><th>标注</th><th>来源</th><th>导入时间</th><th>操作</th></tr></thead><tbody></tbody></table></div>
+        <p class="form-note">点击标题在新标签页打开阅读器。删除会同时清掉该剧本的标注与分析缓存,不可恢复。</p>
+      </div>
+    </section>
+    <section class="tab-panel" data-tab="users" hidden>
+<header class="page-heading"><div><h1 class="page-title" tabindex="-1">用户管理</h1><p class="page-sub">账号、每日配额与登录地区。</p></div><div class="page-actions"><button id="btn-new-user">＋ 添加用户</button></div></header>
+      <nav class="section-tabs" aria-label="用户管理分区"><button data-user-view="list" aria-current="page">用户列表</button><button data-user-view="security">登录地区<span class="dot" title="有疑似共享的账号"></span></button></nav>
+      <div class="user-view card" data-user-panel="list"><div class="card-head"><h2>用户列表 <span id="user-count" class="badge"></span></h2><span class="field-note">配额修改后自动保存</span></div>
+        <div class="filter-bar"><input id="user-search" type="search" placeholder="搜索账号" aria-label="搜索用户"><select id="user-status" aria-label="按账号状态筛选"><option value="">全部状态</option><option value="enabled">启用中</option><option value="disabled">已停用</option><option value="admin">管理员</option></select></div>
+        <div class="table-wrap"><table id="user-table"><thead><tr><th>账号</th><th>今日标注 / 上限</th><th>今日分析 / 上限</th><th>今日导入 / 上限</th><th>状态</th><th>操作</th></tr></thead><tbody></tbody></table></div>
+        <p class="form-note">上限:留空 = 跟随站点默认;填「不限」或 0 = 不限次数。停用或重置密码后,该账号已登录的会话会立即失效。</p>
+      </div>
+      <div class="user-view card" data-user-panel="security" hidden>
+        <div class="card-head"><div><h2>登录地区</h2><p class="hint">同一账号短期内出现在多个地区时标为「疑似共享」。地区由 IP 推断,可能有误差。</p></div><button id="btn-refresh-sec" class="ghost" aria-label="刷新登录地区">刷新</button></div>
+        <div class="filter-bar">
+          <input id="sec-search" type="search" placeholder="搜索账号" aria-label="搜索登录记录">
+          <label class="hint"><input type="checkbox" id="sec-flagged-only"> 只看疑似共享</label>
+          <button id="sec-sort" class="ghost sort-btn">地区数 ↓</button>
+        </div>
+        <div class="table-wrap">
+          <table id="security-table">
+            <thead><tr><th>账号</th><th>地区数</th><th>登录地区(最近在前)</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+    <section class="tab-panel" data-tab="presets" hidden>
+<header class="page-heading"><div><h1 class="page-title" tabindex="-1">AI 模型</h1><p class="page-sub">先接入供应商和模型,再分给各个任务;标注的分组与思考强度在「标注参数」。</p></div><div class="page-actions"></div></header>
+      <nav class="section-tabs" aria-label="AI 模型分区"><button id="ai-view-assignments" data-ai-view="assignments" aria-current="page">任务分配</button><button id="ai-view-providers" data-ai-view="providers">供应商与模型</button><button id="ai-view-tuning" data-ai-view="tuning">标注参数</button></nav>
+      <div class="ai-view" data-ai-panel="assignments">
+        <div class="config-intro"><div><strong>每个任务，都有合适的模型</strong><p>未单独指定的任务会使用默认模型。更改选择后自动保存。</p></div><button class="ghost" data-go="presets/providers">管理可用模型 →</button></div>
+        <div class="card default-model-card"><div><h2 id="default-preset-label">默认模型</h2><p class="hint">供所有「跟随默认」的任务使用。</p></div><select id="default-preset" aria-labelledby="default-preset-label"></select></div>
+        <div class="card"><div class="card-head"><h2>任务分配</h2><span class="badge">自动保存</span></div><div class="table-wrap"><table id="assign-table"><thead><tr><th>任务</th><th>使用的模型</th></tr></thead><tbody></tbody></table></div></div>
+      </div>
+      <div class="ai-view" data-ai-panel="providers" hidden>
+        <div class="card"><div class="card-head"><div><h2>供应商与模型 <span id="provider-count" class="badge"></span></h2><p class="hint">同一供应商下的模型共用接口与密钥。「测试连接」只检查接口和密钥,「试调用」会真的向该模型发一次极小的请求。</p></div><button id="btn-new-provider">＋ 添加供应商</button></div><div id="provider-groups"></div></div>
+      </div>
+      <div class="ai-view settings-stack" data-ai-panel="tuning" id="tuning-settings" hidden>
+        <div class="card"><h2>标注分组</h2><p class="hint">标注时把台词分组发给模型:首组小一点,让第一批结果尽快出现;之后每组按「后续每组行数」,但不超过「单组上限」。台词总数不超过单组上限的剧本整本一次标完。留空使用服务器默认。</p>
+          <div class="grid3">
+            <label>首组行数<input id="s-starter-chunk" type="number" min="1" step="1" placeholder="如 10"></label>
+            <label>后续每组行数<input id="s-followup-chunk" type="number" min="1" step="1" placeholder="如 20"></label>
+            <label>单组上限<input id="s-chunk" type="number" min="1" step="1" placeholder="如 40"></label>
           </div>
+          <p class="effective-note" id="tuning-effective" role="status"></p>
         </div>
-        <div class="card">
-          <h2>今日用量</h2>
-          <p class="hint">各账号今天已用 / 上限。</p>
-          <div class="table-wrap">
-            <table id="usage-table">
-              <thead><tr><th>用户</th><th>标注</th><th>分析</th><th>文件导入</th></tr></thead>
-              <tbody></tbody>
-            </table>
-          </div>
+        <div class="card"><h2>并发与思考强度</h2><div class="grid2">
+          <label>预取并发数<input id="s-prefetch" type="number" min="1" step="1" placeholder="如 3"></label>
+          <label>思考强度(OpenAI 类协议)<select id="s-reasoning"><option value="">使用服务器默认</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option></select></label>
+        </div><p class="hint">思考强度越高标注越细,也越慢越贵。Claude 走自适应思考,不受此项影响。</p></div>
+        <div class="save-bar"><span id="tuning-save-state" class="save-state" role="status">所有参数已保存</span><button id="btn-save-tuning">保存标注参数</button></div>
+      </div>
+    </section>
+    <section class="tab-panel" data-tab="settings" hidden>
+<header class="page-heading"><div><h1 class="page-title" tabindex="-1">站点设置</h1><p class="page-sub">默认配额与功能开关,修改后点「保存」生效。</p></div><div class="page-actions"></div></header>
+      <div id="global-settings" class="settings-stack">
+        <div class="card"><h2>默认每日配额</h2><p class="hint">没有单独设置配额的用户按这里计。留空 = 使用服务器默认;填「不限」或 0 = 不限次数。</p><div class="grid3">
+          <label>台词标注<input id="s-daily" class="limit-input" type="text" inputmode="numeric" autocomplete="off"></label>
+          <label>剧本分析<input id="s-analysis-limit" class="limit-input" type="text" inputmode="numeric" autocomplete="off"></label>
+          <label>文件导入<input id="s-upload-limit" class="limit-input" type="text" inputmode="numeric" autocomplete="off"></label>
+        </div></div>
+        <div class="card"><h2>功能开关</h2>
+          <label class="setting-toggle" for="s-moderate"><span><span class="setting-title">上传内容审核</span><span class="setting-desc">使用 AI 检查上传内容，拦截违法违规内容。</span></span><input type="checkbox" id="s-moderate"></label>
+          <label class="setting-toggle" for="s-bookmarklet-import"><span><span class="setting-title">书签导入</span><span class="setting-desc">允许用户通过浏览器书签导入剧本全文。</span></span><input type="checkbox" id="s-bookmarklet-import"></label>
         </div>
-      </section>
-
-      <!-- 剧本审阅 -->
-      <section class="tab-panel" data-tab="scripts" hidden>
-        <h1 class="page-title">剧本审阅</h1>
-        <p class="page-sub">所有用户缓存的剧本汇总(全局缓存池)。每个用户的列表已相互独立,此处可总览全部并彻底删除。</p>
+        <div class="save-bar"><span id="global-save-state" class="save-state" role="status">所有设置已保存</span><button id="btn-save-global">保存站点设置</button></div>
+      </div>
+      <details class="card settings-advanced maintenance-tools"><summary><span>维护工具</span><span class="field-note">书架迁移</span></summary><div class="details-body"><h3>复制现有剧本给所有用户</h3><p class="hint">仅用于书架隔离上线后的历史数据迁移。把当前全站剧本加入每个用户书架，已在书架上的会跳过。</p><button id="btn-migrate-lib" class="ghost">复制现有剧本给所有用户</button></div></details>
+    </section>
+<section class="tab-panel" data-tab="audit" hidden>
+        <header class="page-heading"><div><h1 class="page-title" tabindex="-1">操作日志</h1><p class="page-sub">按账号、操作或对象查找最近 200 条活动。</p></div><div class="page-actions"></div></header>
         <div class="card">
-          <h2>全部缓存剧本 <span id="admin-script-count" class="badge"></span> <button id="btn-refresh-scripts" class="link" title="刷新">↻</button></h2>
-          <p class="hint">点标题在新标签打开阅读器预览。「彻底删除」会移除原文/标注/分析缓存,并从所有用户书架清除,不可恢复。</p>
-          <div class="table-wrap">
-            <table id="admin-script-table">
-              <thead><tr><th>标题</th><th>本号</th><th>台词</th><th>来源</th><th>抓取时间</th><th>操作</th></tr></thead>
-              <tbody></tbody>
-            </table>
-          </div>
-        </div>
-        <div class="card">
-          <h2>迁移:复制给所有用户</h2>
-          <p class="hint">把当前所有缓存剧本复制进每个用户的书架。用于「列表隔离」上线后,让老用户保留原本能看到的全部剧本。可重复执行(已在架上的会跳过)。</p>
-          <div class="card-actions"><button id="btn-migrate-lib" class="ghost">复制现有剧本给所有用户</button></div>
-        </div>
-      </section>
-
-      <!-- 账号安全 -->
-      <section class="tab-panel" data-tab="security" hidden>
-        <h1 class="page-title">账号安全 · 登录地区</h1>
-        <p class="page-sub">同一账号在 2 个及以上地区登录会标红示警(疑似账号外借/共享)。IP 归属地有误差,请结合时间综合判断。</p>
-        <div class="card">
-          <h2>登录地区 <button id="btn-refresh-sec" class="link" title="刷新">↻</button></h2>
+          <div class="card-head"><h2>最近活动 <span id="audit-count" class="badge"></span></h2><button id="btn-refresh-audit" class="ghost" aria-label="刷新操作日志">刷新</button></div>
           <div class="filter-bar">
-            <input id="sec-search" type="text" placeholder="搜索账号…">
-            <label><input type="checkbox" id="sec-flagged-only"> 只看疑似共享</label>
-            <button id="sec-sort" class="ghost sort-btn">地区数 ↓</button>
-          </div>
-          <div class="table-wrap">
-            <table id="security-table">
-              <thead><tr><th>账号</th><th>登录地区数</th><th>登录地区(最近在前)</th></tr></thead>
-              <tbody></tbody>
-            </table>
-          </div>
-        </div>
-      </section>
-
-      <!-- 行为日志 -->
-      <section class="tab-panel" data-tab="audit" hidden>
-        <h1 class="page-title">行为日志</h1>
-        <p class="page-sub">谁、什么时候、从哪里、做了什么。最近 200 条。</p>
-        <div class="card">
-          <h2>最近活动 <span id="audit-count" class="badge"></span> <button id="btn-refresh-audit" class="link" title="刷新">↻</button></h2>
-          <div class="filter-bar">
-            <input id="audit-search" type="text" placeholder="搜索账号 / 对象…">
-            <select id="audit-action"><option value="">全部动作</option></select>
-            <select id="audit-user"><option value="">全部账号</option></select>
+            <input id="audit-search" type="search" placeholder="搜索账号 / 对象" aria-label="搜索日志">
+            <select id="audit-action" aria-label="按动作筛选日志"><option value="">全部动作</option></select>
+            <select id="audit-user" aria-label="按账号筛选日志"><option value="">全部账号</option></select>
             <button id="audit-sort" class="ghost sort-btn">时间 ↓</button>
           </div>
           <div class="table-wrap">
@@ -134,115 +145,42 @@
           </div>
         </div>
       </section>
-
-      <!-- AI 模型:供应商分组 -->
-      <section class="tab-panel" data-tab="presets" hidden>
-        <h1 class="page-title">AI 模型</h1>
-        <p class="page-sub">先建供应商(协议·地址·Key),再给它添加可用模型;同一供应商的多个模型共用一套凭据。任务分配在「模型与设置」里完成。</p>
-        <div class="card">
-          <h2 id="provider-form-title">添加供应商</h2>
-          <div class="quickfill" id="provider-quickfill"></div>
-          <div class="grid2">
+  </div></main>
+</div>
+<dialog id="provider-dialog" class="admin-dialog" aria-labelledby="provider-form-title">
+  <div class="dialog-head"><h2 id="provider-form-title">添加供应商</h2><button class="dialog-close ghost" data-close-dialog aria-label="关闭">×</button></div>
+  <div class="dialog-body"><p class="form-note">填写连接信息后保存，再为供应商添加模型。</p><details class="quickfill-disclosure"><summary>使用常用供应商模板</summary><div class="quickfill" id="provider-quickfill"></div></details>
+<div class="grid2">
             <label>供应商名称 <input id="vendor-name" type="text" placeholder="如 DeepSeek"></label>
             <label>协议
               <select id="vendor-provider">
-                <option value="openai">OpenAI 兼容(DeepSeek/MiMo 等)</option>
+                <option value="openai-chat">OpenAI 兼容(Chat Completions)</option>
+                <option value="openai-responses">OpenAI Responses API</option>
+                <option value="openai-gemini">Google Gemini API</option>
                 <option value="anthropic">Anthropic(Claude)</option>
-                <option value="codex">Codex 订阅(ChatGPT OAuth)</option>
               </select>
             </label>
-            <label id="vendor-baseurl-wrap">Base URL <input id="vendor-baseurl" type="text" placeholder="https://api.deepseek.com/v1"></label>
-            <label id="vendor-apikey-wrap">API Key <input id="vendor-apikey" type="password" placeholder="编辑时留空 = 沿用原 Key"></label>
+            <label id="vendor-baseurl-wrap">接口地址 (Base URL) <input id="vendor-baseurl" type="text" placeholder="https://api.deepseek.com/v1"></label>
+            <label id="vendor-apikey-wrap">API Key <input id="vendor-apikey" type="password" placeholder="填写供应商提供的 API Key"></label>
           </div>
-          <p class="hint" id="vendor-hint">OpenAI 兼容的 Base URL 通常以 /v1 结尾。Codex 无需地址和 Key,但须由服务器运行账号先执行 codex login --device-auth。</p>
+          <p class="hint" id="vendor-hint">OpenAI 类协议的 接口地址 (Base URL) 通常以 /v1 结尾;Antigravity/Gemini 通常以 /antigravity/v1beta 结尾;编辑供应商时 API Key 留空表示沿用原 Key。</p>
           <input type="hidden" id="vendor-id">
-          <div class="card-actions">
-            <button id="btn-save-provider">保存供应商</button>
-            <button id="btn-test-provider" class="ghost">测试连接</button>
-            <button id="btn-clear-provider" class="ghost">清空</button>
-            <span id="provider-test-result" class="probe-result"></span>
-          </div>
-        </div>
-        <div class="card">
-          <h2>供应商与模型 <span id="provider-count" class="badge"></span></h2>
-          <p class="hint">每个供应商下挂它能用的模型;★ 是默认模型(任务没单独指定时用它),「用于」标出该模型当前被哪些任务使用。</p>
-          <div id="provider-groups"></div>
-        </div>
-      </section>
-
-      <!-- 模型与设置 -->
-      <section class="tab-panel" data-tab="models" hidden>
-        <h1 class="page-title">模型与设置</h1>
-        <p class="page-sub">为每个 AI 任务挑选模型;未单独指定的任务用默认模型。模型在「AI 模型」里管理。</p>
-
-        <div class="card">
-          <h2>默认模型</h2>
-          <p class="hint">任务没单独指定时一律用它;选「.env 默认」则回落服务器 .env 配置。</p>
-          <select id="default-preset"></select>
-        </div>
-
-        <div class="card">
-          <h2>各任务使用的模型</h2>
-          <p class="hint">「跟随默认」即用上面的默认模型;也可为单个任务指定不同模型。改动即时保存。</p>
-          <div class="table-wrap">
-            <table id="assign-table">
-              <thead><tr><th>任务</th><th>模型</th></tr></thead>
-              <tbody></tbody>
-            </table>
-          </div>
-        </div>
-
-        <div class="card">
-          <h2>全局设置</h2>
-          <div class="grid2">
-            <label>默认每日标注上限(每用户;0 = 不限,留空 = 用 .env)
-              <input id="s-daily" type="number" min="0" placeholder="如 10">
-            </label>
-            <label>每次请求标注的台词行数(留空 = 用 .env)
-              <input id="s-chunk" type="number" min="1" placeholder="如 40">
-            </label>
-            <label>每日文件导入上限(每用户;0 = 不限,留空 = 用 .env)
-              <input id="s-upload-limit" type="number" min="0" placeholder="如 5">
-            </label>
-            <label>每日剧本分析上限(每用户;0 = 不限,留空 = 用 .env)
-              <input id="s-analysis-limit" type="number" min="0" placeholder="如 10">
-            </label>
-          </div>
-          <label class="hint" style="display:flex;align-items:center;gap:6px;margin-top:12px">
-            <input type="checkbox" id="s-moderate" style="flex:none"> 上传文件做违禁内容审核(AI 审核,拦截真正违法违规内容;正常剧情/情感/暧昧不拦)
-          </label>
-          <div class="card-actions"><button id="btn-save-global">保存全局设置</button></div>
-        </div>
-      </section>
-
-      <!-- 用户管理 -->
-      <section class="tab-panel" data-tab="users" hidden>
-        <h1 class="page-title">用户管理</h1>
-        <p class="page-sub">为每位朋友创建账号+密码(发给对方在阅读器登录);可单独设上限、停用、重置密码。</p>
-        <div class="card">
-          <h2>添加用户</h2>
-          <div class="row">
-            <input id="new-user-name" type="text" placeholder="账号(如:xiaoyu)">
-            <input id="new-user-pass" type="text" placeholder="密码(≥6位)">
-            <button id="btn-gen-pass" class="ghost" title="随机生成密码">🎲</button>
-            <input id="new-user-limit" type="number" min="0" placeholder="每日上限(留空=默认)">
-            <label class="hint" style="display:flex;align-items:center;gap:4px"><input type="checkbox" id="new-user-admin" style="flex:none">管理员</label>
-            <button id="btn-add-user">添加</button>
-          </div>
-          <div class="table-wrap" style="margin-top:14px">
-            <table id="user-table">
-              <thead><tr><th>账号</th><th>今日</th><th>每日上限</th><th>状态</th><th>操作</th></tr></thead>
-              <tbody></tbody>
-            </table>
-          </div>
-        </div>
-      </section>
-
-    </div>
-  </main>
-</div>
-
-<p id="admin-status" class="status" hidden></p>
-<script type="module" src="/js/admin.js?v=20"></script>
+    <p id="provider-test-result" class="probe-result" role="status"></p>
+  </div><div class="dialog-foot"><p class="dialog-status" role="alert" hidden></p><button id="btn-delete-provider" class="ghost danger-action dialog-foot-start" hidden>删除供应商</button><button id="btn-test-provider" class="ghost">测试连接</button><button id="btn-clear-provider" class="ghost">清空</button><button class="ghost" data-close-dialog>取消</button><button id="btn-save-provider">保存供应商</button></div>
+</dialog>
+<dialog id="user-dialog" class="admin-dialog" aria-labelledby="user-dialog-title">
+  <div class="dialog-head"><h2 id="user-dialog-title">添加用户</h2><button class="dialog-close ghost" data-close-dialog aria-label="关闭">×</button></div>
+  <div class="dialog-body"><div class="grid2">
+    <label>账号<input id="new-user-name" type="text" placeholder="如 xiaoyu" autocomplete="off"></label>
+    <label>初始密码<span class="password-field"><input id="new-user-pass" type="text" placeholder="至少 6 位" autocomplete="off"><button id="btn-gen-pass" class="ghost" aria-label="生成随机密码">随机</button></span></label>
+  </div><h3>每日配额</h3><p class="hint">留空 = 跟随站点默认;填「不限」或 0 = 不限次数。</p><div class="grid3">
+    <label>台词标注<input id="new-user-limit" class="limit-input" type="text" inputmode="numeric" autocomplete="off" placeholder="默认"></label>
+    <label>剧本分析<input id="new-user-analysis-limit" class="limit-input" type="text" inputmode="numeric" autocomplete="off" placeholder="默认"></label>
+    <label>文件导入<input id="new-user-upload-limit" class="limit-input" type="text" inputmode="numeric" autocomplete="off" placeholder="默认"></label>
+  </div><label class="setting-toggle" for="new-user-admin"><span><span class="setting-title">管理员权限</span><span class="setting-desc">允许访问本后台并修改站点设置。</span></span><input type="checkbox" id="new-user-admin"></label></div>
+  <div class="dialog-foot"><p class="dialog-status" role="alert" hidden></p><button class="ghost" data-close-dialog>取消</button><button id="btn-add-user">创建用户</button></div>
+</dialog>
+<p id="admin-status" class="status" role="status" aria-live="polite" hidden></p>
+<script type="module" src="/js/admin.js?v=47"></script>
 </body>
 </html>

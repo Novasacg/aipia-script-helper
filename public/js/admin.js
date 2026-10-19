@@ -1,9 +1,21 @@
-import { initThemeToggle } from "./theme.js";
+import { initThemeToggle } from "./theme.js?v=3";
 
 const $ = (id) => document.getElementById(id);
 
 const ADMIN_SESSION_KEY = "pia.adminSession";
 const LEGACY_ADMIN_SESSION_KEY = "pia.adminToken";
+
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.name = "HttpError";
+    this.status = status;
+  }
+}
+
+function isAdminAuthError(error) {
+  return error instanceof HttpError && (error.status === 401 || error.status === 403);
+}
 
 /** 旧版本把管理员账号会话误命名为 adminToken；首次读取时无损迁移。 */
 function getAdminSession() {
@@ -24,7 +36,74 @@ function setAdminSession(token) {
 }
 
 let statusTimer;
-function showStatus(message, sticky = false) {
+/* 站点设置与标注参数是两份独立草稿:各自保存,互不覆盖;刷新数据时不冲掉未保存的修改 */
+const drafts = {
+  global: { form: "global-settings", state: "global-save-state", clean: "所有设置已保存", draft: 0, saved: 0 },
+  tuning: { form: "tuning-settings", state: "tuning-save-state", clean: "所有参数已保存", draft: 0, saved: 0 },
+};
+const isDirty = (key) => drafts[key].draft !== drafts[key].saved;
+const dialogTriggers = new WeakMap();
+const dialogSessions = new WeakMap();
+
+function setDialogBusy(dialog, busy) {
+  dialog.querySelectorAll(".dialog-body input, .dialog-body select, #btn-save-provider, #btn-test-provider, #btn-clear-provider, #btn-add-user, #btn-gen-pass")
+    .forEach((control) => { control.disabled = busy; });
+  dialog.setAttribute("aria-busy", String(busy));
+}
+
+function currentDialogSession(id) {
+  const dialog = $(id);
+  return { dialog, token: dialogSessions.get(dialog) };
+}
+
+const ownsDialog = ({ dialog, token }) => dialog.open && dialogSessions.get(dialog) === token;
+
+function closeAdminDialog(dialog) {
+  dialogSessions.delete(dialog);
+  setDialogBusy(dialog, false);
+  dialog.querySelectorAll('input[type="password"], #new-user-pass').forEach((input) => { input.value = ""; });
+  dialog.close();
+}
+
+function openAdminDialog(id, focusId) {
+  const dialog = $(id);
+  dialogTriggers.set(dialog, document.activeElement);
+  dialogSessions.set(dialog, Symbol(id));
+  setDialogBusy(dialog, false);
+  const status = dialog.querySelector(".dialog-status");
+  status.hidden = true;
+  status.textContent = "";
+  if (!dialog.open) dialog.showModal();
+  $(focusId)?.focus();
+}
+
+function updateSaveState(key) {
+  const { state, clean } = drafts[key];
+  const dirty = isDirty(key);
+  $(state).textContent = dirty ? "有未保存的修改" : clean;
+  $(state).classList.toggle("is-dirty", dirty);
+}
+
+/* 配额输入:留空 = 跟随默认,「不限」或 0 = 不限次数,其余必须是非负整数 */
+const formatLimitValue = (n) => (n === 0 ? "不限" : n ?? "");
+function parseLimitText(raw) {
+  const text = String(raw ?? "").trim();
+  if (!text) return null;
+  if (/^(?:不限|无限|无限制|∞)$/.test(text)) return 0;
+  return /^\d+$/.test(text) ? Number(text) : NaN;
+}
+function validateLimitInput(input) {
+  const ok = !Number.isNaN(parseLimitText(input.value));
+  input.setCustomValidity(ok ? "" : "请填写不小于 0 的整数,或「不限」");
+  return ok;
+}
+function showStatus(message, sticky = false, { dialog = null } = {}) {
+  if (dialog) {
+    const status = dialog.querySelector(".dialog-status");
+    status.textContent = message;
+    status.hidden = false;
+    return;
+  }
   const el = $("admin-status");
   el.textContent = message;
   el.hidden = false;
@@ -43,20 +122,29 @@ async function req(path, opts = {}) {
     body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  if (!res.ok) {
+    const error = new HttpError(res.status, data.error || `HTTP ${res.status}`);
+    if (path !== "/api/login" && isAdminAuthError(error)) enterAdminAuthRequired();
+    throw error;
+  }
   return data;
 }
 
 /* ── 概览 ── */
 async function loadOverview() {
   const o = await req("/api/admin/overview");
+  const totals = (o.todayUsage ?? []).reduce((total, user) => {
+    total[0] += user.annotate?.used ?? 0;
+    total[1] += user.analyze?.used ?? 0;
+    total[2] += user.upload?.used ?? 0;
+    return total;
+  }, [0, 0, 0]);
   const stats = [
-    [o.scriptCount, "缓存剧本"],
-    [o.annotationCount, "标注缓存"],
-    [o.analysisCount, "分析缓存"],
-    [o.userCount, "用户数"],
-    [o.providerCount ?? 0, "AI 供应商"],
-    [o.presetCount, "AI 模型"],
+    [o.scriptCount, "剧本"],
+    [o.annotationCount, "已标注剧本"],
+    [o.analysisCount, "已分析剧本"],
+    [o.userCount, "用户"],
+    [totals[0] + totals[1] + totals[2], "今日 AI 调用"],
   ];
   const wrap = $("overview");
   wrap.textContent = "";
@@ -72,31 +160,39 @@ async function loadOverview() {
     div.append(n, l);
     wrap.append(div);
   }
+  const missing = (o.models ?? []).filter((model) => !model.configured);
+  $("overview-health").hidden = !missing.length;
+  $("overview-health-title").textContent = `${missing.length} 个任务还没有可用的 API Key`;
+  $("overview-health-desc").textContent = missing.map((model) => model.label).join("、") + " 暂时无法使用,请先配置供应商与模型。";
+  $("overview-usage-summary").textContent = `今日共标注 ${totals[0]} 次 · 分析 ${totals[1]} 次 · 导入 ${totals[2]} 次`;
   // 各任务当前模型
   const mtb = $("overview-models").querySelector("tbody");
   mtb.textContent = "";
   for (const m of o.models ?? []) {
     const tr = document.createElement("tr");
-    for (const v of [m.label, m.preset, m.model, PROVIDER_LABEL(m.provider)]) {
-      const td = document.createElement("td");
-      td.textContent = v;
-      tr.append(td);
-    }
+    const tdTask = document.createElement("td");
+    tdTask.textContent = m.label;
+    const tdModel = document.createElement("td");
+    tdModel.textContent = m.preset === "默认 / .env" ? `服务器默认 · ${m.model}` : m.preset;
+    tdModel.title = `${m.model} · ${PROVIDER_FORMAT_LABEL(m.provider, m.openaiFormat)}`;
+    tr.append(tdTask, tdModel);
     const tdState = document.createElement("td");
+    tdState.className = "nowrap";
     tdState.innerHTML = m.configured
       ? '<span class="tag-on">就绪</span>'
-      : '<span class="flag-danger">缺凭据</span>';
+      : '<span class="flag-danger">缺 Key</span>';
     tr.append(tdState);
     mtb.append(tr);
   }
   // 今日用量
   const tbody = $("usage-table").querySelector("tbody");
   tbody.textContent = "";
-  if (o.todayUsage.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="4" class="hint">今日暂无用量</td></tr>';
+  const active = (o.todayUsage ?? []).filter((u) => (u.annotate?.used ?? 0) + (u.analyze?.used ?? 0) + (u.upload?.used ?? 0) > 0);
+  if (active.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="4" class="hint">今天还没有人使用</td></tr>';
   }
   const cell = (q) => (q ? `${q.used} / ${q.limit > 0 ? q.limit : "不限"}` : "0 / -");
-  for (const u of o.todayUsage) {
+  for (const u of active) {
     const tr = document.createElement("tr");
     tr.innerHTML = `<td></td><td></td><td></td><td></td>`;
     tr.children[0].textContent = u.name + (u.enabled ? "" : "(已停用)");
@@ -109,39 +205,139 @@ async function loadOverview() {
 
 /* ── 供应商 + 模型 + 任务分配 + 全局设置 ── */
 const PROVIDER_LABEL = (p) =>
-  p === "anthropic" ? "Anthropic" : p === "codex" ? "Codex 订阅" : p === "openai" ? "OpenAI 兼容" : "未配置";
+  p === "anthropic" ? "Anthropic" : p === "openai" ? "OpenAI 兼容" : "未配置";
+const PROVIDER_FORMAT_LABEL = (provider, format) =>
+  provider === "openai"
+    ? format === "gemini"
+      ? "Google Gemini API"
+      : format === "responses"
+        ? "OpenAI Responses"
+        : "OpenAI 兼容(Chat)"
+    : PROVIDER_LABEL(provider);
+const protocolValue = (provider, format) =>
+  provider === "anthropic"
+    ? "anthropic"
+    : format === "gemini"
+      ? "openai-gemini"
+      : format === "responses"
+        ? "openai-responses"
+        : "openai-chat";
+function parseProtocolValue(value) {
+  if (value === "anthropic") return { provider: "anthropic", openaiFormat: "chat" };
+  if (value === "openai-gemini") return { provider: "openai", openaiFormat: "gemini" };
+  if (value === "openai-responses") return { provider: "openai", openaiFormat: "responses" };
+  return { provider: "openai", openaiFormat: "chat" };
+}
 
 // 常用供应商快捷填充:点一下填好协议 + Base URL,只剩 API Key 要补
 const COMMON_PROVIDERS = [
-  { label: "DeepSeek", name: "DeepSeek", provider: "openai", baseUrl: "https://api.deepseek.com" },
-  { label: "MiMo(小米)", name: "MiMo", provider: "openai", baseUrl: "https://api.xiaomimimo.com/v1" },
-  { label: "Kimi(月之暗面)", name: "Kimi", provider: "openai", baseUrl: "https://api.moonshot.cn/v1" },
-  { label: "智谱 GLM", name: "智谱 GLM", provider: "openai", baseUrl: "https://open.bigmodel.cn/api/paas/v4" },
-  { label: "硅基流动", name: "硅基流动", provider: "openai", baseUrl: "https://api.siliconflow.cn/v1" },
-  { label: "通义千问", name: "通义千问", provider: "openai", baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1" },
-  { label: "OpenRouter", name: "OpenRouter", provider: "openai", baseUrl: "https://openrouter.ai/api/v1" },
-  { label: "Anthropic 官方", name: "Claude", provider: "anthropic", baseUrl: "" },
-  { label: "Codex 订阅", name: "Codex 订阅", provider: "codex", baseUrl: "" },
+  {
+    label: "Piaxi 中转",
+    name: "Piaxi 中转",
+    provider: "openai",
+    openaiFormat: "responses",
+    baseUrl: "https://sub2api.piaxi.fun/v1",
+  },
+  {
+    label: "Piaxi Gemini",
+    name: "Piaxi Gemini",
+    provider: "openai",
+    openaiFormat: "gemini",
+    baseUrl: "https://sub2api.piaxi.fun/v1beta",
+  },
+  {
+    label: "Antigravity",
+    name: "Antigravity",
+    provider: "openai",
+    openaiFormat: "gemini",
+    baseUrl: "https://sub2api.piaxi.fun/antigravity/v1beta",
+  },
+  { label: "DeepSeek", name: "DeepSeek", provider: "openai", openaiFormat: "chat", baseUrl: "https://api.deepseek.com" },
+  {
+    label: "MiMo(小米)",
+    name: "MiMo",
+    provider: "openai",
+    openaiFormat: "chat",
+    baseUrl: "https://api.xiaomimimo.com/v1",
+  },
+  { label: "Kimi(月之暗面)", name: "Kimi", provider: "openai", openaiFormat: "chat", baseUrl: "https://api.moonshot.cn/v1" },
+  {
+    label: "智谱 GLM",
+    name: "智谱 GLM",
+    provider: "openai",
+    openaiFormat: "chat",
+    baseUrl: "https://open.bigmodel.cn/api/paas/v4",
+  },
+  { label: "硅基流动", name: "硅基流动", provider: "openai", openaiFormat: "chat", baseUrl: "https://api.siliconflow.cn/v1" },
+  {
+    label: "通义千问",
+    name: "通义千问",
+    provider: "openai",
+    openaiFormat: "chat",
+    baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+  },
+  { label: "OpenRouter", name: "OpenRouter", provider: "openai", openaiFormat: "chat", baseUrl: "https://openrouter.ai/api/v1" },
+  { label: "Anthropic 官方", name: "Claude", provider: "anthropic", openaiFormat: "chat", baseUrl: "" },
 ];
 
-let settingsCache = null;
-
-async function loadSettings() {
+async function loadSettings({ includeGlobal = true } = {}) {
   const s = await req("/api/admin/settings");
-  settingsCache = s;
   renderProviderGroups(s);
   renderDefaultPreset(s);
   renderAssignments(s);
   $("provider-count").textContent = `${(s.providers ?? []).length} 个供应商 · ${s.presets.length} 个模型`;
-  $("s-daily").value = s.defaultDailyLimit ?? "";
-  $("s-daily").placeholder = `留空 = .env(当前 ${s.envDefaults.dailyLimit === 0 ? "不限" : s.envDefaults.dailyLimit})`;
-  $("s-chunk").value = s.chunkSize ?? "";
-  $("s-chunk").placeholder = `留空 = .env(当前 ${s.envDefaults.chunkSize})`;
-  $("s-upload-limit").value = s.uploadLimit ?? "";
-  $("s-upload-limit").placeholder = `留空 = .env(当前 ${s.envDefaults.uploadLimit === 0 ? "不限" : s.envDefaults.uploadLimit})`;
-  $("s-analysis-limit").value = s.analysisLimit ?? "";
-  $("s-analysis-limit").placeholder = `留空 = .env(当前 ${s.envDefaults.analysisLimit === 0 ? "不限" : s.envDefaults.analysisLimit})`;
-  $("s-moderate").checked = s.moderateUploads !== false;
+  if (!includeGlobal) return;
+  envDefaults = s.envDefaults;
+  if (!isDirty("global")) {
+    for (const [id, value, env] of [
+      ["s-daily", s.defaultDailyLimit, s.envDefaults.dailyLimit],
+      ["s-analysis-limit", s.analysisLimit, s.envDefaults.analysisLimit],
+      ["s-upload-limit", s.uploadLimit, s.envDefaults.uploadLimit],
+    ]) {
+      $(id).value = formatLimitValue(value);
+      $(id).placeholder = `服务器默认 ${formatLimit(env)}`;
+      validateLimitInput($(id));
+    }
+    $("s-moderate").checked = s.moderateUploads !== false;
+    $("s-bookmarklet-import").checked = s.bookmarkletImportEnabled !== false;
+    updateSaveState("global");
+  }
+  if (!isDirty("tuning")) {
+    for (const [id, value, env] of [
+      ["s-starter-chunk", s.annotationStarterChunkSize, s.envDefaults.annotationStarterChunkSize],
+      ["s-followup-chunk", s.annotationFollowupChunkSize, s.envDefaults.annotationFollowupChunkSize],
+      ["s-chunk", s.chunkSize, s.envDefaults.chunkSize],
+      ["s-prefetch", s.annotationPrefetchConcurrency, s.envDefaults.annotationPrefetchConcurrency],
+    ]) {
+      $(id).value = value ?? "";
+      $(id).placeholder = `服务器默认 ${env}`;
+    }
+    $("s-reasoning").value = s.openaiReasoningEffort ?? "";
+    $("s-reasoning").querySelector("option[value='']").textContent = `使用服务器默认(${s.envDefaults.openaiReasoningEffort})`;
+    updateSaveState("tuning");
+  }
+  renderTuningEffective();
+}
+
+let envDefaults = null;
+
+/** 用与服务端 buildAnnotationChunks 相同的规则,把三个分组参数翻译成一句「实际会怎么分」 */
+function renderTuningEffective() {
+  const note = $("tuning-effective");
+  if (!note || !envDefaults) return;
+  const num = (id, fallback) => {
+    const value = Number($(id).value);
+    return $(id).value !== "" && Number.isSafeInteger(value) && value >= 1 ? value : fallback;
+  };
+  const size = num("s-chunk", envDefaults.chunkSize);
+  const starter = num("s-starter-chunk", envDefaults.annotationStarterChunkSize);
+  const followupCap = Math.max(starter, num("s-followup-chunk", envDefaults.annotationFollowupChunkSize));
+  if (size < starter) {
+    note.textContent = `实际效果:每组 ${size} 行(单组上限小于首组行数,首组设置不生效)。`;
+    return;
+  }
+  const followup = Math.max(starter, Math.min(followupCap, size));
+  note.textContent = `实际效果:首组 ${starter} 行,之后每组 ${followup} 行;台词不超过 ${size} 行的剧本整本一组。`;
 }
 
 /* 快捷填充芯片(协议 + Base URL 预设) */
@@ -164,16 +360,15 @@ function renderQuickfill() {
 }
 
 function applyQuickfill(cp) {
-  $("vendor-provider").value = cp.provider;
-  syncProviderFields();
+  $("vendor-provider").value = protocolValue(cp.provider, cp.openaiFormat);
   if (!$("vendor-name").value.trim()) $("vendor-name").value = cp.name;
-  if (cp.provider !== "codex") $("vendor-baseurl").value = cp.baseUrl;
+  $("vendor-baseurl").value = cp.baseUrl;
   setProbeResult("");
-  (cp.provider === "codex" ? $("vendor-name") : $("vendor-apikey")).focus();
+  $("vendor-apikey").focus();
 }
 
 /* 顶部供应商表单的「测试连接」结果条 */
-// ok: true=绿(✓)、false=红(✗)、null=中性(Codex 这类未真正联网测试的结果)
+// ok: true=绿(✓)、false=红(✗)、null=中性
 function setProbeResult(msg, ok) {
   const el = $("provider-test-result");
   if (!el) return;
@@ -182,7 +377,10 @@ function setProbeResult(msg, ok) {
 }
 
 async function testProviderForm() {
-  const provider = $("vendor-provider").value;
+  const session = currentDialogSession("provider-dialog");
+  const signature = () => ["vendor-id", "vendor-provider", "vendor-baseurl", "vendor-apikey"].map((id) => $(id).value).join("\n");
+  const tested = signature();
+  const { provider, openaiFormat } = parseProtocolValue($("vendor-provider").value);
   const btn = $("btn-test-provider");
   setProbeResult("测试中…", true);
   btn.disabled = true;
@@ -192,16 +390,16 @@ async function testProviderForm() {
       body: {
         id: $("vendor-id").value || undefined,
         provider,
+        openaiFormat,
         baseUrl: $("vendor-baseurl").value.trim(),
         apiKey: $("vendor-apikey").value.trim(),
       },
     });
-    if (provider === "codex") setProbeResult(r.message, null);
-    else setProbeResult((r.ok ? "✓ " : "✗ ") + r.message, r.ok);
+    if (ownsDialog(session) && signature() === tested) setProbeResult((r.ok ? "✓ " : "✗ ") + r.message, r.ok);
   } catch (err) {
-    setProbeResult("✗ " + err.message, false);
+    if (ownsDialog(session) && signature() === tested) setProbeResult("✗ " + err.message, false);
   } finally {
-    btn.disabled = false;
+    if (ownsDialog(session)) btn.disabled = false;
   }
 }
 
@@ -210,21 +408,24 @@ function presetOptions(s, selected, emptyLabel) {
   for (const p of s.presets) {
     const sel = p.id === selected ? " selected" : "";
     opts.push(
-      `<option value="${escapeHtml(p.id)}"${sel}>${escapeHtml(p.name)} · ${escapeHtml(p.model)} · ${escapeHtml(p.providerName)}</option>`,
+      `<option value="${escapeHtml(p.id)}"${sel}>${escapeHtml(modelLabel(p))} · ${escapeHtml(p.providerName)}</option>`,
     );
   }
   return opts.join("");
 }
 
+/** 显示名与模型 ID 不同才附上 ID,避免「deepseek-v4-flash · deepseek-v4-flash」 */
+const modelLabel = (p) => (p.model && p.model !== p.name ? `${p.name}(${p.model})` : p.name);
+
 function renderDefaultPreset(s) {
-  $("default-preset").innerHTML = presetOptions(s, s.defaultPreset ?? "", ".env 默认(回落服务器配置)");
+  $("default-preset").innerHTML = presetOptions(s, s.defaultPreset ?? "", "使用服务器默认模型");
 }
 
 function renderAssignments(s) {
   const tb = $("assign-table").querySelector("tbody");
   tb.textContent = "";
   if (!s.presets.length) {
-    tb.innerHTML = '<tr><td colspan="2" class="hint">还没有模型,先去「AI 模型」标签添加供应商与模型。</td></tr>';
+    tb.innerHTML = '<tr><td colspan="2" class="hint">暂未添加自定义模型，任务将使用服务器默认配置。<button class="text-action" data-go="presets/providers">添加供应商与模型 →</button></td></tr>';
     return;
   }
   for (const t of s.tasks) {
@@ -233,6 +434,7 @@ function renderAssignments(s) {
     tdName.textContent = t.label;
     const tdSel = document.createElement("td");
     const sel = document.createElement("select");
+    sel.setAttribute("aria-label", `${t.label}使用的模型`);
     sel.innerHTML = presetOptions(s, s.assignments?.[t.key] ?? "", "跟随默认");
     sel.onchange = () => saveAssignment(t.key, sel.value);
     tdSel.append(sel);
@@ -270,7 +472,7 @@ function renderProviderGroups(s) {
   wrap.textContent = "";
   const providers = s.providers ?? [];
   if (!providers.length) {
-    wrap.innerHTML = '<p class="vmodel-empty">还没有供应商,先在上方添加一个。</p>';
+    wrap.innerHTML = '<div class="admin-empty"><strong>连接第一个 AI 供应商</strong><p>保存接口与密钥，添加可用模型，再回到「任务分配」选择它。</p><button class="ghost" data-new-provider>添加供应商</button></div>';
     return;
   }
   for (const p of providers) wrap.append(buildProviderCard(s, p));
@@ -297,10 +499,10 @@ function buildProviderCard(s, provider) {
   name.textContent = provider.name;
   const badge = document.createElement("span");
   badge.className = `proto-badge proto-${provider.provider}`;
-  badge.textContent = PROVIDER_LABEL(provider.provider);
+  badge.textContent = PROVIDER_FORMAT_LABEL(provider.provider, provider.openaiFormat);
   const host = document.createElement("span");
   host.className = "vgroup-host";
-  host.textContent = provider.baseUrl || (provider.provider === "codex" ? "ChatGPT OAuth" : "官方默认");
+  host.textContent = provider.baseUrl || "官方默认";
   const key = document.createElement("span");
   key.className = "vgroup-key" + (provider.hasKey ? "" : " flag-danger");
   key.textContent = provider.hasKey ? provider.apiKeyMasked : "未配置 Key";
@@ -311,7 +513,8 @@ function buildProviderCard(s, provider) {
   const probeLine = document.createElement("div");
   probeLine.className = "vgroup-probe";
   probeLine.hidden = true;
-  const btnTest = miniGhost("测试");
+  const btnTest = miniGhost("测试连接");
+  btnTest.setAttribute("aria-label", `测试「${provider.name}」的连接`);
   btnTest.onclick = async () => {
     probeLine.hidden = false;
     probeLine.className = "vgroup-probe";
@@ -321,23 +524,22 @@ function buildProviderCard(s, provider) {
         method: "POST",
         body: { id: provider.id, provider: provider.provider },
       });
-      const codex = provider.provider === "codex";
-      probeLine.className = "vgroup-probe" + (codex ? "" : r.ok ? " ok" : " err");
-      probeLine.textContent = (codex ? "" : r.ok ? "✓ " : "✗ ") + r.message;
+      probeLine.className = "vgroup-probe" + (r.ok ? " ok" : " err");
+      probeLine.textContent = (r.ok ? "✓ " : "✗ ") + r.message;
       if (r.models?.length) setDatalist(dl, r.models);
     } catch (err) {
       probeLine.className = "vgroup-probe err";
       probeLine.textContent = "✗ " + err.message;
     }
   };
-  const btnEdit = miniGhost("编辑供应商");
+  const btnEdit = miniGhost("编辑");
+  btnEdit.setAttribute("aria-label", "编辑供应商");
+  btnEdit.title = "修改名称、地址、密钥,或删除此供应商";
   btnEdit.onclick = () => editProvider(provider);
-  const btnDel = miniGhost("删除");
-  btnDel.onclick = () => removeProvider(provider);
-  const btnAdd = miniGhost("+ 加模型");
+  const btnAdd = miniGhost("+ 添加模型");
   btnAdd.classList.add("accent");
   btnAdd.onclick = () => form.open(null);
-  ops.append(btnTest, btnEdit, btnDel, btnAdd);
+  ops.append(btnTest, btnEdit, btnAdd);
   head.append(title, ops);
 
   // 模型列表
@@ -346,7 +548,7 @@ function buildProviderCard(s, provider) {
   if (!models.length) {
     const empty = document.createElement("div");
     empty.className = "vmodel-empty";
-    empty.textContent = "还没有模型,点右上「+ 加模型」添加。";
+    empty.textContent = "还没有模型,点右上「+ 添加模型」。";
     list.append(empty);
   } else {
     for (const m of models) list.append(buildModelRow(s, m, () => form.open(m)));
@@ -400,7 +602,8 @@ function buildModelRow(s, m, onEdit) {
   const probeLine = document.createElement("span");
   probeLine.className = "vmodel-probe";
   probeLine.hidden = true;
-  const btnTest = miniGhost("测试");
+  const btnTest = miniGhost("试调用");
+  btnTest.title = "向该模型发一次极小的请求,确认真的能用";
   btnTest.onclick = async () => {
     probeLine.hidden = false;
     probeLine.className = "vmodel-probe";
@@ -418,10 +621,9 @@ function buildModelRow(s, m, onEdit) {
     }
   };
   const btnEdit = miniGhost("编辑");
+  btnEdit.title = "修改或删除此模型";
   btnEdit.onclick = onEdit;
-  const btnDel = miniGhost("删除");
-  btnDel.onclick = () => removePreset(m);
-  rowOps.append(btnTest, btnEdit, btnDel);
+  rowOps.append(btnTest, btnEdit);
 
   row.append(main, tags, rowOps, probeLine);
   return row;
@@ -441,10 +643,12 @@ function buildModelForm(provider, dl) {
   const idInput = document.createElement("input");
   idInput.type = "text";
   idInput.placeholder = "模型 ID,如 deepseek-chat";
+  idInput.setAttribute("aria-label", `${provider.name}的模型 ID`);
   idInput.setAttribute("list", dl.id);
   const nameInput = document.createElement("input");
   nameInput.type = "text";
   nameInput.placeholder = "显示名称(留空 = 用模型 ID)";
+  nameInput.setAttribute("aria-label", `${provider.name}的模型显示名称`);
   fields.append(idInput, nameInput);
 
   const actions = document.createElement("div");
@@ -455,18 +659,20 @@ function buildModelForm(provider, dl) {
   btnSave.textContent = "保存模型";
   const btnFetch = miniGhost("拉取模型");
   const btnCancel = miniGhost("取消");
+  const btnDelete = miniGhost("删除此模型");
+  btnDelete.classList.add("danger-action", "form-delete");
+  btnDelete.hidden = true;
   const status = document.createElement("span");
   status.className = "probe-result";
-  actions.append(btnSave, btnFetch, btnCancel, status);
+  actions.append(btnSave, btnFetch, btnCancel, status, btnDelete);
 
   let editingId = "";
+  let editingPreset = null;
+  btnDelete.onclick = () => {
+    if (editingPreset) void removePreset(editingPreset);
+  };
 
   btnFetch.onclick = async () => {
-    if (provider.provider === "codex") {
-      status.className = "probe-result";
-      status.textContent = "Codex 无模型列表,请手动填写";
-      return;
-    }
     status.className = "probe-result";
     status.textContent = "拉取中…";
     btnFetch.disabled = true;
@@ -510,7 +716,7 @@ function buildModelForm(provider, dl) {
         body: { id: editingId || undefined, providerId: provider.id, model, name },
       });
       showStatus("模型已保存");
-      loadSettings();
+      loadSettings({ includeGlobal: false });
       loadOverview();
     } catch (err) {
       status.className = "probe-result err";
@@ -522,9 +728,11 @@ function buildModelForm(provider, dl) {
 
   function open(preset) {
     editingId = preset?.id ?? "";
+    editingPreset = preset ?? null;
+    btnDelete.hidden = !preset;
     idInput.value = preset?.model ?? "";
     nameInput.value = preset && preset.name !== preset.model ? preset.name : "";
-    heading.textContent = preset ? `编辑模型 · ${provider.name}` : `给「${provider.name}」加模型`;
+    heading.textContent = preset ? `编辑模型 · ${provider.name}` : `给「${provider.name}」添加模型`;
     status.textContent = "";
     status.className = "probe-result";
     el.hidden = false;
@@ -538,71 +746,76 @@ function buildModelForm(provider, dl) {
 function clearProviderForm() {
   $("vendor-id").value = "";
   $("vendor-name").value = "";
-  $("vendor-provider").value = "openai";
+  $("vendor-provider").value = "openai-chat";
   $("vendor-baseurl").value = "";
   $("vendor-apikey").value = "";
-  $("vendor-apikey").placeholder = "编辑时留空 = 沿用原 Key";
+  $("vendor-apikey").placeholder = "填写供应商提供的 API Key";
   $("provider-form-title").textContent = "添加供应商";
+  $("btn-delete-provider").hidden = true;
+  editingProvider = null;
   setProbeResult("");
-  syncProviderFields();
 }
 
-function syncProviderFields() {
-  const codex = $("vendor-provider").value === "codex";
-  $("vendor-baseurl").disabled = codex;
-  $("vendor-apikey").disabled = codex;
-  $("vendor-baseurl-wrap").classList.toggle("muted", codex);
-  $("vendor-apikey-wrap").classList.toggle("muted", codex);
-  if (codex) {
-    $("vendor-baseurl").value = "";
-    $("vendor-apikey").value = "";
-    if (!$("vendor-name").value.trim()) $("vendor-name").value = "Codex 订阅";
-  }
-}
+let editingProvider = null;
 
 function editProvider(p) {
   $("vendor-id").value = p.id;
   $("vendor-name").value = p.name;
-  $("vendor-provider").value = p.provider;
+  $("vendor-provider").value = protocolValue(p.provider, p.openaiFormat);
   $("vendor-baseurl").value = p.baseUrl;
   $("vendor-apikey").value = "";
   $("vendor-apikey").placeholder = p.hasKey ? `留空 = 沿用原 Key(${p.apiKeyMasked})` : "请填写 API Key";
-  syncProviderFields();
   setProbeResult("");
   $("provider-form-title").textContent = `编辑供应商:${p.name}`;
-  $("vendor-name").scrollIntoView({ block: "center" });
+  editingProvider = p;
+  $("btn-delete-provider").hidden = false;
+  openAdminDialog("provider-dialog", "vendor-name");
 }
 
 async function saveProvider() {
+  const session = currentDialogSession("provider-dialog");
   const name = $("vendor-name").value.trim();
-  if (!name) return showStatus("请填写供应商名称");
+  if (!name) return showStatus("请填写供应商名称", true, { dialog: session.dialog });
+  const protocol = parseProtocolValue($("vendor-provider").value);
+  setDialogBusy(session.dialog, true);
   try {
     await req("/api/admin/providers", {
       method: "POST",
       body: {
         id: $("vendor-id").value || undefined,
         name,
-        provider: $("vendor-provider").value,
+        provider: protocol.provider,
+        openaiFormat: protocol.openaiFormat,
         baseUrl: $("vendor-baseurl").value.trim(),
         apiKey: $("vendor-apikey").value.trim(),
       },
     });
-    showStatus("供应商已保存");
-    clearProviderForm();
-    loadSettings();
+    if (ownsDialog(session)) {
+      closeAdminDialog(session.dialog);
+      clearProviderForm();
+    }
+    showStatus("供应商已保存", false, { dialog: null });
+    loadSettings({ includeGlobal: false });
     loadOverview();
   } catch (err) {
-    showStatus(`保存失败:${err.message}`, true);
+    showStatus(`保存失败:${err.message}`, true, { dialog: ownsDialog(session) ? session.dialog : null });
+  } finally {
+    if (ownsDialog(session)) setDialogBusy(session.dialog, false);
   }
 }
 
 async function removeProvider(p) {
-  const suffix = p.modelCount ? `\n它下面的 ${p.modelCount} 个模型也会一起删除,用到它的任务会回落默认 / .env。` : "";
+  const suffix = p.modelCount ? `\n它下面的 ${p.modelCount} 个模型也会一起删除,用到它的任务会改用默认模型。` : "";
   if (!confirm(`删除供应商《${p.name}》?${suffix}`)) return;
   try {
     await req(`/api/admin/providers/${encodeURIComponent(p.id)}`, { method: "DELETE" });
+    const dialog = $("provider-dialog");
+    if (dialog.open) {
+      closeAdminDialog(dialog);
+      clearProviderForm();
+    }
     showStatus("已删除供应商");
-    loadSettings();
+    loadSettings({ includeGlobal: false });
     loadOverview();
   } catch (err) {
     showStatus(`删除失败:${err.message}`, true);
@@ -610,11 +823,11 @@ async function removeProvider(p) {
 }
 
 async function removePreset(p) {
-  if (!confirm(`删除模型《${p.name}》?用到它的任务会回落默认 / .env。`)) return;
+  if (!confirm(`删除模型《${p.name}》?用到它的任务会改用默认模型。`)) return;
   try {
     await req(`/api/admin/presets/${encodeURIComponent(p.id)}`, { method: "DELETE" });
     showStatus("已删除");
-    loadSettings();
+    loadSettings({ includeGlobal: false });
     loadOverview();
   } catch (err) {
     showStatus(`删除失败:${err.message}`, true);
@@ -625,41 +838,76 @@ async function saveDefaultPreset(id) {
   try {
     await req("/api/admin/default-preset", { method: "PUT", body: { id: id || null } });
     showStatus("默认模型已更新");
-    loadSettings();
+    loadSettings({ includeGlobal: false });
     loadOverview();
   } catch (err) {
     showStatus(`保存失败:${err.message}`, true);
   }
 }
 
-async function saveAssignment(task, id) {
+let assignmentSaveTail = Promise.resolve();
+let assignmentSaveRevision = 0;
+
+function saveAssignment(task, id) {
+  const revision = ++assignmentSaveRevision;
+  assignmentSaveTail = assignmentSaveTail.then(async () => {
+    try {
+      await req("/api/admin/assignments", { method: "PUT", body: { [task]: id || null } });
+      if (revision === assignmentSaveRevision) {
+        await Promise.allSettled([loadSettings({ includeGlobal: false }), loadOverview()]);
+        showStatus("任务模型分配已保存");
+      }
+    } catch (err) {
+      showStatus(`保存失败:${err.message}`, true);
+      if (revision === assignmentSaveRevision) await loadSettings({ includeGlobal: false }).catch(() => {});
+    }
+  });
+  return assignmentSaveTail;
+}
+
+async function saveDraft(key, button, buildBody, successText) {
+  const form = $(drafts[key].form);
+  form.querySelectorAll(".limit-input").forEach(validateLimitInput);
+  const invalid = [...form.querySelectorAll("input")].find((input) => !input.checkValidity());
+  if (invalid) {
+    invalid.reportValidity();
+    return;
+  }
+  const revision = drafts[key].draft;
+  $(button).disabled = true;
   try {
-    await req("/api/admin/assignments", { method: "PUT", body: { [task]: id || null } });
-    showStatus("已更新该任务的模型");
-    loadSettings();
-    loadOverview();
+    await req("/api/admin/settings", { method: "PUT", body: buildBody() });
+    showStatus(successText);
+    drafts[key].saved = revision;
+    updateSaveState(key);
+    await loadSettings();
   } catch (err) {
     showStatus(`保存失败:${err.message}`, true);
+  } finally {
+    $(button).disabled = false;
   }
 }
 
-async function saveGlobal() {
-  try {
-    await req("/api/admin/settings", {
-      method: "PUT",
-      body: {
-        defaultDailyLimit: $("s-daily").value === "" ? null : Number($("s-daily").value),
-        uploadLimit: $("s-upload-limit").value === "" ? null : Number($("s-upload-limit").value),
-        analysisLimit: $("s-analysis-limit").value === "" ? null : Number($("s-analysis-limit").value),
-        chunkSize: $("s-chunk").value === "" ? null : Number($("s-chunk").value),
-        moderateUploads: $("s-moderate").checked,
-      },
-    });
-    showStatus("全局设置已保存");
-    loadSettings();
-  } catch (err) {
-    showStatus(`保存失败:${err.message}`, true);
-  }
+const intOrNull = (id) => ($(id).value === "" ? null : Number($(id).value));
+
+function saveGlobal() {
+  return saveDraft("global", "btn-save-global", () => ({
+    defaultDailyLimit: parseLimitText($("s-daily").value),
+    uploadLimit: parseLimitText($("s-upload-limit").value),
+    analysisLimit: parseLimitText($("s-analysis-limit").value),
+    moderateUploads: $("s-moderate").checked,
+    bookmarkletImportEnabled: $("s-bookmarklet-import").checked,
+  }), "站点设置已保存");
+}
+
+function saveTuning() {
+  return saveDraft("tuning", "btn-save-tuning", () => ({
+    chunkSize: intOrNull("s-chunk"),
+    openaiReasoningEffort: $("s-reasoning").value || null,
+    annotationStarterChunkSize: intOrNull("s-starter-chunk"),
+    annotationFollowupChunkSize: intOrNull("s-followup-chunk"),
+    annotationPrefetchConcurrency: intOrNull("s-prefetch"),
+  }), "标注参数已保存");
 }
 
 /* ── 用户管理 ── */
@@ -667,13 +915,55 @@ const randomPass = () => {
   const chars = "abcdefghjkmnpqrstuvwxyz23456789";
   return [...crypto.getRandomValues(new Uint8Array(10))].map((b) => chars[b % chars.length]).join("");
 };
+const parseLimitInput = (el) => parseLimitText(el.value);
+const formatLimit = (n) => (n === 0 ? "不限" : n);
+
+function makeUserLimitInput(user, field, effectiveField, label) {
+  const input = document.createElement("input");
+  input.type = "text";
+  input.inputMode = "numeric";
+  input.autocomplete = "off";
+  input.className = "inline-limit limit-input";
+  input.value = formatLimitValue(user[field]);
+  // 未单独设置时,占位文字显示「默认 N」,和手填的值一眼区分
+  input.placeholder = `默认 ${formatLimit(user[effectiveField])}`;
+  input.title = `${label}每日上限;留空跟随站点默认,填「不限」或 0 为不限`;
+  input.setAttribute("aria-label", `${user.name}的${label}每日上限`);
+  input.oninput = () => validateLimitInput(input);
+  input.onchange = async () => {
+    if (!validateLimitInput(input) || !input.reportValidity()) return;
+    try {
+      await req(`/api/admin/users/${user.slug}`, {
+        method: "PUT",
+        body: { [field]: parseLimitInput(input) },
+      });
+      showStatus(`${user.name} 的${label}上限已更新`);
+      await loadUsers();
+    } catch (err) {
+      showStatus(`更新失败:${err.message}`, true);
+      loadUsers().catch(() => {});
+    }
+  };
+  return input;
+}
+
+let userRows = [];
 
 async function loadUsers() {
-  const users = await req("/api/admin/users");
+  userRows = await req("/api/admin/users");
+  renderUsers();
+}
+
+function renderUsers() {
+  const query = $("user-search").value.trim().toLowerCase();
+  const status = $("user-status").value;
+  const users = userRows.filter((user) => (!query || user.name.toLowerCase().includes(query)) &&
+    (!status || (status === "admin" ? user.isAdmin : status === "enabled" ? user.enabled : !user.enabled)));
+  $("user-count").textContent = `${users.length} / ${userRows.length} 人`;
   const tbody = $("user-table").querySelector("tbody");
   tbody.textContent = "";
   if (users.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="5" class="hint">还没有用户;添加后把账号密码发给朋友</td></tr>';
+    tbody.innerHTML = `<tr><td colspan="6" class="hint">${userRows.length ? "没有匹配的用户，请调整搜索或筛选条件。" : "还没有用户，点击「添加用户」创建账号。"}</td></tr>`;
     return;
   }
   for (const u of users) {
@@ -681,38 +971,46 @@ async function loadUsers() {
     if (!u.enabled) tr.className = "disabled-row";
 
     const tdName = document.createElement("td");
-    tdName.textContent = u.name + (u.isAdmin ? " 👑" : "");
-
-    const tdUsed = document.createElement("td");
-    tdUsed.textContent = String(u.usedToday);
-
-    const tdLimit = document.createElement("td");
-    const limitInput = document.createElement("input");
-    limitInput.type = "number";
-    limitInput.min = "0";
-    limitInput.className = "inline-limit";
-    limitInput.value = u.dailyLimit ?? "";
-    limitInput.placeholder = `默认(${u.effectiveLimit === 0 ? "不限" : u.effectiveLimit})`;
-    limitInput.onchange = async () => {
-      await req(`/api/admin/users/${u.slug}`, {
-        method: "PUT",
-        body: { dailyLimit: limitInput.value === "" ? null : Number(limitInput.value) },
-      });
-      showStatus(`${u.name} 的每日上限已更新`);
-      loadUsers();
+    tdName.textContent = u.name;
+    if (u.isAdmin) {
+      const role = document.createElement("span");
+      role.className = "user-role badge";
+      role.textContent = "管理员";
+      tdName.append(role);
+    }
+    const quotaCell = (used, field, effective, label) => {
+      const td = document.createElement("td");
+      const cell = document.createElement("div");
+      cell.className = "quota-cell";
+      const count = document.createElement("span");
+      count.className = "quota-used";
+      count.textContent = `${used ?? 0} /`;
+      cell.append(count, makeUserLimitInput(u, field, effective, label));
+      td.append(cell);
+      return td;
     };
-    tdLimit.append(limitInput);
+    const tdLimit = quotaCell(u.usedToday, "dailyLimit", "effectiveLimit", "标注");
+    const tdAnalysisLimit = quotaCell(u.usedAnalysisToday, "analysisLimit", "effectiveAnalysisLimit", "分析");
+    const tdUploadLimit = quotaCell(u.usedUploadToday, "uploadLimit", "effectiveUploadLimit", "导入");
 
     const tdState = document.createElement("td");
-    tdState.textContent = u.enabled ? "启用" : "停用";
+    const state = document.createElement("span");
+    state.className = u.enabled ? "tag-on" : "tag-off";
+    state.textContent = u.enabled ? "启用" : "停用";
+    tdState.append(state);
 
     const tdOps = document.createElement("td");
     const btnToggle = document.createElement("button");
     btnToggle.className = "ghost mini";
     btnToggle.textContent = u.enabled ? "停用" : "启用";
     btnToggle.onclick = async () => {
-      await req(`/api/admin/users/${u.slug}`, { method: "PUT", body: { enabled: !u.enabled } });
-      loadUsers();
+      try {
+        await req(`/api/admin/users/${u.slug}`, { method: "PUT", body: { enabled: !u.enabled } });
+        await loadUsers();
+      } catch (err) {
+        showStatus(`操作失败:${err.message}`, true);
+        loadUsers().catch(() => {});
+      }
     };
     const btnPass = document.createElement("button");
     btnPass.className = "ghost mini";
@@ -729,26 +1027,35 @@ async function loadUsers() {
       }
     };
     const btnDel = document.createElement("button");
-    btnDel.className = "ghost mini";
+    btnDel.className = "ghost mini danger-action";
     btnDel.textContent = "删除";
     btnDel.onclick = async () => {
       if (!confirm(`删除用户 ${u.name}?`)) return;
-      await req(`/api/admin/users/${u.slug}`, { method: "DELETE" });
-      loadUsers();
-      loadOverview();
+      try {
+        await req(`/api/admin/users/${u.slug}`, { method: "DELETE" });
+        await loadUsers();
+        loadOverview().catch(() => {});
+      } catch (err) {
+        showStatus(`删除失败:${err.message}`, true);
+        loadUsers().catch(() => {});
+      }
     };
     tdOps.append(btnToggle, btnPass, btnDel);
 
-    tr.append(tdName, tdUsed, tdLimit, tdState, tdOps);
+    tr.append(tdName, tdLimit, tdAnalysisLimit, tdUploadLimit, tdState, tdOps);
     tbody.append(tr);
   }
 }
 
 async function addUser() {
+  const session = currentDialogSession("user-dialog");
   const name = $("new-user-name").value.trim();
   const password = $("new-user-pass").value.trim();
-  if (!name) return showStatus("请输入账号");
-  if (password.length < 6) return showStatus("密码至少 6 位(可点 🎲 随机生成)");
+  if (!name) return showStatus("请输入账号", true, { dialog: session.dialog });
+  if (password.length < 6) return showStatus("密码至少 6 位，可点「随机」生成", true, { dialog: session.dialog });
+  if (["new-user-limit", "new-user-analysis-limit", "new-user-upload-limit"]
+    .some((id) => !validateLimitInput($(id)) || !$(id).reportValidity())) return;
+  setDialogBusy(session.dialog, true);
   try {
     const user = await req("/api/admin/users", {
       method: "POST",
@@ -756,18 +1063,19 @@ async function addUser() {
         name,
         password,
         isAdmin: $("new-user-admin").checked,
-        dailyLimit: $("new-user-limit").value === "" ? null : Number($("new-user-limit").value),
+        dailyLimit: parseLimitInput($("new-user-limit")),
+        analysisLimit: parseLimitInput($("new-user-analysis-limit")),
+        uploadLimit: parseLimitInput($("new-user-upload-limit")),
       },
     });
-    $("new-user-name").value = "";
-    $("new-user-pass").value = "";
-    $("new-user-limit").value = "";
-    $("new-user-admin").checked = false;
-    showStatus(`已创建 ${user.name},账号:${user.name} 密码:${password}(请发给对方)`, true);
+    if (ownsDialog(session)) closeAdminDialog(session.dialog);
+    showStatus(`已创建 ${user.name},账号:${user.name} 密码:${password}(请发给对方)`, true, { dialog: null });
     loadUsers();
     loadOverview();
   } catch (err) {
-    showStatus(`创建失败:${err.message}`, true);
+    showStatus(`创建失败:${err.message}`, true, { dialog: ownsDialog(session) ? session.dialog : null });
+  } finally {
+    if (ownsDialog(session)) setDialogBusy(session.dialog, false);
   }
 }
 
@@ -826,9 +1134,9 @@ function renderSecurity() {
 async function loadSecurity() {
   securityRows = await req("/api/admin/security");
   // 导航栏小红点:有疑似共享就亮
-  document
-    .querySelector('.nav-item[data-tab="security"]')
-    ?.classList.toggle("has-alert", securityRows.some((r) => r.flagged));
+  const flagged = securityRows.some((r) => r.flagged);
+  document.querySelector('.nav-item[data-tab="users"]')?.classList.toggle("has-alert", flagged);
+  document.querySelector('[data-user-view="security"]')?.classList.toggle("has-alert", flagged);
   renderSecurity();
 }
 
@@ -845,7 +1153,7 @@ function populateAuditFilters() {
   const curU = userSel.value;
   actionSel.innerHTML =
     '<option value="">全部动作</option>' +
-    actions.map((a) => `<option value="${escapeHtml(a)}">${ACTION_LABEL[a] || a}</option>`).join("");
+    actions.map((a) => `<option value="${escapeHtml(a)}">${escapeHtml(ACTION_LABEL[a] || a)}</option>`).join("");
   userSel.innerHTML =
     '<option value="">全部账号</option>' +
     users.map((u) => `<option value="${escapeHtml(u)}">${escapeHtml(u)}</option>`).join("");
@@ -900,7 +1208,7 @@ async function loadAudit() {
 }
 
 const escapeHtml = (s) =>
-  String(s).replace(/[&<>"]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[ch]);
+  String(s).replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]);
 
 /* ── 剧本审阅(全局缓存池) ── */
 const SOURCE_LABEL = {
@@ -910,13 +1218,23 @@ const SOURCE_LABEL = {
   upload: "文件导入",
 };
 
+let scriptRows = [];
+
 async function loadScripts() {
-  const list = await req("/api/admin/scripts");
-  $("admin-script-count").textContent = `共 ${list.length} 个`;
+  scriptRows = await req("/api/admin/scripts");
+  renderScripts();
+}
+
+function renderScripts() {
+  const query = $("script-search").value.trim().toLowerCase();
+  const source = $("script-source").value;
+  const list = scriptRows.filter((script) => (!source || script.source === source) &&
+    (!query || script.title.toLowerCase().includes(query) || String(script.id).toLowerCase().includes(query)));
+  $("admin-script-count").textContent = `${list.length} / ${scriptRows.length} 个`;
   const tbody = $("admin-script-table").querySelector("tbody");
   tbody.textContent = "";
   if (!list.length) {
-    tbody.innerHTML = '<tr><td colspan="6" class="hint">暂无缓存剧本</td></tr>';
+    tbody.innerHTML = `<tr><td colspan="7" class="hint">${scriptRows.length ? "没有匹配的剧本，请调整搜索或筛选条件。" : "暂无剧本，用户导入后会显示在这里。"}</td></tr>`;
     return;
   }
   for (const s of list) {
@@ -927,7 +1245,7 @@ async function loadScripts() {
     link.href = `/#${encodeURIComponent(s.id)}`;
     link.target = "_blank";
     link.rel = "noopener";
-    link.textContent = (s.hasAnnotations ? "✨ " : "") + s.title;
+    link.textContent = s.title;
     tdTitle.append(link);
 
     const tdId = document.createElement("td");
@@ -936,6 +1254,8 @@ async function loadScripts() {
     const tdDlg = document.createElement("td");
     tdDlg.textContent = `${s.dialogueCount} 句` + (s.maybeTruncated ? " ·可能不完整" : "");
 
+    const tdAnn = document.createElement("td");
+    tdAnn.innerHTML = s.hasAnnotations ? '<span class="tag-on">已标注</span>' : '<span class="muted">—</span>';
     const tdSrc = document.createElement("td");
     tdSrc.textContent = SOURCE_LABEL[s.source] ?? s.source;
 
@@ -945,8 +1265,9 @@ async function loadScripts() {
 
     const tdOps = document.createElement("td");
     const btnDel = document.createElement("button");
-    btnDel.className = "ghost mini";
-    btnDel.textContent = "彻底删除";
+    btnDel.className = "ghost mini danger-action";
+    btnDel.textContent = "删除";
+    btnDel.setAttribute("aria-label", `彻底删除《${s.title}》`);
     btnDel.onclick = async () => {
       if (!confirm(`彻底删除《${s.title}》?\n会一并删除原文、标注与分析缓存,并从所有用户书架移除,不可恢复。`)) return;
       try {
@@ -960,7 +1281,7 @@ async function loadScripts() {
     };
     tdOps.append(btnDel);
 
-    tr.append(tdTitle, tdId, tdDlg, tdSrc, tdTime, tdOps);
+    tr.append(tdTitle, tdId, tdDlg, tdAnn, tdSrc, tdTime, tdOps);
     tbody.append(tr);
   }
 }
@@ -976,35 +1297,159 @@ async function migrateLibrary() {
 }
 
 /* ── 登录门与初始化 ── */
-async function showPanels() {
-  $("login-gate").hidden = true;
+const loginFocusableSelector = "button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex='-1'])";
+
+function trapAdminLoginFocus(event) {
+  if (event.key !== "Tab") return;
+  const gate = $("login-gate");
+  const controls = [...gate.querySelectorAll(loginFocusableSelector)]
+    .filter((element) => element.getClientRects().length > 0);
+  if (!controls.length) return;
+  const first = controls[0];
+  const last = controls[controls.length - 1];
+  const activeInside = gate.contains(document.activeElement);
+  if (event.shiftKey && (!activeInside || document.activeElement === first)) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && (!activeInside || document.activeElement === last)) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
+function prepareAdminLoginGate() {
+  const gate = $("login-gate");
+  gate.hidden = false;
+  gate.addEventListener("cancel", (event) => event.preventDefault());
+  gate.addEventListener("keydown", trapAdminLoginFocus);
+  if (gate.open) gate.close();
+  gate.showModal();
+}
+
+function showAdminLoginGate({ focus = false } = {}) {
+  const gate = $("login-gate");
+  gate.hidden = false;
+  if (!gate.open) gate.showModal();
+  if (focus) requestAnimationFrame(() => $("login-username")?.focus());
+}
+
+function hideAdminLoginGate() {
+  const gate = $("login-gate");
+  if (gate.open) gate.close();
+  gate.hidden = true;
+}
+
+function enterAdminAuthRequired(message = "管理员会话已失效,请重新登录") {
+  setAdminSession("");
+  $("panels").hidden = true;
+  document.querySelectorAll(".admin-dialog[open]").forEach(closeAdminDialog);
+  $("login-error").textContent = message;
+  showAdminLoginGate({ focus: true });
+}
+
+const ADMIN_PANEL_LOADERS = [
+  { key: "overview", label: "工作台", tabs: ["overview"], load: loadOverview },
+  { key: "scripts", label: "剧本管理", tabs: ["scripts"], load: loadScripts },
+  { key: "settings", label: "AI 模型与站点设置", tabs: ["presets", "settings"], load: loadSettings },
+  { key: "users", label: "用户管理", tabs: ["users"], load: loadUsers },
+  { key: "security", label: "登录地区", tabs: ["users"], load: loadSecurity },
+  { key: "audit", label: "操作日志", tabs: ["audit"], load: loadAudit },
+];
+
+function clearPanelLoadError(definition) {
+  for (const tab of definition.tabs) {
+    document
+      .querySelector(`.tab-panel[data-tab="${tab}"] [data-panel-error="${definition.key}"]`)
+      ?.remove();
+  }
+}
+
+function renderPanelLoadError(definition, error) {
+  clearPanelLoadError(definition);
+  for (const tab of definition.tabs) {
+    const panel = document.querySelector(`.tab-panel[data-tab="${tab}"]`);
+    if (!panel) continue;
+    const alert = document.createElement("div");
+    alert.className = "status";
+    alert.dataset.panelError = definition.key;
+    alert.setAttribute("role", "alert");
+    alert.style.marginBottom = "14px";
+
+    const message = document.createElement("span");
+    message.textContent = `${definition.label}加载失败:${error?.message || String(error)}`;
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = "ghost mini";
+    retry.dataset.retryPanel = definition.key;
+    retry.textContent = "重试";
+    retry.style.marginLeft = "8px";
+    retry.onclick = () => void loadAdminPanel(definition, true);
+    alert.append(message, retry);
+
+    panel.querySelector(".page-heading").after(alert);
+  }
+}
+
+async function loadAdminPanel(definition, announce = false) {
+  clearPanelLoadError(definition);
+  try {
+    await definition.load();
+    if (announce) showStatus(`${definition.label}已重新加载`);
+    return true;
+  } catch (error) {
+    if (isAdminAuthError(error)) throw error;
+    renderPanelLoadError(definition, error);
+    return false;
+  }
+}
+
+async function showPanels(me = null) {
+  hideAdminLoginGate();
   $("panels").hidden = false;
-  // 明示当前后台会话属于哪个账号,避免与阅读器登录的账号混淆
-  req("/api/me")
-    .then((me) => ($("admin-who").textContent = `当前管理员:${me.name}`))
-    .catch(() => {});
-  await Promise.all([
-    loadOverview(),
-    loadScripts(),
-    loadSettings(),
-    loadUsers(),
-    loadSecurity(),
-    loadAudit(),
-  ]);
+  $("admin-who").textContent = me?.name ? `当前管理员:${me.name}` : "管理员身份信息暂不可用";
+  const results = await Promise.allSettled(ADMIN_PANEL_LOADERS.map((definition) => loadAdminPanel(definition)));
+  const authFailure = results.find((result) => result.status === "rejected" && isAdminAuthError(result.reason));
+  if (authFailure) {
+    enterAdminAuthRequired();
+    return false;
+  }
+  const failed = ADMIN_PANEL_LOADERS.filter((_, index) => {
+    const result = results[index];
+    return result.status === "fulfilled" && !result.value;
+  });
+  if (failed.length) {
+    showStatus(`部分数据加载失败:${failed.map((item) => item.label).join("、")};可在对应页面重试`, true);
+  }
+  return true;
 }
 
 /** 用已存管理员会话恢复 */
 async function tryRestore() {
   const err = $("login-error");
   err.textContent = "";
+  let me;
   try {
-    await req("/api/admin/overview");
-    await showPanels();
+    me = await req("/api/me");
   } catch (e) {
-    if (e instanceof TypeError) err.textContent = "无法连接服务器,请确认服务已启动";
-    $("login-gate").hidden = false;
-    $("panels").hidden = true;
+    if (isAdminAuthError(e)) {
+      enterAdminAuthRequired();
+      return;
+    }
+    const detail = e instanceof TypeError ? "无法连接服务器,请确认服务已启动" : e?.message || String(e);
+    const panelsAvailable = await showPanels();
+    if (panelsAvailable) showStatus(`管理员身份信息加载失败:${detail};已继续加载可用面板`, true);
+    return;
   }
+  if (me?.isAdmin === false) {
+    enterAdminAuthRequired("该账号不是管理员");
+    return;
+  }
+  if (me?.isAdmin !== true) {
+    const panelsAvailable = await showPanels();
+    if (panelsAvailable) showStatus("管理员身份信息响应异常;已继续加载可用面板", true);
+    return;
+  }
+  await showPanels(me);
 }
 
 /** 管理员账号密码登录 → 存会话令牌 → 整页刷新(由 tryRestore 接管) */
@@ -1030,7 +1475,69 @@ async function doLogin() {
   }
 }
 
+const ADMIN_ROUTES = {
+  overview: "工作台", scripts: "剧本管理", users: "用户管理",
+  presets: "AI 模型", settings: "站点设置", audit: "操作日志",
+};
+const SUB_ROUTES = { "presets/providers": true, "presets/tuning": true, "users/security": true };
+/* 旧书签里的地址:站点设置原来叫 models,登录地区原来是独立的 security 分区 */
+const LEGACY_ROUTES = { models: "settings", security: "users/security" };
+let activeTab;
+
+function renderAdminRoute({ focus = false } = {}) {
+  let route = location.hash.slice(1);
+  if (Object.hasOwn(LEGACY_ROUTES, route)) {
+    route = LEGACY_ROUTES[route];
+    history.replaceState(null, "", `${location.pathname}${location.search}#${route}`);
+  }
+  const valid = Object.hasOwn(ADMIN_ROUTES, route) || Object.hasOwn(SUB_ROUTES, route);
+  const normalized = valid ? route : "overview";
+  if (!valid) history.replaceState(null, "", `${location.pathname}${location.search}#overview`);
+  const [tab, sub] = normalized.split("/");
+  const aiView = tab === "presets" && sub ? sub : "assignments";
+  const userView = tab === "users" && sub ? sub : "list";
+  const changed = activeTab !== tab;
+  document.querySelectorAll(".nav-item").forEach((item) => {
+    const active = item.dataset.tab === tab;
+    item.classList.toggle("active", active);
+    if (active) item.setAttribute("aria-current", "page");
+    else item.removeAttribute("aria-current");
+  });
+  document.querySelectorAll(".tab-panel").forEach((panel) => { panel.hidden = panel.dataset.tab !== tab; });
+  const syncViews = (panelAttr, buttonAttr, view) => {
+    document.querySelectorAll(`[${panelAttr}]`).forEach((panel) => {
+      panel.hidden = panel.getAttribute(panelAttr) !== view;
+    });
+    document.querySelectorAll(`[${buttonAttr}]`).forEach((item) => {
+      if (item.getAttribute(buttonAttr) === view) item.setAttribute("aria-current", "page");
+      else item.removeAttribute("aria-current");
+    });
+  };
+  syncViews("data-ai-panel", "data-ai-view", aiView);
+  syncViews("data-user-panel", "data-user-view", userView);
+  $("btn-new-user").hidden = userView !== "list";
+  $("admin-section-select").value = tab;
+  document.title = `${ADMIN_ROUTES[tab]} - 爱Pia戏管理后台`;
+  if (focus && changed && !$("panels").hidden) {
+    document.querySelector(`.tab-panel[data-tab="${tab}"] .page-title`)?.focus({ preventScroll: true });
+  }
+  activeTab = tab;
+  window.scrollTo(0, 0);
+}
+
+/** 点击时立即切换分区(不等异步的 hashchange);浏览器前进/后退由 popstate/hashchange 接手 */
+function goToAdminRoute(route) {
+  if (location.hash !== `#${route}`) history.pushState(null, "", `${location.pathname}${location.search}#${route}`);
+  renderAdminRoute({ focus: true });
+}
+
+function newProvider() {
+  clearProviderForm();
+  openAdminDialog("provider-dialog", "vendor-name");
+}
+
 function init() {
+  prepareAdminLoginGate();
   const themeBtn = $("theme-toggle");
   if (themeBtn) initThemeToggle(themeBtn, true);
   $("login-submit").onclick = doLogin;
@@ -1075,26 +1582,72 @@ function init() {
   $("btn-test-provider").onclick = testProviderForm;
   $("btn-clear-provider").onclick = clearProviderForm;
   $("vendor-provider").onchange = () => {
-    syncProviderFields();
     setProbeResult("");
   };
+  $("provider-dialog").addEventListener("input", () => setProbeResult(""));
   $("default-preset").onchange = () => saveDefaultPreset($("default-preset").value);
   $("btn-save-global").onclick = saveGlobal;
+  $("btn-save-tuning").onclick = saveTuning;
+  $("btn-delete-provider").onclick = () => {
+    if (editingProvider) void removeProvider(editingProvider);
+  };
   $("btn-add-user").onclick = addUser;
-  renderQuickfill();
-  syncProviderFields();
-
-  // 标签页切换
-  const navItems = document.querySelectorAll(".nav-item");
-  const tabPanels = document.querySelectorAll(".tab-panel");
-  navItems.forEach((item) => {
-    item.onclick = () => {
-      const tab = item.dataset.tab;
-      navItems.forEach((x) => x.classList.toggle("active", x === item));
-      tabPanels.forEach((p) => (p.hidden = p.dataset.tab !== tab));
-      window.scrollTo(0, 0);
-    };
+  $("btn-new-provider").onclick = newProvider;
+  $("btn-new-user").onclick = () => {
+    for (const id of ["new-user-name", "new-user-pass", "new-user-limit", "new-user-analysis-limit", "new-user-upload-limit"]) $(id).value = "";
+    $("new-user-admin").checked = false;
+    openAdminDialog("user-dialog", "new-user-name");
+  };
+  $("user-search").oninput = renderUsers;
+  $("user-status").onchange = renderUsers;
+  $("script-search").oninput = renderScripts;
+  $("script-source").onchange = renderScripts;
+  for (const key of Object.keys(drafts)) {
+    $(drafts[key].form).addEventListener("input", (event) => {
+      if (event.target.classList?.contains("limit-input")) validateLimitInput(event.target);
+      drafts[key].draft += 1;
+      updateSaveState(key);
+      if (key === "tuning") renderTuningEffective();
+    });
+  }
+  for (const id of ["new-user-limit", "new-user-analysis-limit", "new-user-upload-limit"]) {
+    $(id).addEventListener("input", () => validateLimitInput($(id)));
+  }
+  document.querySelectorAll(".admin-dialog").forEach((dialog) => {
+    dialog.querySelectorAll("[data-close-dialog]").forEach((button) => {
+      button.onclick = () => closeAdminDialog(dialog);
+    });
+    dialog.addEventListener("cancel", (event) => {
+      event.preventDefault();
+      closeAdminDialog(dialog);
+    });
+    dialog.addEventListener("close", () => {
+      if (dialog.open) return;
+      const trigger = dialogTriggers.get(dialog);
+      if (!$("panels").hidden && trigger?.isConnected) trigger.focus();
+    });
   });
+  renderQuickfill();
+
+  // URL 保存当前分区，刷新与浏览器前进/后退均可恢复。
+  document.querySelectorAll(".nav-item").forEach((item) => {
+    item.onclick = () => goToAdminRoute(item.dataset.tab);
+  });
+  $("admin-section-select").onchange = () => goToAdminRoute($("admin-section-select").value);
+  document.querySelectorAll("[data-ai-view]").forEach((item) => {
+    item.onclick = () => goToAdminRoute(item.dataset.aiView === "assignments" ? "presets" : `presets/${item.dataset.aiView}`);
+  });
+  document.querySelectorAll("[data-user-view]").forEach((item) => {
+    item.onclick = () => goToAdminRoute(item.dataset.userView === "list" ? "users" : `users/${item.dataset.userView}`);
+  });
+  $("panels").addEventListener("click", (event) => {
+    const link = event.target.closest("[data-go]");
+    if (link) goToAdminRoute(link.dataset.go);
+    if (event.target.closest("[data-new-provider]")) newProvider();
+  });
+  window.addEventListener("hashchange", () => renderAdminRoute({ focus: true }));
+  window.addEventListener("popstate", () => renderAdminRoute({ focus: true }));
+  renderAdminRoute();
 
   // 已存管理员会话自动进入,否则停在登录门
   tryRestore();

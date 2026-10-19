@@ -6,101 +6,178 @@
 <title>爱Pia戏剧本辅助</title>
 <script>(function(){try{var t=localStorage.getItem('pia.theme')||'auto';var d=t==='dark'||(t==='auto'&&matchMedia('(prefers-color-scheme: dark)').matches);document.documentElement.setAttribute('data-theme',d?'dark':'light');}catch(e){}})();</script>
 <link rel="stylesheet" href="/css/font-assets.css?v=2">
-<link rel="stylesheet" href="/css/app.css?v=36">
+<link rel="stylesheet" href="/css/app.css?v=83">
 </head>
 <body>
-<div id="login-gate">
+<dialog id="login-gate" aria-labelledby="login-title" open>
   <div class="login-card">
-    <h1>爱Pia戏剧本辅助</h1>
-    <p class="hint">请登录(账号向管理员索取)</p>
-    <input id="login-username" type="text" placeholder="账号" autocomplete="username">
-    <input id="login-password" type="password" placeholder="密码" autocomplete="current-password">
-    <button id="login-submit">登录</button>
-    <p id="login-error" class="login-error"></p>
+    <h1 id="login-title">爱Pia戏剧本辅助</h1>
+    <p class="hint">剧本理解 · 标注 · 分析</p>
+    <input id="login-username" type="text" placeholder="账号" aria-label="账号" autocomplete="username">
+    <input id="login-password" type="password" placeholder="密码" aria-label="密码" autocomplete="current-password">
+    <button id="login-submit">登 录</button>
+    <p id="login-error" class="login-error" role="alert"></p>
   </div>
+</dialog>
+
+<!-- 书架:首页。添加剧本、搜索、打开都在这一页完成 -->
+<div id="library" class="library" aria-labelledby="library-title" inert>
+  <header class="lib-top">
+    <h1 id="library-title" class="lib-brand">爱Pia戏</h1>
+    <div class="lib-account">
+      <span id="me-status" class="me-status"></span>
+      <button id="account-btn" class="account-btn" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="account-menu">
+        <span id="account-name" class="account-name">我的</span><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></svg>
+      </button>
+      <div id="account-menu" class="pop menu" hidden>
+        <p id="account-quota" class="menu-note"></p>
+        <div class="menu-row">
+          <span class="menu-label">主题</span>
+          <div class="seg theme-seg" role="radiogroup" aria-label="主题"></div>
+        </div>
+        <a id="admin-link" class="menu-item" href="/admin.html" hidden>管理后台</a>
+        <button id="btn-logout" class="menu-item" type="button">退出登录</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="lib-main">
+    <div class="omni">
+      <svg class="ui-icon omni-icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>
+      <input id="script-url" type="search" placeholder="粘贴剧本链接或本号,也可搜索书架" aria-label="剧本链接、本号或书架搜索" autocomplete="off" enterkeyhint="go" spellcheck="false">
+      <button id="omni-clear" class="omni-clear" type="button" title="清空(Esc)" aria-label="清空输入" hidden><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M7 7l10 10M17 7 7 17"/></svg></button>
+      <button id="btn-fetch" type="button">添加</button>
+    </div>
+    <p id="omni-hint" class="omni-hint" aria-live="polite"></p>
+    <div class="lib-import">
+      <button id="btn-upload" class="chip-btn" type="button" title="支持 Word / txt / 文字版 PDF,AI 会整理成「角色:台词」">
+        <svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 15V4m0 0L8 8m4-4 4 4M5 14v4a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-4"/></svg>导入文件
+      </button>
+      <input id="file-input" type="file" accept=".txt,.md,.docx,.pdf" hidden>
+      <button id="btn-bookmarklet-help" class="chip-btn" type="button" aria-expanded="false" aria-controls="bookmarklet-section">
+        <svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M7 4h10v16l-5-4-5 4z"/></svg>书签导入全文
+      </button>
+    </div>
+    <div id="bookmarklet-section" class="bookmarklet-box" hidden>
+      <p class="hint">付费或折叠的剧本抓不全时用它:把下面的按钮<b>拖到浏览器书签栏</b>,到已登录的爱Pia戏剧本页点一下,全文就进书架了。</p>
+      <a id="bookmarklet" class="bookmarklet" href="#">📥 导入爱Pia戏剧本</a>
+    </div>
+
+    <a id="continue-card" class="continue-card" href="#" hidden>
+      <span class="cc-label">继续阅读</span>
+      <span id="continue-title" class="cc-title"></span>
+      <span id="continue-meta" class="cc-meta"></span>
+      <span class="cc-bar" aria-hidden="true"><i id="continue-progress"></i></span>
+    </a>
+
+    <section class="shelf" aria-labelledby="shelf-title">
+      <h2 id="shelf-title">我的剧本 <span id="shelf-count" class="shelf-count"></span>
+        <button id="btn-refresh-list" class="icon-btn" type="button" title="刷新书架" aria-label="刷新书架"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6"/></svg></button>
+      </h2>
+      <ul id="script-list"><li class="empty">正在加载书架…</li></ul>
+    </section>
+  </main>
 </div>
 
-<button id="sidebar-toggle" title="菜单">☰</button>
-<div id="sidebar-mask"></div>
+<!-- 阅读 -->
+<div id="main" class="reader-view" inert>
+  <header id="reader-bar" class="reader-bar">
+    <div class="bar-inner">
+      <button id="btn-back" class="bar-btn back-btn" type="button" title="返回书架" aria-label="返回书架">
+        <svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></svg><span class="bar-lbl">书架</span>
+      </button>
+      <div id="bar-title" class="bar-title" aria-hidden="true"></div>
+      <div class="bar-ann">
+        <button id="btn-annotate" type="button" hidden>AI 标注</button>
+        <span id="ann-progress" class="ann-progress" hidden></span>
+      </div>
+      <div class="bar-toggles" role="group" aria-label="显示哪些标注">
+        <label title="演 · 表演指导:语气、节奏、重音"><input type="checkbox" data-ann-type="performance" aria-label="显示表演指导"><span class="tag tag-perf">演</span></label>
+        <label title="景 · 场景沉浸:画面、动作、位置"><input type="checkbox" data-ann-type="scene" aria-label="显示场景沉浸"><span class="tag tag-scene">景</span></label>
+        <label title="心 · 潜台词:没说出口的想法"><input type="checkbox" data-ann-type="subtext" aria-label="显示潜台词"><span class="tag tag-sub">心</span></label>
+      </div>
+      <button id="btn-analysis" class="bar-btn" type="button" aria-expanded="false" aria-controls="analysis-panel" title="剧本分析:简介、人物、演绎建议、评分">
+        <svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2.5"/><path d="M14 4v16M17 8h0M17 11h0"/></svg><span class="bar-lbl">分析</span>
+      </button>
+      <button id="btn-display" class="bar-btn" type="button" aria-expanded="false" aria-controls="display-panel" title="显示设置:标注、字号、主题" aria-label="显示设置">
+        <span class="aa" aria-hidden="true">Aa</span>
+      </button>
+      <button id="btn-more" class="bar-btn" type="button" aria-expanded="false" aria-controls="more-menu" title="更多:重新标注、导出、分享" aria-label="更多操作">
+        <svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="19" cy="12" r="1.2"/></svg>
+      </button>
 
-<aside id="sidebar">
-  <div class="side-head">
-    <h1>爱Pia戏</h1>
-    <button id="theme-toggle" class="icon-btn" title="主题">🖥️</button>
-    <button id="btn-logout" class="link" title="退出登录">退出</button>
-  </div>
-  <p id="me-status" class="me-status"></p>
+      <div id="display-panel" class="pop display-panel" role="group" aria-label="显示设置" hidden>
+        <div class="pop-sec">
+          <div class="pop-label">标注</div>
+          <div class="type-toggles" role="group" aria-label="显示哪些标注">
+            <label><input type="checkbox" id="toggle-performance" data-ann-type="performance"><span class="tag tag-perf">演</span>表演</label>
+            <label><input type="checkbox" id="toggle-scene" data-ann-type="scene"><span class="tag tag-scene">景</span>场景</label>
+            <label><input type="checkbox" id="toggle-subtext" data-ann-type="subtext"><span class="tag tag-sub">心</span>潜台词</label>
+          </div>
+          <label class="switch-row"><input type="checkbox" id="toggle-collapse"><span>折叠标注<small>台词行尾出现箭头,点开再看</small></span></label>
+        </div>
+        <div class="pop-sec">
+          <div class="pop-label">正文</div>
+          <div class="pop-line">
+            <div class="ctrl-fontsize" role="group" aria-label="正文字号">
+              <button type="button" id="font-dec" class="fs-btn" title="减小正文字号" aria-label="减小正文字号">A−</button>
+              <span id="font-val" class="fs-val">14</span>
+              <button type="button" id="font-inc" class="fs-btn" title="增大正文字号" aria-label="增大正文字号">A+</button>
+            </div>
+            <button type="button" id="font-bold" class="fs-toggle" title="正文加粗" aria-pressed="false">加粗</button>
+          </div>
+        </div>
+        <div class="pop-sec">
+          <div class="pop-label">主题</div>
+          <div class="seg theme-seg" role="radiogroup" aria-label="主题"></div>
+        </div>
+      </div>
 
-  <section>
-    <div class="add-row">
-      <input id="script-url" type="text" placeholder="本号或剧本链接" autocomplete="off">
-      <button id="btn-fetch">查找</button>
+      <div id="more-menu" class="pop menu" hidden>
+        <button id="btn-reannotate" class="menu-item" type="button">重新标注…</button>
+        <button id="btn-print" class="menu-item" type="button">导出 PDF…</button>
+        <button id="btn-copy-link" class="menu-item" type="button">复制分享链接</button>
+        <button id="btn-remove" class="menu-item danger" type="button">移出书架</button>
+      </div>
     </div>
-    <p class="hint">快速查找多为公开预览;完整全文用下方书签导入。</p>
-    <details class="disclosure">
-      <summary>上传文件让 AI 整理</summary>
-      <input id="file-input" type="file" accept=".txt,.md,.docx,.pdf">
-      <button id="btn-upload" class="secondary full">✨ AI 分析导入</button>
-      <p class="hint">支持 Word / txt / 文字版 PDF。AI 会把原文整理成「角色:台词」结构,之后可阅读、加标注、做分析。</p>
-    </details>
-    <details class="disclosure">
-      <summary>用书签导入全文</summary>
-      <p class="hint">把下面按钮拖到浏览器书签栏;在已登录的爱Pia戏剧本页点击它即可导入全文。</p>
-      <a id="bookmarklet" class="bookmarklet" href="#">📥 导入爱Pia戏剧本</a>
-    </details>
-  </section>
+    <div id="ann-meter" class="ann-meter" hidden><i></i></div>
+  </header>
 
-  <section class="list-box">
-    <h2>我的剧本 <button id="btn-refresh-list" class="link" title="刷新列表">↻</button></h2>
-    <ul id="script-list"><li class="empty">书架为空</li></ul>
-  </section>
-
-  <p id="status" class="status" hidden></p>
-</aside>
-
-<main id="main">
   <div id="content">
     <div id="reader-col">
       <header id="reader-header" hidden>
         <div class="title-row">
           <h2 id="reader-title"></h2>
-          <span id="source-badge" class="badge"></span>
+          <span id="source-badge" class="badge warn" hidden></span>
         </div>
         <p id="reader-desc" class="desc"></p>
+        <button id="desc-toggle" class="desc-toggle" type="button" aria-controls="reader-desc" aria-expanded="false" hidden>展开</button>
         <div class="roles-row">
-          <span class="hint">我的角色:</span>
-          <div id="role-chips"></div>
-        </div>
-        <div id="ann-controls">
-          <div class="ctrl-actions">
-            <button id="btn-annotate">✨ 生成 AI 标注</button>
-            <button id="btn-reannotate" class="ghost" hidden title="忽略缓存重新生成">重新标注</button>
-            <button id="btn-print" class="ghost" title="用浏览器打印对话框另存为 PDF;导出内容跟随显示开关">🖨 导出 PDF</button>
-          </div>
-          <div class="ctrl-toggles">
-            <label><input type="checkbox" id="toggle-performance" checked> <span class="tag tag-perf">演</span>表演</label>
-            <label><input type="checkbox" id="toggle-scene" checked> <span class="tag tag-scene">景</span>场景</label>
-            <label><input type="checkbox" id="toggle-subtext" checked> <span class="tag tag-sub">心</span>潜台词</label>
-            <label><input type="checkbox" id="toggle-collapse"> 折叠标注</label>
-          </div>
-          <div class="ctrl-fontsize" title="正文字号">
-            <button type="button" id="font-dec" class="fs-btn" title="减小正文字号">A−</button>
-            <span id="font-val" class="fs-val">16</span>
-            <button type="button" id="font-inc" class="fs-btn" title="增大正文字号">A+</button>
-          </div>
-          <button type="button" id="font-bold" class="fs-toggle" title="正文加粗" aria-pressed="false">粗</button>
-          <span id="ann-progress" class="hint" hidden></span>
+          <span class="roles-label" id="roles-label">我演</span>
+          <div id="role-chips" role="group" aria-labelledby="roles-label"></div>
         </div>
       </header>
-      <div id="reader"><div class="empty-state">从左侧添加或选择一个剧本开始</div></div>
+      <div id="reader"></div>
+      <button id="next-mine" class="next-mine" type="button" hidden title="跳到我的下一句(快捷键 N,Shift+N 上一句)">
+        <span class="next-dot" aria-hidden="true"></span>我的下一句<svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14m0 0-5-5m5 5 5-5"/></svg>
+      </button>
     </div>
-    <aside id="analysis-panel" hidden>
-      <h3>剧本分析</h3>
+    <aside id="analysis-panel" aria-labelledby="analysis-heading" hidden>
+      <h3 id="analysis-heading" tabindex="-1">
+        <span class="analysis-title">剧本分析</span>
+        <button id="analysis-close" class="icon-btn" type="button" title="收起分析" aria-label="收起剧本分析">
+          <svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>
+        </button>
+      </h3>
       <div id="analysis-body"></div>
     </aside>
   </div>
-</main>
 
-<script type="module" src="/js/main.js?v=52"></script>
+</div>
+<div id="sheet-mask" class="sheet-mask" hidden></div>
+
+<div id="status" class="status" role="status" aria-live="polite" hidden><span id="status-text"></span><button id="status-action" class="status-action" type="button" hidden></button></div>
+
+<script type="module" src="/js/main.js?v=103"></script>
 </body>
 </html>

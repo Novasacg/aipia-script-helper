@@ -1,4 +1,9 @@
-import type { AppConfig, LlmProvider } from "../config.ts";
+import {
+  normalizeOpenAICompatBaseUrl,
+  type AppConfig,
+  type LlmProvider,
+  type OpenAICompatFormat,
+} from "../config.ts";
 import { createLlmClient } from "./llm.ts";
 
 /** 测试一个供应商凭据 + 拉取它支持的模型列表(管理后台「测试连接 / 拉取模型」共用) */
@@ -6,25 +11,28 @@ export interface ProbeInput {
   provider: LlmProvider;
   baseUrl: string;
   apiKey: string;
+  openaiFormat?: OpenAICompatFormat;
 }
 
 export interface ProbeResult {
   ok: boolean;
   /** 给管理员看的一句话结果 */
   message: string;
-  /** 拉取到的可用模型 ID;codex / 失败时为空 */
+  /** 拉取到的可用模型 ID;失败时为空 */
   models: string[];
+  latencyMs?: number;
 }
 
 const PROBE_TIMEOUT_MS = 15_000;
 
 /**
  * 把供应商 baseUrl 规范成 /models 地址。
- * - openai 兼容:baseUrl 已含 /v1,直接拼 /models(与 llm.ts 的 /chat/completions 同源)。
+ * - openai 兼容:baseUrl 已含 /v1,直接拼 /models。
  * - anthropic:baseUrl 是根地址(SDK 自己补 /v1/messages),这里补 /v1/models;容错用户多填了 /v1。
  */
-export function modelsEndpoint(provider: LlmProvider, baseUrl: string): string {
-  const base = baseUrl.trim().replace(/\/+$/, "");
+export function modelsEndpoint(provider: LlmProvider, baseUrl: string, openaiFormat?: OpenAICompatFormat): string {
+  const base =
+    provider === "openai" ? normalizeOpenAICompatBaseUrl(baseUrl, openaiFormat) : baseUrl.trim().replace(/\/+$/, "");
   if (provider === "anthropic") {
     const root = (base || "https://api.anthropic.com").replace(/\/v1$/, "");
     // Anthropic 的 /v1/models 默认每页 20 且游标分页;一次取满 1000 避免漏掉模型
@@ -33,7 +41,7 @@ export function modelsEndpoint(provider: LlmProvider, baseUrl: string): string {
   return `${base}/models`;
 }
 
-/** OpenAI / Anthropic 的 /models 都返回 { data: [{ id }] };去重排序 */
+/** OpenAI / Anthropic 的 /models 返回 { data: [{ id }] };Gemini 返回 { models: [{ name }] }。 */
 function parseModels(text: string): string[] {
   let json: unknown;
   try {
@@ -41,10 +49,14 @@ function parseModels(text: string): string[] {
   } catch {
     return [];
   }
-  const data = (json as { data?: unknown })?.data;
+  const data = (json as { data?: unknown; models?: unknown })?.data ?? (json as { models?: unknown })?.models;
   if (!Array.isArray(data)) return [];
   const ids = data
-    .map((m) => (m && typeof m === "object" ? String((m as { id?: unknown }).id ?? "") : ""))
+    .map((m) => {
+      if (!m || typeof m !== "object") return "";
+      const raw = String((m as { id?: unknown; name?: unknown }).id ?? (m as { name?: unknown }).name ?? "");
+      return raw.replace(/^models\//, "");
+    })
     .filter(Boolean);
   return [...new Set(ids)].sort((a, b) => a.localeCompare(b));
 }
@@ -62,15 +74,6 @@ function extractError(text: string): string {
 }
 
 export async function probeProvider(input: ProbeInput): Promise<ProbeResult> {
-  if (input.provider === "codex") {
-    return {
-      ok: true,
-      models: [],
-      message:
-        "Codex 走服务器上的 ChatGPT 登录,首次生成时才验证,此处不单独联网测试。若标注报「尚未登录」,在服务器执行 codex login --device-auth。",
-    };
-  }
-
   const baseUrl = input.baseUrl.trim();
   if (input.provider === "openai" && !/^https?:\/\//.test(baseUrl)) {
     return { ok: false, models: [], message: "请先填写 Base URL(http/https,通常以 /v1 结尾)。" };
@@ -82,13 +85,16 @@ export async function probeProvider(input: ProbeInput): Promise<ProbeResult> {
     return { ok: false, models: [], message: "请先填写 API Key(编辑时留空只是沿用,测试仍需提供)。" };
   }
 
-  const url = modelsEndpoint(input.provider, baseUrl);
+  const url = modelsEndpoint(input.provider, baseUrl, input.openaiFormat);
   const headers: Record<string, string> =
     input.provider === "anthropic"
       ? { "x-api-key": input.apiKey, "anthropic-version": "2023-06-01" }
-      : { authorization: `Bearer ${input.apiKey}` };
+      : input.openaiFormat === "gemini"
+        ? { authorization: `Bearer ${input.apiKey}`, "x-goog-api-key": input.apiKey }
+        : { authorization: `Bearer ${input.apiKey}` };
 
   try {
+    const startedAt = Date.now();
     const res = await fetch(url, { method: "GET", headers, signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) });
     const ct = res.headers.get("content-type") ?? "";
     if (ct.includes("text/html")) {
@@ -99,6 +105,7 @@ export async function probeProvider(input: ProbeInput): Promise<ProbeResult> {
       };
     }
     const text = await res.text();
+    const latencyMs = Date.now() - startedAt;
     if (!res.ok) {
       const hint =
         res.status === 401 || res.status === 403
@@ -125,7 +132,10 @@ export async function probeProvider(input: ProbeInput): Promise<ProbeResult> {
     return {
       ok: true,
       models,
-      message: models.length ? `连接正常,发现 ${models.length} 个模型。` : "连接正常,但该接口未返回模型列表。",
+      latencyMs,
+      message: models.length
+        ? `连接正常(${formatMs(latencyMs)}),发现 ${models.length} 个模型。`
+        : `连接正常(${formatMs(latencyMs)}),但该接口未返回模型列表。`,
     };
   } catch (err) {
     const raw = err instanceof Error ? err.message : String(err);
@@ -136,12 +146,32 @@ export async function probeProvider(input: ProbeInput): Promise<ProbeResult> {
 
 const MODEL_PROBE_TIMEOUT_MS = 60_000;
 
+export interface ModelProbeOptions {
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+function formatMs(ms: number | null | undefined): string {
+  if (!Number.isFinite(ms) || ms === null || ms === undefined) return "未返回";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  return `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)}s`;
+}
+
 /**
  * 测试某个具体模型是否真正可用:走与标注完全相同的客户端发一次极小请求,
  * 能抓出"模型名拼错/该 Key 无此模型/参数不兼容"等供应商级 /models 测不出的问题。
  * 会消耗极少量 token(平凡提示词 + 单字段输出)。
  */
-export async function probeModel(config: AppConfig): Promise<{ ok: boolean; message: string }> {
+export async function probeModel(config: AppConfig, options: ModelProbeOptions = {}): Promise<{
+  ok: boolean;
+  message: string;
+  firstDeltaMs?: number | null;
+  totalMs?: number;
+}> {
+  const controller = new AbortController();
+  const forwardExternalAbort = () => controller.abort(options.signal?.reason);
+  if (options.signal?.aborted) forwardExternalAbort();
+  else options.signal?.addEventListener("abort", forwardExternalAbort, { once: true });
   const req = {
     system: "连通性测试。只输出 JSON,不要解释。",
     jsonNote: '只输出 JSON:{"ok": true}',
@@ -153,20 +183,34 @@ export async function probeModel(config: AppConfig): Promise<{ ok: boolean; mess
     },
     context: "ping",
     instruction: '返回 {"ok": true}。',
+    signal: controller.signal,
   };
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let rejectOnAbort: (() => void) | undefined;
   try {
-    const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error("测试超时(60 秒未返回)")), MODEL_PROBE_TIMEOUT_MS);
+    const timeoutError = new Error("测试超时(60 秒未返回)");
+    const aborted = new Promise<never>((_, reject) => {
+      rejectOnAbort = () => reject(controller.signal.reason);
+      if (controller.signal.aborted) rejectOnAbort();
+      else controller.signal.addEventListener("abort", rejectOnAbort, { once: true });
     });
-    const result = await Promise.race([createLlmClient(config).complete(req), timeout]);
+    timer = setTimeout(() => controller.abort(timeoutError), options.timeoutMs ?? MODEL_PROBE_TIMEOUT_MS);
+    const result = await Promise.race([createLlmClient(config).complete(req, () => {}), aborted]);
+    const firstDeltaMs = result.timing?.firstDeltaMs ?? null;
+    const totalMs = result.timing?.totalMs;
+    const timing =
+      totalMs === undefined
+        ? ""
+        : `;首字 ${formatMs(firstDeltaMs)},总耗时 ${formatMs(totalMs)}`;
     return result.truncated
-      ? { ok: true, message: "模型可用(输出被截断,但连接正常)" }
-      : { ok: true, message: "模型可用,连接正常" };
+      ? { ok: true, message: `模型可用(输出被截断,但连接正常${timing})`, firstDeltaMs, totalMs }
+      : { ok: true, message: `模型可用,连接正常${timing}`, firstDeltaMs, totalMs };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     return { ok: false, message: msg.slice(0, 240) };
   } finally {
     clearTimeout(timer);
+    if (rejectOnAbort) controller.signal.removeEventListener("abort", rejectOnAbort);
+    options.signal?.removeEventListener("abort", forwardExternalAbort);
   }
 }

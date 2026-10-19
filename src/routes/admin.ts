@@ -1,29 +1,33 @@
 import { Hono } from "hono";
-import type { AppDeps } from "../app.ts";
+import type { AppDeps } from "../http/context.ts";
 import { activeLlmKey } from "../config.ts";
-import { recentEvents, recordAction, securitySummary } from "../core/audit.ts";
+import { AdminSettingsInputError, parseAdminInteger } from "../core/admin-settings.ts";
+import { countAnnotatedScripts } from "../core/annotation-cache.ts";
+import { countAnalyzedScripts } from "../core/analysis-cache.ts";
+import { recentEvents, securitySummary } from "../core/audit.ts";
+import { recordAction } from "../http/audit.ts";
 import { copyAllScriptsToAllUsers } from "../core/library.ts";
-import { probeModel, probeProvider } from "../core/llm-probe.ts";
 import { getUsedToday } from "../core/quota.ts";
 import { deleteScript, listAllScripts, loadScript } from "../core/script-service.ts";
 import {
-  deleteProvider,
-  deletePreset,
   getSettings,
   LLM_TASKS,
-  type LlmProviderConfig,
-  type LlmPreset,
-  maskKey,
-  newProviderId,
-  newPresetId,
-  presetToConfig,
   resolvePreset,
-  saveSettings,
   TASK_LABELS,
-  upsertProvider,
-  upsertPreset,
 } from "../core/settings.ts";
 import { createUser, deleteUser, listUsers, updateUser } from "../core/users.ts";
+
+function userLimitPatch(body: Record<string, unknown>) {
+  const patch: { dailyLimit?: number | null; analysisLimit?: number | null; uploadLimit?: number | null } = {};
+  for (const [field, label] of [
+    ["dailyLimit", "每日标注上限"],
+    ["analysisLimit", "每日剧本分析上限"],
+    ["uploadLimit", "每日文件导入上限"],
+  ] as const) {
+    if (field in body) patch[field] = parseAdminInteger(body[field], label);
+  }
+  return patch;
+}
 
 /** 管理后台接口:由 app.ts 中间件统一校验管理员账号会话 */
 export function adminRoutes(deps: AppDeps): Hono {
@@ -38,32 +42,41 @@ export function adminRoutes(deps: AppDeps): Hono {
   app.get("/security", async (c) => c.json(await securitySummary(store)));
 
   app.get("/overview", async (c) => {
-    const [scripts, annotations, anScore, anProb, anOvw, users, settings] = await Promise.all([
+    const [scripts, annotationCount, analysisCount, users, settings] = await Promise.all([
       store.list("script:"),
-      store.list("ann:"),
-      store.list("an-score:"),
-      store.list("an-aiprob:"),
-      store.list("an-ovw:"),
+      countAnnotatedScripts(store),
+      countAnalyzedScripts(store),
       listUsers(store),
       getSettings(store),
     ]);
     const annotateLimit = settings.defaultDailyLimit ?? config.dailyAnnotateLimit;
     const uploadLimit = settings.uploadLimit ?? config.dailyUploadLimit;
     const analysisLimit = settings.analysisLimit ?? config.dailyAnalysisLimit;
-    const usageOf = async (slug: string, perUserAnnotate: number) => ({
-      annotate: { used: await getUsedToday(store, slug, "annotate"), limit: perUserAnnotate },
-      analyze: { used: await getUsedToday(store, slug, "analyze"), limit: analysisLimit },
-      upload: { used: await getUsedToday(store, slug, "upload"), limit: uploadLimit },
+    const usageOf = async (
+      slug: string,
+      limits: { annotate: number; analyze: number; upload: number },
+    ) => ({
+      annotate: { used: await getUsedToday(store, slug, "annotate"), limit: limits.annotate },
+      analyze: { used: await getUsedToday(store, slug, "analyze"), limit: limits.analyze },
+      upload: { used: await getUsedToday(store, slug, "upload"), limit: limits.upload },
     });
     const todayUsage = [];
     for (const u of users) {
       todayUsage.push({
         name: u.name,
         enabled: u.enabled,
-        ...(await usageOf(u.slug, u.dailyLimit ?? annotateLimit)),
+        ...(await usageOf(u.slug, {
+          annotate: u.dailyLimit ?? annotateLimit,
+          analyze: u.analysisLimit ?? analysisLimit,
+          upload: u.uploadLimit ?? uploadLimit,
+        })),
       });
     }
-    const sharedU = await usageOf("__shared__", annotateLimit);
+    const sharedU = await usageOf("__shared__", {
+      annotate: annotateLimit,
+      analyze: analysisLimit,
+      upload: uploadLimit,
+    });
     if (sharedU.annotate.used || sharedU.analyze.used || sharedU.upload.used) {
       todayUsage.push({ name: "共享口令", enabled: true, ...sharedU });
     }
@@ -76,13 +89,14 @@ export function adminRoutes(deps: AppDeps): Hono {
         preset: p ? `${p.name} · ${p.providerName}` : "默认 / .env",
         model: p?.model ?? config.model,
         provider: p?.provider ?? config.provider,
-        configured: p ? p.provider === "codex" || Boolean(p.apiKey) : Boolean(activeLlmKey(config)),
+        openaiFormat: p?.provider === "openai" ? p.openaiFormat : config.openaiCompatFormat,
+        configured: p ? Boolean(p.apiKey) : Boolean(activeLlmKey(config)),
       };
     });
     return c.json({
       scriptCount: scripts.length,
-      annotationCount: annotations.length,
-      analysisCount: anScore.length + anProb.length + anOvw.length,
+      annotationCount,
+      analysisCount,
       userCount: users.length,
       providerCount: settings.providers.length,
       presetCount: settings.presets.length,
@@ -113,209 +127,30 @@ export function adminRoutes(deps: AppDeps): Hono {
     return c.json({ ok: true, ...result });
   });
 
-  app.get("/settings", async (c) => {
-    const s = await getSettings(store);
-    const providerById = new Map(s.providers.map((p) => [p.id, p]));
-    return c.json({
-      providers: s.providers.map((p) => ({
-        id: p.id,
-        name: p.name,
-        provider: p.provider,
-        baseUrl: p.baseUrl,
-        apiKeyMasked: p.provider === "codex" ? "ChatGPT OAuth" : maskKey(p.apiKey),
-        hasKey: p.provider === "codex" || Boolean(p.apiKey),
-        modelCount: s.presets.filter((m) => m.providerId === p.id).length,
-      })),
-      presets: s.presets.map((p) => {
-        const provider = providerById.get(p.providerId);
-        return {
-          id: p.id,
-          name: p.name,
-          providerId: p.providerId,
-          model: p.model,
-          providerName: provider?.name ?? "供应商已删除",
-          provider: provider?.provider ?? null,
-          hasKey: provider ? provider.provider === "codex" || Boolean(provider.apiKey) : false,
-        };
-      }),
-      defaultPreset: s.defaultPreset,
-      assignments: s.assignments,
-      tasks: LLM_TASKS.map((t) => ({ key: t, label: TASK_LABELS[t] })),
-      defaultDailyLimit: s.defaultDailyLimit,
-      uploadLimit: s.uploadLimit,
-      analysisLimit: s.analysisLimit,
-      chunkSize: s.chunkSize,
-      moderateUploads: s.moderateUploads !== false,
-      updatedAt: s.updatedAt,
-      envDefaults: {
-        provider: config.provider,
-        model: config.model,
-        baseUrl:
-          config.provider === "openai"
-            ? config.openaiCompatBaseUrl
-            : config.provider === "anthropic"
-              ? config.anthropicBaseUrl
-              : "",
-        apiKeyMasked:
-          config.provider === "codex"
-            ? "ChatGPT OAuth"
-            : maskKey(config.provider === "openai" ? config.openaiCompatApiKey : config.anthropicApiKey),
-        dailyLimit: config.dailyAnnotateLimit,
-        uploadLimit: config.dailyUploadLimit,
-        analysisLimit: config.dailyAnalysisLimit,
-        chunkSize: config.chunkSize,
-      },
-    });
-  });
-
-  const intLimit = (v: unknown) =>
-    v === null || v === "" ? null : Math.max(0, Math.floor(Number(v) || 0));
-
-  // 全局参数(模型相关走 /presets、/assignments、/default-preset)
-  app.put("/settings", async (c) => {
-    const body = await c.req.json().catch(() => ({}));
-    const patch: Parameters<typeof saveSettings>[1] = {};
-    if ("defaultDailyLimit" in body) patch.defaultDailyLimit = intLimit(body.defaultDailyLimit);
-    if ("uploadLimit" in body) patch.uploadLimit = intLimit(body.uploadLimit);
-    if ("analysisLimit" in body) patch.analysisLimit = intLimit(body.analysisLimit);
-    if ("chunkSize" in body) {
-      const v = body.chunkSize;
-      patch.chunkSize = v === null || v === "" ? null : Math.max(1, Math.floor(Number(v) || 0));
-    }
-    if ("moderateUploads" in body) patch.moderateUploads = Boolean(body.moderateUploads);
-    await saveSettings(store, patch);
-    return c.json({ ok: true });
-  });
-
-  /* ── AI 供应商 + 模型管理 ── */
-
-  // 新建或更新供应商;Codex 使用服务器上的 ChatGPT OAuth，不需要地址和 Key
-  app.post("/providers", async (c) => {
-    const body = await c.req.json().catch(() => ({}));
-    const id = String(body.id ?? "").trim() || newProviderId();
-    const name = String(body.name ?? "").trim();
-    const provider =
-      body.provider === "anthropic" ? "anthropic" : body.provider === "codex" ? "codex" : "openai";
-    const baseUrl = provider === "codex" ? "" : String(body.baseUrl ?? "").trim().replace(/\/+$/, "");
-    let apiKey = provider === "codex" ? "" : String(body.apiKey ?? "").trim();
-    if (!name) return c.json({ error: "请填写供应商名称" }, 400);
-    if (provider === "openai" && !/^https?:\/\//.test(baseUrl)) {
-      return c.json({ error: "OpenAI 兼容协议必须填写 Base URL(http/https)" }, 400);
-    }
-    if (baseUrl && !/^https?:\/\//.test(baseUrl)) {
-      return c.json({ error: "Base URL 必须以 http(s):// 开头" }, 400);
-    }
-    if (provider !== "codex" && !apiKey) {
-      const existing = (await getSettings(store)).providers.find((p) => p.id === id);
-      if (existing?.apiKey) apiKey = existing.apiKey;
-      else return c.json({ error: "请填写 API Key" }, 400);
-    }
-    const vendor: LlmProviderConfig = { id, name, provider, baseUrl, apiKey };
-    await upsertProvider(store, vendor);
-    return c.json({ ok: true, id });
-  });
-
-  app.delete("/providers/:id", async (c) => {
-    await deleteProvider(store, c.req.param("id"));
-    return c.json({ ok: true });
-  });
-
-  // 测试供应商连通性 + 拉取可用模型;apiKey/baseUrl 留空且带 id 时沿用已存配置(可测已保存的供应商)
-  app.post("/provider-probe", async (c) => {
-    const body = await c.req.json().catch(() => ({}));
-    const provider =
-      body.provider === "anthropic" ? "anthropic" : body.provider === "codex" ? "codex" : "openai";
-    let baseUrl = String(body.baseUrl ?? "").trim();
-    let apiKey = String(body.apiKey ?? "").trim();
-    const id = String(body.id ?? "").trim();
-    if (provider !== "codex" && id && (!apiKey || !baseUrl)) {
-      const existing = (await getSettings(store)).providers.find((p) => p.id === id);
-      if (existing) {
-        if (!apiKey) apiKey = existing.apiKey;
-        if (!baseUrl) baseUrl = existing.baseUrl;
-      }
-    }
-    return c.json(await probeProvider({ provider, baseUrl, apiKey }));
-  });
-
-  // 测试某个具体模型是否真正可用:走与标注相同的客户端发一次极小请求
-  app.post("/preset-probe", async (c) => {
-    const body = await c.req.json().catch(() => ({}));
-    const id = String(body.id ?? "").trim();
-    const s = await getSettings(store);
-    const preset = s.presets.find((p) => p.id === id);
-    const provider = preset && s.providers.find((p) => p.id === preset.providerId);
-    if (!preset || !provider) return c.json({ ok: false, message: "模型不存在或供应商已删除" }, 400);
-    if (provider.provider !== "codex" && !provider.apiKey) {
-      return c.json({ ok: false, message: "该供应商未配置 API Key" });
-    }
-    const cfg = presetToConfig(config, {
-      ...preset,
-      providerName: provider.name,
-      provider: provider.provider,
-      baseUrl: provider.baseUrl,
-      apiKey: provider.apiKey,
-    });
-    return c.json(await probeModel(cfg));
-  });
-
-  // 新建或更新模型条目;供应商信息由 providerId 复用
-  app.post("/presets", async (c) => {
-    const body = await c.req.json().catch(() => ({}));
-    const id = String(body.id ?? "").trim() || newPresetId();
-    const providerId = String(body.providerId ?? "").trim();
-    const model = String(body.model ?? "").trim();
-    const name = String(body.name ?? "").trim() || model;
-    if (!providerId) return c.json({ error: "请选择供应商" }, 400);
-    if (!model) return c.json({ error: "请填写模型 ID" }, 400);
-    const settings = await getSettings(store);
-    if (!settings.providers.some((p) => p.id === providerId)) {
-      return c.json({ error: "供应商不存在或已删除" }, 400);
-    }
-    const preset: LlmPreset = { id, name, providerId, model };
-    await upsertPreset(store, preset);
-    return c.json({ ok: true, id });
-  });
-
-  app.delete("/presets/:id", async (c) => {
-    await deletePreset(store, c.req.param("id"));
-    return c.json({ ok: true });
-  });
-
-  // 默认预设(任务未单独指定时用);id 为空 = 清空,回落 .env
-  app.put("/default-preset", async (c) => {
-    const body = await c.req.json().catch(() => ({}));
-    await saveSettings(store, { defaultPreset: body.id ? String(body.id) : null });
-    return c.json({ ok: true });
-  });
-
-  // 任务 → 预设分配;某任务值为空 = 用默认预设
-  app.put("/assignments", async (c) => {
-    const body = await c.req.json().catch(() => ({}));
-    const s = await getSettings(store);
-    const assignments = { ...s.assignments };
-    for (const t of LLM_TASKS) {
-      if (t in body) assignments[t] = body[t] ? String(body[t]) : null;
-    }
-    await saveSettings(store, { assignments });
-    return c.json({ ok: true });
-  });
-
   // 列表绝不返回密码哈希与盐
   app.get("/users", async (c) => {
     const settings = await getSettings(store);
     const users = await listUsers(store);
+    const annotateLimit = settings.defaultDailyLimit ?? config.dailyAnnotateLimit;
+    const analysisLimit = settings.analysisLimit ?? config.dailyAnalysisLimit;
+    const uploadLimit = settings.uploadLimit ?? config.dailyUploadLimit;
     const result = [];
     for (const u of users) {
       result.push({
         slug: u.slug,
         name: u.name,
-        dailyLimit: u.dailyLimit,
+        dailyLimit: u.dailyLimit ?? null,
+        analysisLimit: u.analysisLimit ?? null,
+        uploadLimit: u.uploadLimit ?? null,
         enabled: u.enabled,
         isAdmin: u.isAdmin,
         createdAt: u.createdAt,
         usedToday: await getUsedToday(store, u.slug, "annotate"),
-        effectiveLimit: u.dailyLimit ?? settings.defaultDailyLimit ?? config.dailyAnnotateLimit,
+        usedAnalysisToday: await getUsedToday(store, u.slug, "analyze"),
+        usedUploadToday: await getUsedToday(store, u.slug, "upload"),
+        effectiveLimit: u.dailyLimit ?? annotateLimit,
+        effectiveAnalysisLimit: u.analysisLimit ?? analysisLimit,
+        effectiveUploadLimit: u.uploadLimit ?? uploadLimit,
       });
     }
     return c.json(result);
@@ -323,14 +158,19 @@ export function adminRoutes(deps: AppDeps): Hono {
 
   app.post("/users", async (c) => {
     const body = await c.req.json().catch(() => ({}));
-    const dailyLimit =
-      body.dailyLimit === null || body.dailyLimit === undefined || body.dailyLimit === ""
-        ? null
-        : Math.max(0, Math.floor(Number(body.dailyLimit) || 0));
+    let limits;
+    try {
+      limits = userLimitPatch(body);
+    } catch (error) {
+      if (error instanceof AdminSettingsInputError) return c.json({ error: error.message }, 400);
+      throw error;
+    }
     const result = await createUser(store, {
       name: String(body.name ?? ""),
       password: String(body.password ?? ""),
-      dailyLimit,
+      dailyLimit: limits.dailyLimit ?? null,
+      analysisLimit: limits.analysisLimit ?? null,
+      uploadLimit: limits.uploadLimit ?? null,
       isAdmin: Boolean(body.isAdmin),
     });
     if ("error" in result) return c.json(result, 400);
@@ -341,15 +181,17 @@ export function adminRoutes(deps: AppDeps): Hono {
     const body = await c.req.json().catch(() => ({}));
     const patch: {
       dailyLimit?: number | null;
+      analysisLimit?: number | null;
+      uploadLimit?: number | null;
       enabled?: boolean;
       password?: string;
       isAdmin?: boolean;
     } = {};
-    if ("dailyLimit" in body) {
-      patch.dailyLimit =
-        body.dailyLimit === null || body.dailyLimit === ""
-          ? null
-          : Math.max(0, Math.floor(Number(body.dailyLimit) || 0));
+    try {
+      Object.assign(patch, userLimitPatch(body));
+    } catch (error) {
+      if (error instanceof AdminSettingsInputError) return c.json({ error: error.message }, 400);
+      throw error;
     }
     if ("enabled" in body) patch.enabled = Boolean(body.enabled);
     if ("isAdmin" in body) patch.isAdmin = Boolean(body.isAdmin);
@@ -361,7 +203,9 @@ export function adminRoutes(deps: AppDeps): Hono {
   });
 
   app.delete("/users/:slug", async (c) => {
-    await deleteUser(store, c.req.param("slug"));
+    const result = await deleteUser(store, c.req.param("slug"));
+    if (result === null) return c.json({ error: "用户不存在" }, 404);
+    if ("error" in result) return c.json(result, 400);
     return c.json({ ok: true });
   });
 

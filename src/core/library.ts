@@ -1,5 +1,8 @@
 import type { KVStore } from "../storage/types.ts";
 import { getJson, putJson } from "../storage/types.ts";
+import { ScriptUnavailableError, requireScript, withScriptLifecycle } from "./script-lifecycle.ts";
+import { AccountUnavailableError, withAccountWrite } from "./account-lifecycle.ts";
+import { loadScript } from "./script-loader.ts";
 
 /**
  * 个人书架:决定每个用户在剧本列表里看到哪些剧本。
@@ -22,15 +25,34 @@ const libKey = (slug: string, id: string) => `lib:${slug}:${id}`;
 const libPrefix = (slug: string) => `lib:${slug}:`;
 
 /** 加入书架。幂等:已在架上则保留原 addedAt,不刷新排序。 */
-export async function addToLibrary(store: KVStore, slug: string, id: string): Promise<void> {
-  const key = libKey(slug, id);
-  if (await store.get(key)) return;
-  await putJson(store, key, { id, addedAt: new Date().toISOString() });
+async function writeLibraryEntry(
+  store: KVStore,
+  slug: string,
+  id: string,
+  allowDisabled: boolean,
+): Promise<boolean> {
+  return withAccountWrite(
+    store,
+    slug,
+    () =>
+      withScriptLifecycle(store, id, async () => {
+        await requireScript(store, id);
+        const key = libKey(slug, id);
+        if (await store.get(key)) return false;
+        await putJson(store, key, { id, addedAt: new Date().toISOString() });
+        return true;
+      }),
+    { allowDisabled },
+  );
+}
+
+export async function addToLibrary(store: KVStore, slug: string, id: string): Promise<boolean> {
+  return writeLibraryEntry(store, slug, id, false);
 }
 
 /** 移出书架。只删这一层索引,绝不触碰剧本本体(本体留给管理员后台清理)。 */
 export async function removeFromLibrary(store: KVStore, slug: string, id: string): Promise<void> {
-  await store.delete(libKey(slug, id));
+  await withAccountWrite(store, slug, () => store.delete(libKey(slug, id)));
 }
 
 /** 剧本本体被彻底删除时,清掉所有用户书架里指向它的悬挂索引。 */
@@ -63,15 +85,22 @@ export async function listLibrary(store: KVStore, slug: string): Promise<LibEntr
 export async function copyAllScriptsToAllUsers(
   store: KVStore,
 ): Promise<{ users: number; scripts: number; added: number }> {
-  const ids = (await store.list("script:")).map((k) => k.slice("script:".length));
+  const ids: string[] = [];
+  for (const key of await store.list("script:")) {
+    const id = key.slice("script:".length);
+    // 与loadScript 的可见性保持一致:过期解析必须能从 article 重建才能进入书架。
+    if (await loadScript(store, id)) ids.push(id);
+  }
   const slugs = (await store.list("user:")).map((k) => k.slice("user:".length));
   let added = 0;
   for (const slug of slugs) {
     for (const id of ids) {
-      const key = libKey(slug, id);
-      if (await store.get(key)) continue;
-      await putJson(store, key, { id, addedAt: new Date().toISOString() });
-      added++;
+      try {
+        if (await writeLibraryEntry(store, slug, id, true)) added++;
+      } catch (error) {
+        // 迁移期间账号/剧本被删除时跳过，不制造悬挂索引。
+        if (!(error instanceof AccountUnavailableError) && !(error instanceof ScriptUnavailableError)) throw error;
+      }
     }
   }
   return { users: slugs.length, scripts: ids.length, added };

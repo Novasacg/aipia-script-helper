@@ -1,14 +1,11 @@
-import { getAnnPrefs } from "./settings.js";
-import { roleColor } from "./roles.js";
+import { getAnnPrefs } from "./settings.js?v=2";
+import { roleColor } from "./roles.js?v=4";
+import { paginateContent } from "./pdf-pagination.js?v=1";
 
 /**
- * 导出 PDF —— 在浏览器打印基础上做的增强,而非引第三方 PDF 库:
- * 这样中文宋体保真、文字可选可搜、零依赖,也不依赖服务端渲染(契合"平台无关、备迁 Workers")。
- *
- * 流程:点「导出 PDF」→ 弹「导出设置」让用户挑版式/封面/标注/分析/角色高亮/配色 →
- * 导出时给 <body> 打临时 class、动态注入 @page 尺寸、生成封面页,
- * window.print() 后由 afterprint 把这些全部还原,绝不污染屏幕状态。
- * 选择记忆到 localStorage(pia.printPrefs),下次沿用。
+ * 导出 PDF
+ * 主路径:离屏克隆 + html2canvas 分页截图 + jsPDF 一键下载(图片型,不可选字)。
+ * 兜底:系统打印 → 另存为 PDF(真文字可选可搜)。
  */
 
 const PREF_KEY = "pia.printPrefs";
@@ -25,9 +22,41 @@ const LAYOUT_HINT = {
   mobile: "窄页大字 · 适合在手机上滑动阅读",
 };
 
+const PAGE = {
+  a4: { format: "a4", widthMm: 210, heightMm: 297, marginX: 15, marginY: 11 },
+  mobile: { format: [96, 170], widthMm: 96, heightMm: 170, marginX: 7, marginY: 6 },
+};
+
+const MODAL_FOCUSABLE = [
+  "a[href]",
+  "button:not([disabled])",
+  "textarea:not([disabled])",
+  "input:not([disabled])",
+  "select:not([disabled])",
+  "[tabindex]:not([tabindex='-1'])",
+].join(",");
+
+function trapModalFocus(event, dialog) {
+  if (event.key !== "Tab") return;
+  const controls = [...dialog.querySelectorAll(MODAL_FOCUSABLE)].filter(
+    (element) => element.getClientRects().length > 0,
+  );
+  if (!controls.length) return;
+  const first = controls[0];
+  const last = controls[controls.length - 1];
+  const activeIndex = controls.indexOf(document.activeElement);
+  if (event.shiftKey && activeIndex <= 0) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && (activeIndex === -1 || document.activeElement === last)) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
 const DEFAULTS = {
-  layout: "a4", // a4 | mobile
-  color: "color", // color | mono
+  layout: "a4",
+  color: "color",
   cover: true,
   analysis: false,
   highlightMine: false,
@@ -36,7 +65,6 @@ const DEFAULTS = {
   subtext: true,
 };
 
-/** 读取记忆的导出选择;标注三类首次默认跟随当前屏幕的显示开关 */
 function loadPrefs() {
   const ann = getAnnPrefs();
   const base = {
@@ -58,11 +86,10 @@ function savePrefs(prefs) {
   try {
     localStorage.setItem(PREF_KEY, JSON.stringify(prefs));
   } catch {
-    /* localStorage 不可用时静默,导出仍可继续 */
+    /* ignore */
   }
 }
 
-/** textContent 建元素:剧本来自外部抓取,正文/标题一律走 textContent 防 XSS */
 function el(tag, cls, text) {
   const node = document.createElement(tag);
   if (cls) node.className = cls;
@@ -70,34 +97,51 @@ function el(tag, cls, text) {
   return node;
 }
 
+function sanitizeFilename(name) {
+  const base = String(name || "剧本")
+    .replace(/[\\/:*?"<>|]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 80);
+  return base || "剧本";
+}
+
+function pageSpec(layout) {
+  return layout === "mobile" ? PAGE.mobile : PAGE.a4;
+}
+
 let modalOpen = false;
+let exportBusy = false;
 
 /**
- * 打开导出设置弹窗。
- * @param {() => ({doc:any, analysis:any})} getState 读取当前剧本与分析状态
+ * @param {() => ({doc:any, analysis:any})} getState
  */
 export function openPrintExport(getState) {
-  if (modalOpen) return;
+  if (modalOpen || exportBusy) return;
   const state = getState() || {};
-  const doc = state.doc;
-  if (!doc) return; // 没打开剧本
+  if (!state.doc) return;
+  // Capture once, while the dialog still belongs to this reader. Lazy imports,
+  // annotation streams and later navigation must not change an export in flight.
+  const snapshot = captureExportState(state.doc);
 
-  const analysis = state.analysis || {};
-  const hasAnalysis = Boolean(analysis.score || analysis.aiprob || analysis.overview);
+  const hasAnalysis = Boolean(state.analysis);
   const hasMine = document.body.classList.contains("has-mine");
   const prefs = loadPrefs();
   if (!hasAnalysis) prefs.analysis = false;
   if (!hasMine) prefs.highlightMine = false;
 
   modalOpen = true;
-  const mask = el("div", "pia-modal-mask");
-  mask.innerHTML = `
-    <div class="pia-modal" role="dialog" aria-modal="true" aria-label="导出 PDF 设置">
+  const trigger = document.activeElement;
+  const dialog = el("dialog", "pia-modal-dialog");
+  dialog.setAttribute("aria-label", "导出 PDF 设置");
+  dialog.innerHTML = `
+    <div class="pia-modal">
       <div class="pia-modal-head">
         <h3>导出 PDF</h3>
-        <button class="pia-modal-x" type="button" title="关闭" data-close>✕</button>
+        <button class="pia-modal-x" type="button" title="关闭" aria-label="关闭" data-close>✕</button>
       </div>
       <div class="pia-modal-body">
+        <p class="pia-hint pia-hint-top">一键下载图片版 PDF(文字不可选)。需要可选可搜时用下方「系统打印」。</p>
         <div class="pia-field">
           <div class="pia-field-label">版式</div>
           <div class="pia-seg" data-seg="layout">
@@ -116,7 +160,7 @@ export function openPrintExport(getState) {
         <div class="pia-field">
           <div class="pia-field-label">包含内容</div>
           <label class="pia-check"><input type="checkbox" data-k="cover"> <span>封面页(标题 · 简介 · 角色表 · 日期)</span></label>
-          <label class="pia-check"><input type="checkbox" data-k="analysis"> <span>剧本分析(评分 · AI文本痕迹 · 简介)</span><span class="pia-na" data-na-analysis hidden>未生成</span></label>
+          <label class="pia-check"><input type="checkbox" data-k="analysis"> <span>剧本分析(简介 · 人物 · 评分)</span><span class="pia-na" data-na-analysis hidden>未生成</span></label>
           <label class="pia-check"><input type="checkbox" data-k="highlightMine"> <span>高亮「我的角色」</span><span class="pia-na" data-na-mine hidden>未设置</span></label>
         </div>
         <div class="pia-field">
@@ -125,31 +169,28 @@ export function openPrintExport(getState) {
           <label class="pia-check"><input type="checkbox" data-k="scene"> <span class="tag tag-scene">景</span> <span>场景沉浸</span></label>
           <label class="pia-check"><input type="checkbox" data-k="subtext"> <span class="tag tag-sub">心</span> <span>潜台词</span></label>
         </div>
-        <p class="pia-hint">导出时在打印窗口选 <b>另存为 PDF</b>。若页面顶/底带了网址或日期,在「更多设置」里<b>取消勾选「页眉和页脚」</b>即可去掉(浏览器会记住设置)。</p>
       </div>
-      <div class="pia-modal-foot">
+      <div class="pia-modal-foot pia-modal-foot-export">
         <button class="pia-btn-ghost" type="button" data-close>取消</button>
-        <button class="pia-btn-go" type="button" data-go>开始导出</button>
+        <button class="pia-btn-ghost" type="button" data-print title="浏览器打印,可选「另存为 PDF」;文字可选可搜">系统打印</button>
+        <button class="pia-btn-go" type="button" data-go>下载 PDF</button>
       </div>
     </div>`;
 
-  const q = (sel) => mask.querySelector(sel);
-  // 版式 / 配色 单选
+  const q = (sel) => dialog.querySelector(sel);
   q(`input[name="pe-layout"][value="${prefs.layout}"]`).checked = true;
   q(`input[name="pe-color"][value="${prefs.color}"]`).checked = true;
   const layoutHint = q("[data-layout-hint]");
   const renderLayoutHint = () => {
-    layoutHint.textContent = LAYOUT_HINT[mask.querySelector('input[name="pe-layout"]:checked').value];
+    layoutHint.textContent = LAYOUT_HINT[dialog.querySelector('input[name="pe-layout"]:checked').value];
   };
   renderLayoutHint();
-  mask.querySelectorAll('input[name="pe-layout"]').forEach((r) => (r.onchange = renderLayoutHint));
+  dialog.querySelectorAll('input[name="pe-layout"]').forEach((r) => (r.onchange = renderLayoutHint));
 
-  // 复选项
   for (const key of ["cover", "analysis", "highlightMine", "performance", "scene", "subtext"]) {
     const input = q(`input[data-k="${key}"]`);
     input.checked = Boolean(prefs[key]);
   }
-  // 不可用项:无分析 / 无"我的角色"时禁用并标注
   if (!hasAnalysis) {
     q('input[data-k="analysis"]').disabled = true;
     q("[data-na-analysis]").hidden = false;
@@ -159,100 +200,106 @@ export function openPrintExport(getState) {
     q("[data-na-mine]").hidden = false;
   }
 
-  const close = () => {
-    if (!modalOpen) return;
-    modalOpen = false;
-    document.removeEventListener("keydown", onKey);
-    mask.remove();
-  };
-  const onKey = (e) => {
-    if (e.key === "Escape") close();
+  let closing = false;
+  let pending = null; // { mode: 'download'|'print', prefs }
+
+  const readFormPrefs = () => ({
+    layout: dialog.querySelector('input[name="pe-layout"]:checked').value,
+    color: dialog.querySelector('input[name="pe-color"]:checked').value,
+    cover: q('input[data-k="cover"]').checked,
+    analysis: hasAnalysis && q('input[data-k="analysis"]').checked,
+    highlightMine: hasMine && q('input[data-k="highlightMine"]').checked,
+    performance: q('input[data-k="performance"]').checked,
+    scene: q('input[data-k="scene"]').checked,
+    subtext: q('input[data-k="subtext"]').checked,
+  });
+
+  const restoreFocus = () => {
+    if (!trigger?.isConnected || typeof trigger.focus !== "function") return;
+    try {
+      trigger.focus({ preventScroll: true });
+    } catch {
+      trigger.focus();
+    }
   };
 
-  mask.addEventListener("click", (e) => {
-    if (e.target === mask) close(); // 点遮罩空白处关闭
-    if (e.target.closest("[data-close]")) close();
+  const finalize = () => {
+    modalOpen = false;
+    dialog.remove();
+    restoreFocus();
+    if (!pending) return;
+    const job = pending;
+    pending = null;
+    if (job.mode === "print") void runSystemPrint(snapshot, job.prefs);
+    else void runImageDownload(snapshot, job.prefs);
+  };
+
+  const close = () => {
+    if (closing) return;
+    closing = true;
+    if (dialog.open) dialog.close();
+    else finalize();
+  };
+
+  dialog.addEventListener("cancel", (event) => {
+    event.preventDefault();
+    close();
+  });
+  dialog.addEventListener("close", finalize, { once: true });
+  dialog.addEventListener("keydown", (event) => trapModalFocus(event, dialog));
+  dialog.addEventListener("click", (event) => {
+    if (event.target === dialog || event.target.closest?.("[data-close]")) close();
   });
   q("[data-go]").onclick = () => {
-    const next = {
-      layout: mask.querySelector('input[name="pe-layout"]:checked').value,
-      color: mask.querySelector('input[name="pe-color"]:checked').value,
-      cover: q('input[data-k="cover"]').checked,
-      analysis: hasAnalysis && q('input[data-k="analysis"]').checked,
-      highlightMine: hasMine && q('input[data-k="highlightMine"]').checked,
-      performance: q('input[data-k="performance"]').checked,
-      scene: q('input[data-k="scene"]').checked,
-      subtext: q('input[data-k="subtext"]').checked,
-    };
+    const next = readFormPrefs();
     savePrefs(next);
+    pending = { mode: "download", prefs: next };
     close();
-    runExport(doc, next);
+  };
+  q("[data-print]").onclick = () => {
+    const next = readFormPrefs();
+    savePrefs(next);
+    pending = { mode: "print", prefs: next };
+    close();
   };
 
-  document.addEventListener("keydown", onKey);
-  document.body.appendChild(mask);
+  document.body.appendChild(dialog);
+  try {
+    dialog.showModal();
+  } catch (error) {
+    closing = true;
+    pending = null;
+    finalize();
+    throw error;
+  }
   q("[data-go]").focus();
 }
 
-/** 按选项布置打印环境 → window.print() → afterprint 还原 */
-function runExport(doc, prefs) {
-  const body = document.body;
-  const added = [];
-  const add = (cls) => {
-    body.classList.add(cls);
-    added.push(cls);
-  };
+/* ── 进度条 ── */
 
-  if (prefs.layout === "mobile") add("print-layout-mobile");
-  if (prefs.color === "mono") add("print-mono");
-  if (prefs.cover) add("print-has-cover");
-  if (prefs.analysis) add("print-with-analysis");
-  if (prefs.highlightMine) add("print-mine");
-  if (!prefs.performance) add("print-no-perf");
-  if (!prefs.scene) add("print-no-scene");
-  if (!prefs.subtext) add("print-no-sub");
-
-  // @page 尺寸按版式注入(纯 CSS 无法按 body class 切换 @page,故动态写 style)
-  const pageStyle = el("style");
-  pageStyle.id = "pia-print-page";
-  pageStyle.textContent =
-    prefs.layout === "mobile"
-      ? "@page { size: 96mm 170mm; margin: 6mm 7mm; }"
-      : "@page { size: A4 portrait; margin: 11mm 15mm; }";
-  document.head.appendChild(pageStyle);
-
-  // 封面:插到 #main 最前(#content 之前),独立成页
-  let cover = null;
-  if (prefs.cover) {
-    cover = buildCover(doc);
-    const main = document.getElementById("main");
-    if (main) main.insertBefore(cover, main.firstChild);
+function showExportProgress(text) {
+  let node = document.getElementById("pia-export-progress");
+  if (!node) {
+    node = el("div", "pia-export-progress");
+    node.id = "pia-export-progress";
+    node.setAttribute("role", "status");
+    node.setAttribute("aria-live", "polite");
+    document.body.append(node);
   }
-
-  // 干净的默认文件名(Chrome「另存为 PDF」取 document.title)
-  const prevTitle = document.title;
-  document.title = doc.title || "剧本";
-
-  let done = false;
-  const cleanup = () => {
-    if (done) return;
-    done = true;
-    added.forEach((c) => body.classList.remove(c));
-    pageStyle.remove();
-    if (cover) cover.remove();
-    document.title = prevTitle;
-    window.removeEventListener("afterprint", cleanup);
-  };
-  window.addEventListener("afterprint", cleanup);
-
-  // 等一帧让样式与封面落地再唤起打印
-  requestAnimationFrame(() => requestAnimationFrame(() => window.print()));
+  node.hidden = false;
+  node.textContent = text;
 }
 
-/** 生成封面页 DOM(.print-only:屏幕隐藏,仅打印可见) */
+function hideExportProgress() {
+  const node = document.getElementById("pia-export-progress");
+  if (node) node.remove();
+}
+
+/* ── 离屏导出 DOM ── */
+
 function buildCover(doc) {
   const dialogueCount = (doc.paragraphs || []).filter((p) => p.type === "dialogue").length;
-  const wrap = el("section", "print-cover print-only");
+  const wrap = el("section", "print-cover");
 
   wrap.append(el("div", "pc-brand", "爱Pia戏 · 剧本辅助"));
   wrap.append(el("h1", "pc-title", doc.title || "未命名剧本"));
@@ -285,4 +332,381 @@ function buildCover(doc) {
   foot.append(el("span", "pc-date", `导出于 ${ds}`));
   wrap.append(foot);
   return wrap;
+}
+
+function captureExportState(doc) {
+  const main = document.getElementById("main")?.cloneNode(true) ?? null;
+  const panel = main?.querySelector("#analysis-panel");
+  return {
+    doc: structuredClone(doc),
+    main,
+    reader: main?.querySelector("#reader") ?? null,
+    analysisPanel: panel && !panel.hidden ? panel : null,
+  };
+}
+
+function buildExportRoot(snapshot, prefs) {
+  const { doc } = snapshot;
+  const page = pageSpec(prefs.layout);
+  const contentWidthMm = page.widthMm - page.marginX * 2;
+  const root = el("div", "pia-export-root");
+  root.setAttribute("data-theme", "light");
+  if (prefs.layout === "mobile") root.classList.add("export-layout-mobile");
+  if (prefs.color === "mono") root.classList.add("export-mono");
+  if (prefs.highlightMine) root.classList.add("export-mine");
+  if (!prefs.performance) root.classList.add("export-no-perf");
+  if (!prefs.scene) root.classList.add("export-no-scene");
+  if (!prefs.subtext) root.classList.add("export-no-sub");
+  root.style.width = `${contentWidthMm}mm`;
+
+  if (prefs.cover) {
+    const cover = buildCover(doc);
+    cover.classList.add("export-cover");
+    root.append(cover);
+  } else {
+    root.append(el("h2", "export-title", doc.title || "剧本"));
+    if (doc.description) root.append(el("p", "export-desc", doc.description));
+  }
+
+  if (prefs.analysis) {
+    const panel = snapshot.analysisPanel;
+    if (panel && !panel.hidden) {
+      const clone = panel.cloneNode(true);
+      clone.removeAttribute("id");
+      clone.hidden = false;
+      clone.classList.add("export-analysis");
+      for (const btn of clone.querySelectorAll("button")) btn.remove();
+      for (const live of clone.querySelectorAll("[aria-live]")) live.removeAttribute("aria-live");
+      root.append(clone);
+    }
+  }
+
+  const reader = snapshot.reader;
+  if (reader) {
+    const clone = reader.cloneNode(true);
+    clone.removeAttribute("id");
+    clone.classList.add("export-reader");
+    for (const toggle of clone.querySelectorAll(".ann-toggle")) toggle.remove();
+    for (const bar of clone.querySelectorAll(".ann-bar")) {
+      bar.classList.remove("pinned");
+      bar.style.display = "";
+    }
+    // 跨域图会污染 canvas 导致 toDataURL 失败;只保留同源图
+    for (const img of clone.querySelectorAll("img")) {
+      img.loading = "eager";
+      try {
+        const url = new URL(img.getAttribute("src") || "", location.href);
+        if (url.origin !== location.origin) {
+          const ph = el("div", "export-img-ph", "[图片]");
+          img.replaceWith(ph);
+        }
+      } catch {
+        img.remove();
+      }
+    }
+    // content-visibility 会让截图丢内容
+    for (const block of clone.querySelectorAll(".line-block, .para")) {
+      block.style.contentVisibility = "visible";
+    }
+    root.append(clone);
+  }
+
+  return root;
+}
+
+function mountExportRoot(root) {
+  const host = el("div", "pia-export-host");
+  host.setAttribute("aria-hidden", "true");
+  host.append(root);
+  document.body.append(host);
+  return host;
+}
+
+async function waitForPaint(root) {
+  // Lazy images may not have loaded in the reader. Fix their dimensions before
+  // measuring page boundaries, and do not let a failed image hold up an export.
+  await Promise.all([...root.querySelectorAll("img")].map(async (img) => {
+    let timer;
+    try {
+      await Promise.race([
+        img.decode(),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Image timeout")), 8_000); }),
+      ]);
+    } catch {
+      img.replaceWith(el("div", "export-img-ph", "[图片加载失败]"));
+    } finally {
+      clearTimeout(timer);
+    }
+  }));
+  if (document.fonts?.ready) {
+    try {
+      await document.fonts.ready;
+    } catch {
+      /* ignore */
+    }
+  }
+  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  // 给 woff2 分片一点落地时间
+  await new Promise((r) => setTimeout(r, 80));
+}
+
+/* ── 图片 PDF 下载 ── */
+
+async function loadPdfLibs() {
+  // jspdf.browser.js 为 esbuild 自包含包(无 @babel/runtime 等裸导入);html2canvas 本身是纯 ESM。
+  // 动态 import 带 ?v= 防浏览器把历史 404 缓存成失败的 module graph。
+  const [{ jsPDF }, html2canvasMod] = await Promise.all([
+    import("./vendor/jspdf.browser.js?v=1"),
+    import("./vendor/html2canvas.esm.js?v=1"),
+  ]);
+  const html2canvas = html2canvasMod.default || html2canvasMod;
+  if (typeof jsPDF !== "function" || typeof html2canvas !== "function") {
+    throw new Error("PDF 组件加载失败");
+  }
+  return { jsPDF, html2canvas };
+}
+
+function pickScale(prefs, totalHeightPx) {
+  const mobile = prefs.layout === "mobile" || window.innerWidth < 700;
+  if (mobile) return totalHeightPx > 12000 ? 1.25 : 1.5;
+  if (totalHeightPx > 20000) return 1.5;
+  return 2;
+}
+
+function canvasToJpeg(canvas, quality = 0.88) {
+  return canvas.toDataURL("image/jpeg", quality);
+}
+
+/** 从整幅 canvas 切一页(源坐标为未乘 devicePixelRatio 的 CSS 像素 * scale) */
+function sliceCanvas(source, sx, sy, sw, sh) {
+  const out = document.createElement("canvas");
+  out.width = Math.max(1, Math.floor(sw));
+  out.height = Math.max(1, Math.floor(sh));
+  const ctx = out.getContext("2d");
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, out.width, out.height);
+  ctx.drawImage(source, sx, sy, sw, sh, 0, 0, out.width, out.height);
+  return out;
+}
+
+function measurePageBands(root) {
+  const rootTop = root.getBoundingClientRect().top;
+  const band = (rect, inset = 0) => ({ top: rect.top - rootTop - inset, bottom: rect.bottom - rootTop + inset });
+  const blocks = [...root.querySelectorAll(
+    ".export-cover, .export-title, .export-desc, .line-block, .para, .ann-bar, .char-card, .ai-metrics, .ai-comment, .ai-verdict, .pc-role",
+  )].map((node) => band(node.getBoundingClientRect()));
+  const lines = [];
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const range = document.createRange();
+  while (walker.nextNode()) {
+    if (!walker.currentNode.textContent.trim()) continue;
+    range.selectNodeContents(walker.currentNode);
+    for (const rect of range.getClientRects()) {
+      if (rect.width > 0 && rect.height > 0) lines.push(band(rect, 1));
+    }
+  }
+  for (const img of root.querySelectorAll("img")) lines.push(band(img.getBoundingClientRect(), 1));
+  return { blocks, lines };
+}
+
+async function runImageDownload(snapshot, prefs) {
+  if (exportBusy) return;
+  exportBusy = true;
+  let host = null;
+  try {
+    showExportProgress("准备导出…");
+    const root = buildExportRoot(snapshot, prefs);
+    host = mountExportRoot(root);
+    const { jsPDF, html2canvas } = await loadPdfLibs();
+
+    const page = pageSpec(prefs.layout);
+    const contentHeightMm = page.heightMm - page.marginY * 2;
+    for (const img of root.querySelectorAll("img")) img.style.maxHeight = `${contentHeightMm - 1}mm`;
+    await waitForPaint(root);
+    const contentWidthPx = Math.max(1, root.scrollWidth);
+    const totalHeightPx = Math.max(1, root.scrollHeight);
+    const scale = pickScale(prefs, totalHeightPx);
+    const contentWidthMm = page.widthMm - page.marginX * 2;
+    const pxPerMm = contentWidthPx / contentWidthMm;
+    const pageContentHpx = Math.max(1, Math.floor(contentHeightMm * pxPerMm));
+    const pages = paginateContent(totalHeightPx, pageContentHpx, measurePageBands(root));
+    const totalPages = pages.length;
+
+    const pdf = new jsPDF({
+      unit: "mm",
+      format: page.format,
+      compress: true,
+      hotfixes: ["px_scaling"],
+    });
+    const imgW = contentWidthMm;
+
+    const h2cOpts = {
+      scale,
+      backgroundColor: "#ffffff",
+      useCORS: true,
+      allowTaint: false,
+      logging: false,
+      imageTimeout: 8_000,
+      onclone: (clonedDoc) => {
+        const clonedRoot = clonedDoc.querySelector(".pia-export-root");
+        if (!clonedRoot) return;
+        for (const block of clonedRoot.querySelectorAll(".line-block, .para, img")) {
+          block.style.contentVisibility = "visible";
+        }
+      },
+    };
+
+    // 浏览器 canvas 边长上限约 16k~32k;整幅可渲则一次截图再切片(分页更稳),否则逐页渲。
+    const maxEdge = 8192;
+    const canOneShot =
+      contentWidthPx * scale <= maxEdge && totalHeightPx * scale <= maxEdge;
+
+    if (canOneShot) {
+      showExportProgress("正在渲染整本…");
+      const full = await html2canvas(root, {
+        ...h2cOpts,
+        width: contentWidthPx,
+        height: totalHeightPx,
+        windowWidth: contentWidthPx,
+        windowHeight: totalHeightPx,
+      });
+      for (let pageIndex = 0; pageIndex < totalPages; pageIndex++) {
+        showExportProgress(`正在生成 PDF… ${pageIndex + 1}/${totalPages} 页`);
+        const { y, height: sliceH } = pages[pageIndex];
+        const slice = sliceCanvas(
+          full,
+          0,
+          y * scale,
+          contentWidthPx * scale,
+          sliceH * scale,
+        );
+        const imgH = (sliceH / contentWidthPx) * imgW;
+        const data = canvasToJpeg(slice);
+        if (pageIndex > 0) pdf.addPage(page.format);
+        pdf.addImage(data, "JPEG", page.marginX, page.marginY, imgW, imgH, undefined, "FAST");
+        slice.width = 0;
+        slice.height = 0;
+        await new Promise((r) => setTimeout(r, 0));
+      }
+      full.width = 0;
+      full.height = 0;
+    } else {
+      for (let pageIndex = 0; pageIndex < totalPages; pageIndex++) {
+        showExportProgress(`正在生成 PDF… ${pageIndex + 1}/${totalPages} 页`);
+        const { y, height: sliceH } = pages[pageIndex];
+        const canvas = await html2canvas(root, {
+          ...h2cOpts,
+          x: 0,
+          y,
+          width: contentWidthPx,
+          height: sliceH,
+          windowWidth: contentWidthPx,
+          windowHeight: sliceH,
+          scrollX: 0,
+          scrollY: -y,
+        });
+        const imgH = (sliceH / contentWidthPx) * imgW;
+        const data = canvasToJpeg(canvas);
+        if (pageIndex > 0) pdf.addPage(page.format);
+        pdf.addImage(data, "JPEG", page.marginX, page.marginY, imgW, imgH, undefined, "FAST");
+        canvas.width = 0;
+        canvas.height = 0;
+        await new Promise((r) => setTimeout(r, 0));
+      }
+    }
+
+    const filename = `${sanitizeFilename(snapshot.doc.title)}.pdf`;
+    pdf.save(filename);
+    showExportProgress("已开始下载");
+    setTimeout(hideExportProgress, 1200);
+  } catch (err) {
+    console.error("[export-pdf]", err);
+    hideExportProgress();
+    const msg = err instanceof Error ? err.message : String(err);
+    const usePrint = confirm(`导出 PDF 失败:${msg}\n\n是否改用系统打印(可选「另存为 PDF」)?`);
+    if (usePrint) await runSystemPrint(snapshot, prefs);
+  } finally {
+    if (host) host.remove();
+    exportBusy = false;
+  }
+}
+
+/* ── 系统打印兜底(真文字) ── */
+
+async function runSystemPrint(snapshot, prefs) {
+  exportBusy = true;
+  const root = snapshot.main.cloneNode(true);
+  for (const img of root.querySelectorAll("img")) img.loading = "eager";
+  for (const block of root.querySelectorAll(".line-block, .para")) block.style.contentVisibility = "visible";
+  const added = [];
+  for (const [enabled, name] of [
+    [prefs.layout === "mobile", "print-layout-mobile"],
+    [prefs.color === "mono", "print-mono"],
+    [prefs.cover, "print-has-cover"],
+    [prefs.analysis, "print-with-analysis"],
+    [prefs.highlightMine, "print-mine"],
+    [!prefs.performance, "print-no-perf"],
+    [!prefs.scene, "print-no-scene"],
+    [!prefs.subtext, "print-no-sub"],
+  ]) {
+    if (enabled && !document.body.classList.contains(name)) {
+      document.body.classList.add(name);
+      added.push(name);
+    }
+  }
+  if (prefs.cover) {
+    const cover = buildCover(snapshot.doc);
+    cover.classList.add("print-only");
+    root.prepend(cover);
+  }
+  const host = mountExportRoot(root);
+  host.id = "pia-print-host";
+  const pageStyle = el("style");
+  pageStyle.id = "pia-print-page";
+  pageStyle.textContent = (prefs.layout === "mobile"
+      ? "@page { size: 96mm 170mm; margin: 6mm 7mm; }"
+      : "@page { size: A4 portrait; margin: 11mm 15mm; }") + `
+    @media print {
+      body > :not(#pia-print-host) { display: none !important; }
+      #pia-print-host { display: block !important; position: static; width: auto; z-index: auto; }
+    }`;
+  document.head.appendChild(pageStyle);
+  const prevTitle = document.title;
+  const printTitle = snapshot.doc.title || "剧本";
+  let finish;
+  const finished = new Promise((resolve) => { finish = resolve; });
+  let fallbackTimer;
+  let done = false;
+  const cleanup = () => {
+    if (done) return;
+    done = true;
+    added.forEach((name) => document.body.classList.remove(name));
+    pageStyle.remove();
+    host.remove();
+    if (document.title === printTitle) document.title = prevTitle;
+    window.removeEventListener("afterprint", cleanup);
+    if (mql) mql.removeEventListener?.("change", onPrintMedia);
+    clearTimeout(fallbackTimer);
+    exportBusy = false;
+    finish();
+  };
+  const mql = typeof window.matchMedia === "function" ? window.matchMedia("print") : null;
+  const onPrintMedia = (e) => {
+    if (e && e.matches === false) cleanup();
+  };
+  try {
+    await waitForPaint(root);
+    document.title = printTitle;
+    window.addEventListener("afterprint", cleanup);
+    mql?.addEventListener?.("change", onPrintMedia);
+    fallbackTimer = setTimeout(cleanup, 60_000);
+    window.print();
+    if (mql && mql.matches === false) setTimeout(cleanup, 0);
+    await finished;
+  } catch (error) {
+    console.error("[system-print]", error);
+    cleanup();
+    showExportProgress("系统打印失败,请重试");
+    setTimeout(hideExportProgress, 3000);
+  }
 }

@@ -9,10 +9,12 @@
  * - 点击即显示右上角状态角标,失败信息直接显示服务端返回。
  */
 export function bookmarkletHref(token) {
+  if (!/^pia-b-[a-f0-9]+$/.test(token)) return "#";
   const endpoint = `${location.origin}/api/import`;
   const code = `(()=>{
+var H=location.hostname;
+if(H!=="aipiaxi.com"&&H!=="www.aipiaxi.com"){alert("请在爱Pia戏剧本页(aipiaxi.com)使用此书签");return;}
 var E=${JSON.stringify(endpoint)},T=${JSON.stringify(token)};
-if(!/aipiaxi\\.com$/.test(location.hostname)){alert("请在爱Pia戏剧本页(aipiaxi.com)使用此书签");return;}
 var b=document.getElementById("__pia_imp");if(b)b.remove();
 b=document.createElement("div");b.id="__pia_imp";
 b.style.cssText="position:fixed;top:12px;right:12px;z-index:2147483647;background:#b85c38;color:#fff;padding:8px 14px;border-radius:8px;font:14px/1.4 sans-serif;box-shadow:0 2px 10px rgba(0,0,0,.3);max-width:80vw";

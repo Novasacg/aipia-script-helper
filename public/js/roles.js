@@ -1,19 +1,18 @@
-const PALETTE = [
-  "#b06a52", "#5a7e9c", "#4f8068", "#8e6188", "#a8854c",
-  "#5b8389", "#7d6fa6", "#8a7350", "#6f8550", "#9c6f82",
-];
+// Theme and print palettes are defined together in app.css.
+export const roleColor = (colorIndex) => `var(--role-${((colorIndex % 10) + 10) % 10})`;
 
-export const roleColor = (colorIndex) => PALETTE[colorIndex % PALETTE.length];
-
-/** 渲染角色 chips;点击切换"我的角色"(可多选) */
+/** 渲染角色 chips;点击或按 Enter/Space 切换"我的角色"(可多选) */
 export function renderRoleChips(container, roles, myRoles, onToggle) {
   container.textContent = "";
   for (const role of roles) {
-    const chip = document.createElement("span");
+    const chip = document.createElement("button");
+    chip.type = "button";
     chip.className = "role-chip" + (myRoles.includes(role.name) ? " mine" : "");
     chip.style.color = roleColor(role.colorIndex);
-    chip.style.background = roleColor(role.colorIndex) + "1a";
+    // 只设底色:简写 background 会把 CSS 里的 background-clip(触屏收窄胶囊视觉)重置掉
+    chip.style.backgroundColor = `color-mix(in srgb, ${roleColor(role.colorIndex)} 10%, var(--surface))`;
     chip.textContent = `${role.name} (${role.lineCount})`;
+    chip.setAttribute("aria-pressed", String(myRoles.includes(role.name)));
     chip.onclick = () => onToggle(role.name);
     container.appendChild(chip);
   }

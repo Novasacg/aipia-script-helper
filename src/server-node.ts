@@ -1,26 +1,45 @@
-import { mkdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { serve } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { createApp } from "./app.ts";
 import { activeLlmKey, loadConfig } from "./config.ts";
+import { nodeRichFileTextExtractor } from "./node/file-extract.ts";
 import { FsStore } from "./storage/fs-store.ts";
 
 const config = loadConfig(process.env);
-mkdirSync(config.codexWorkingDirectory, { recursive: true });
 const fontAssetBase = (process.env.FONT_ASSET_BASE ?? "").replace(/\/+$/, "");
 const notoSerifScCss = readFileSync(new URL("../public/css/fonts-noto-serif-sc.css", import.meta.url), "utf8");
 const fontAssetsCss = fontAssetBase
   ? notoSerifScCss.replaceAll("url(/fonts/", `url(${fontAssetBase}/fonts/`)
   : notoSerifScCss;
 
-const app = createApp({ store: new FsStore(config.dataDir), config });
+const app = createApp({
+  store: new FsStore(config.dataDir),
+  config,
+  richFileTextExtractor: nodeRichFileTextExtractor,
+});
 // 静态资源放在 API 路由之后注册,/api/* 不会落到这里。
 // HTML 永远 no-store(防旧页面);字体文件名/字体 CSS 带版本或内容稳定,允许长期缓存。
 // 其他 js/css 暂保留短缓存 5 分钟,避免忘记 bump ?v 时旧前端卡太久。
+// CSP:script 只允许本源 + 两页内联主题防闪 IIFE(sha256 hash);style 放行 inline(admin.html 有内联样式);
+// img 放行 https(aipiaxi CDN 图片)+ data;frame-ancestors none 防点击劫持。
+const THEME_IIFE_HASH = "fzDgezceHGUTWTwB8yVXX6BZEzSicKAPB9w9hU5DB3I=";
+const CSP = [
+  "default-src 'self'",
+  `script-src 'self' 'sha256-${THEME_IIFE_HASH}'`,
+  "style-src 'self' 'unsafe-inline'",
+  "font-src 'self'",
+  "img-src 'self' data: https:",
+  "connect-src 'self'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "frame-ancestors 'none'",
+].join("; ");
 app.use("*", async (c, next) => {
   await next();
   const path = c.req.path;
   if (path.startsWith("/api/")) return;
+  c.header("content-security-policy", CSP);
   if (path.startsWith("/fonts/") || path.startsWith("/css/fonts-")) {
     c.header("cache-control", "public, max-age=31536000, immutable");
   } else if (/^\/(js|css)\//.test(path)) c.header("cache-control", "public, max-age=300");

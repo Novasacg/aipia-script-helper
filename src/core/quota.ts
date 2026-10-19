@@ -1,5 +1,7 @@
 import type { KVStore } from "../storage/types.ts";
 import { getJson, putJson } from "../storage/types.ts";
+import { ScopedSerialLock } from "./serial-lock.ts";
+import { AccountUnavailableError, withAccountWrite } from "./account-lifecycle.ts";
 
 interface QuotaRecord {
   used: number;
@@ -13,46 +15,71 @@ export const todayStr = () => new Date().toISOString().slice(0, 10);
 const quotaKey = (userSlug: string, kind: QuotaKind, date: string) =>
   `quota:${userSlug}:${kind}:${date}`;
 
+/** KVStore 无事务/CAS；单进程内按 store+配额键串行读改写。 */
+const quotaLocks = new ScopedSerialLock<KVStore, string>();
+
 export interface QuotaResult {
   ok: boolean;
+  /** 本次调用是否真实写入了一次配额；只有 true 才能在失败时退款。 */
+  charged: boolean;
   used: number;
   limit: number;
+  /** 实际扣减/查询所用的日期键;退款必须带回同一天,避免跨 UTC 日界退到次日。 */
+  day: string;
 }
 
 export async function getUsedToday(
   store: KVStore,
   userSlug: string,
   kind: QuotaKind,
+  day: string = todayStr(),
 ): Promise<number> {
-  const record = await getJson<QuotaRecord>(store, quotaKey(userSlug, kind, todayStr()));
+  const record = await getJson<QuotaRecord>(store, quotaKey(userSlug, kind, day));
   return record?.used ?? 0;
 }
 
-/** 按"用户×种类×天"计;limit<=0 表示不限。文件存储非原子,小圈子规模可接受。 */
+/** 按"用户×种类×天"计;limit<=0 表示不限。 */
 export async function consumeQuota(
   store: KVStore,
   userSlug: string,
   kind: QuotaKind,
   limit: number,
 ): Promise<QuotaResult> {
-  if (limit <= 0) return { ok: true, used: 0, limit: 0 };
-  const key = quotaKey(userSlug, kind, todayStr());
-  const record = (await getJson<QuotaRecord>(store, key)) ?? { used: 0 };
-  if (record.used >= limit) return { ok: false, used: record.used, limit };
-  record.used += 1;
-  await putJson(store, key, record);
-  return { ok: true, used: record.used, limit };
+  const day = todayStr();
+  if (limit <= 0) return { ok: true, charged: false, used: 0, limit: 0, day };
+  const key = quotaKey(userSlug, kind, day);
+  return withAccountWrite(store, userSlug, () =>
+    quotaLocks.run(store, key, async () => {
+      const record = (await getJson<QuotaRecord>(store, key)) ?? { used: 0 };
+      if (record.used >= limit) return { ok: false, charged: false, used: record.used, limit, day };
+      record.used += 1;
+      await putJson(store, key, record);
+      return { ok: true, charged: true, used: record.used, limit, day };
+    })
+  );
 }
 
-/** 任务失败时退还当日配额 */
+/**
+ * 任务失败时退还配额。
+ * @param day 必须与 consumeQuota 返回的 day 一致;缺省才回落 todayStr()。
+ */
 export async function refundQuota(
   store: KVStore,
   userSlug: string,
   kind: QuotaKind,
+  day: string = todayStr(),
 ): Promise<void> {
-  const key = quotaKey(userSlug, kind, todayStr());
-  const record = await getJson<QuotaRecord>(store, key);
-  if (!record) return;
-  record.used = Math.max(0, record.used - 1);
-  await putJson(store, key, record);
+  const key = quotaKey(userSlug, kind, day);
+  try {
+    await withAccountWrite(store, userSlug, () =>
+      quotaLocks.run(store, key, async () => {
+        const record = await getJson<QuotaRecord>(store, key);
+        if (!record) return;
+        record.used = Math.max(0, record.used - 1);
+        await putJson(store, key, record);
+      })
+    );
+  } catch (error) {
+    if (!(error instanceof AccountUnavailableError)) throw error;
+  }
 }

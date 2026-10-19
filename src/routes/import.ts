@@ -1,11 +1,13 @@
 import { Hono } from "hono";
 import { cors } from "hono/cors";
-import type { AppDeps } from "../app.ts";
-import { clientIp, logEvent } from "../core/audit.ts";
+import type { AppDeps } from "../http/context.ts";
+import { logEvent } from "../core/audit.ts";
+import { clientIp } from "../http/audit.ts";
 import { extractArticleId } from "../core/fetcher.ts";
 import { addToLibrary } from "../core/library.ts";
+import { getSettings, isBookmarkletImportOn } from "../core/settings.ts";
 import { ArticleNotFoundError, ingestPage } from "../core/script-service.ts";
-import { authenticate } from "../core/users.ts";
+import { authenticateBookmarklet } from "../core/users.ts";
 
 const ALLOWED_ORIGINS = new Set(["https://www.aipiaxi.com", "https://aipiaxi.com"]);
 // 整页 HTML(含 SPA 框架)体积可观,长剧本 + 中文 UTF-8 易超旧的 5MB;放宽到 40MB(纯文本,内存可承受)
@@ -33,6 +35,17 @@ export function importRoutes(deps: AppDeps): Hono {
     const contentLength = Number(c.req.header("content-length") ?? 0);
     const log = (msg: string) => console.log(`[import] origin=${origin} len=${contentLength} ${msg}`);
 
+    if (!ALLOWED_ORIGINS.has(origin)) {
+      log("REJECT 403 origin 不在允许列表");
+      return c.json({ error: "仅允许从爱Pia戏官网导入" }, 403);
+    }
+
+    const settings = await getSettings(store);
+    if (!isBookmarkletImportOn(settings)) {
+      log("REJECT 403 书签导入已关闭");
+      return c.json({ error: "书签导入已关闭,请使用本号查找或文件导入" }, 403);
+    }
+
     if (contentLength > MAX_HTML_BYTES + 64 * 1024) {
       log("REJECT 413 content-length 超限");
       return c.json({ error: "页面过大,无法导入" }, 413);
@@ -46,21 +59,28 @@ export function importRoutes(deps: AppDeps): Hono {
       log(`REJECT 413 html.length=${body.html.length}`);
       return c.json({ error: "页面过大,无法导入" }, 413);
     }
-    const identity = await authenticate(store, config, String(body.token ?? ""));
+    const identity = await authenticateBookmarklet(store, config, String(body.token ?? ""));
     if (!identity) {
       log(`REJECT 401 token=${body.token ? "有但无效" : "缺失"}`);
-      return c.json({ error: "口令不正确或已被停用" }, 401);
+      return c.json({ error: "书签凭据已失效,请登录 piaxi.fun 后重新拖取书签" }, 401);
     }
-    const id = extractArticleId(String(body.url ?? ""));
+    const sourceUrl = String(body.url ?? "");
+    let sourceOrigin = "";
+    try {
+      sourceOrigin = new URL(sourceUrl).origin;
+    } catch {
+      // 下方统一返回来源错误。
+    }
+    const id = ALLOWED_ORIGINS.has(sourceOrigin) ? extractArticleId(sourceUrl) : null;
     if (!id) {
-      log(`REJECT 400 url=${body.url}`);
+      log(`REJECT 400 url=${sourceUrl}`);
       return c.json({ error: "仅支持 aipiaxi 剧本页(article-detail)" }, 400);
     }
 
     try {
       const doc = await ingestPage(store, {
         id,
-        url: String(body.url),
+        url: sourceUrl,
         fullHtml: body.html,
         source: "bookmarklet",
       });
