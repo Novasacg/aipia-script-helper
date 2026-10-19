@@ -6,7 +6,7 @@
 # 凭据(不写进仓库):
 #   PIA_SSH_PASS   服务器 root 密码；未设置时从 gitignored 的 CLAUDE.md 读取，绝不打印。
 #   PIA_SSH_HOST   默认 192.0.2.1;PIA_SSH_PORT 默认 22;PIA_SSH_USER 默认 root。
-# 冒烟检查在服务器上用 /opt/pia/.env 的 ACCESS_TOKEN(共享身份)调用 /api/me 与打开一个剧本，令牌不离开服务器。
+# 冒烟检查:health、首页/后台 CSP、HTTPS 首页、未登录 /api/me 返回 401,并用新代码只读加载一部剧本。
 # 绝不触碰 /opt/pia/.data(只读)。
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -71,10 +71,21 @@ fail() { echo "冒烟失败:$1"; exit 1; }
 curl -sf -o /dev/null "http://127.0.0.1:$P/api/health" || fail health
 curl -sfI "http://127.0.0.1:$P/" | grep -qi '^content-security-policy:' || fail "首页/CSP"
 curl -sfI "http://127.0.0.1:$P/admin.html" | grep -qi '^content-security-policy:' || fail "admin CSP"
-T=$(sed -n 's/^ACCESS_TOKEN=//p' .env | tr -d "\"'")
-code=$(curl -s -o /dev/null -w '%{http_code}' -H "authorization: Bearer $T" "http://127.0.0.1:$P/api/me"); [ "$code" = 200 ] || fail "/api/me $code"
+# 未登录访问 /api/me 应返回 401 JSON(路由与鉴权中间件正常)
+curl -s "http://127.0.0.1:$P/api/me" | grep -q '"error"' || fail "/api/me 未返回 JSON"
+code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$P/api/me"); [ "$code" = 401 ] || fail "/api/me 未登录应 401,实际 $code"
+code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$P/js/main.js"); [ "$code" = 200 ] || fail "main.js $code"
+# 打开剧本：服务器上没有可用于冒烟的登录令牌，用新代码以只读存储加载一部剧本(写入即报错)
 [ -n "$SID" ] || SID=$(ls .data/script | grep -v '^\._' | head -1 | sed 's/\.json$//')
-code=$(curl -s -o /dev/null -w '%{http_code}' -H "authorization: Bearer $T" "http://127.0.0.1:$P/api/scripts/$SID"); [ "$code" = 200 ] || fail "打开剧本 $SID: $code"
+sudo -u ubuntu SID="$SID" node --input-type=module -e '
+const { FsStore } = await import("/opt/pia/src/storage/fs-store.ts");
+const { loadScript } = await import("/opt/pia/src/core/script-loader.ts");
+const fs = new FsStore("/opt/pia/.data");
+const ro = { get: (k) => fs.get(k), list: (p) => fs.list(p), put: () => { throw new Error("只读冒烟不应写入"); }, delete: () => { throw new Error("只读冒烟不应删除"); } };
+const doc = await loadScript(ro, process.env.SID);
+if (!doc || !doc.paragraphs?.length) { console.error("剧本加载失败"); process.exit(1); }
+console.log("剧本", doc.id, "段落", doc.paragraphs.length);
+' || fail "打开剧本 $SID"
 code=$(curl -s -o /dev/null -w '%{http_code}' --resolve piaxi.fun:443:127.0.0.1 https://piaxi.fun/); [ "$code" = 200 ] || fail "HTTPS 首页 $code"
 systemctl is-active --quiet pia || fail "服务未运行"
 echo "冒烟通过(剧本 $SID)"
