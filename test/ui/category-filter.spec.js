@@ -155,6 +155,34 @@ test("on phones the filter collapses behind a 筛选 toggle with a count badge",
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
 });
 
+test.describe("touch phones", () => {
+  test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+  test("tapping the 筛选 toggle leaves no thick halo: hit-area border stays transparent, no outline", async ({ page }) => {
+    await mock(page);
+    await page.goto("/?era=ancient");
+    const toggle = page.locator("#btn-filter");
+    const look = () => toggle.evaluate((e) => {
+      const c = getComputedStyle(e);
+      return { clip: c.backgroundClip, border: c.borderTopColor, borderW: c.borderTopWidth, outline: c.outlineStyle, shadow: c.boxShadow, tap: c.getPropertyValue("-webkit-tap-highlight-color") };
+    });
+    const idle = await look();
+    expect(idle.borderW).toBe("6px"); // 透明大边框只是点击区
+    expect(idle.border).toBe("rgba(0, 0, 0, 0)");
+    expect(idle.tap).toBe("rgba(0, 0, 0, 0)");
+    await toggle.tap();
+    await expect(toggle).toHaveAttribute("aria-expanded", "true");
+    const open = await look();
+    expect(open.border).toBe("rgba(0, 0, 0, 0)");
+    expect(open.clip).toBe("padding-box"); // 底色不铺进透明点击区
+    expect(open.outline).toBe("none");
+    expect(open.shadow).toMatch(/inset$|^inset| 0px 0px 0px 1px/); // 最多一圈 1px 细线
+    expect(open.shadow).not.toMatch(/ [2-9]px inset| \d{2}px/);
+    await toggle.tap();
+    await expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect((await look()).border).toBe("rgba(0, 0, 0, 0)");
+  });
+});
+
 test("readers suggest tag fixes from the reader menu; genres cap at three", async ({ page }) => {
   const state = await mock(page);
   await page.goto("/#203");

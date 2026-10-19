@@ -259,6 +259,8 @@ html[data-view="reader"] #library { display: none; }
 }
 .chip-btn:hover, .chip-btn[aria-expanded="true"] { filter: none; background: var(--surface); color: var(--ink); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
 .chip-btn[hidden] { display: none; }
+.chip-btn { -webkit-tap-highlight-color: transparent; }
+.chip-btn:focus:not(:focus-visible) { outline: none; }
 .chip-btn .ui-icon { width: 15px; height: 15px; }
 .bookmarklet-box {
   margin: 12px 0 0; padding: 12px 14px; border: 1px dashed var(--line); border-radius: 12px; background: var(--surface-2);
@@ -344,29 +346,18 @@ html[data-view="reader"] #library { display: none; }
 .facet-row { display: flex; align-items: flex-start; gap: 10px; }
 .facet-label { flex: none; width: 2.6em; padding-top: 5px; font-size: 12px; font-weight: 600; color: var(--muted); }
 .facet-chips { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
-/* 筛选项:朴素的文字按钮。选中只加一圈细边框 + 正文色，不填色、不加粗、不做动画 */
 .facet-chip {
-  display: inline-flex; align-items: center; gap: 4px; height: 28px; padding: 0 9px;
-  border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--ink-soft);
-  font-size: 12.5px; font-weight: 400; cursor: pointer; transition: none;
+  display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 10px;
+  border: 1px solid var(--line); border-radius: 999px; background: transparent; color: var(--ink-soft);
+  font-size: 12.5px; font-weight: 400; cursor: pointer;
 }
-.facet-chip:hover { filter: none; background: var(--surface-2); color: var(--ink); }
-.facet-chip:active { transform: none; }
+.facet-chip:hover { background: var(--surface); color: var(--ink); }
 .facet-chip .facet-n { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
-.facet-chip[aria-pressed="true"] {
-  border-color: color-mix(in srgb, var(--ink) 55%, transparent); background: var(--surface); color: var(--ink);
-}
-.facet-chip[aria-pressed="true"] .facet-n { color: var(--ink-soft); }
+.facet-chip[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-ink); border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); font-weight: 600; }
+.facet-chip[aria-pressed="true"] .facet-n { color: var(--accent-ink); }
 .facet-chip[aria-disabled="true"] { opacity: 0.45; cursor: default; }
-.facet-chip[aria-disabled="true"]:hover { background: transparent; color: var(--ink-soft); }
 .facet-chip:focus-visible, .facet-clear:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-.facet-clear {
-  align-self: flex-start; margin-left: calc(2.6em + 10px); padding: 2px 0; border: 0; background: none;
-  color: var(--ink-soft); font-size: 12.5px; font-weight: 400; text-decoration: underline; text-underline-offset: 2px;
-  cursor: pointer; transition: none;
-}
-.facet-clear:hover { filter: none; color: var(--ink); }
-.facet-clear:active { transform: none; }
+.facet-clear { align-self: flex-start; margin-left: calc(2.6em + 10px); padding: 2px 0; border: 0; background: none; color: var(--accent-ink); font-size: 12.5px; text-decoration: underline; cursor: pointer; }
 /* 标签编辑弹窗 */
 .tag-field { margin: 0 0 12px; padding: 0; border: 0; }
 .tag-field legend { margin-bottom: 6px; padding: 0; font-size: 13px; font-weight: 600; color: var(--ink); }
@@ -1012,6 +1003,10 @@ body:not(.analysis-open) #analysis-panel { display: none; }
   .switch-row { align-items: center; }
   .switch-row input { margin: 0; }
   .chip-btn { height: 44px; border: 6px solid transparent; background-clip: padding-box; box-shadow: inset 0 0 0 1px var(--line); padding: 0 10px; }
+  /* 6px 透明边框只是加大点击区:悬停/展开时不能给它上色，否则 iOS 点完会留一圈粗光环 */
+  .chip-btn:hover, .chip-btn[aria-expanded="true"] { border-color: transparent; background: transparent; background-clip: padding-box; }
+  .chip-btn[aria-expanded="true"] { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink) 30%, var(--line)); }
+  .chip-btn:focus-visible { outline-offset: -5px; }
   #script-list li .del { width: 44px; height: 44px; }
   .role-chip { min-height: 44px; border: 7px solid transparent; background-clip: padding-box; padding: 0 11px; }
   .role-chip.mine { border-color: transparent; box-shadow: inset 0 0 0 1.5px currentColor; }
