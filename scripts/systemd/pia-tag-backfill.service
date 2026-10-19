@@ -1,0 +1,19 @@
+[Unit]
+Description=爱Pia戏 每日分类标签回填(只处理新增或过期的标签)
+After=network-online.target pia.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/pia
+# 零成本预检:全部最新时直接退出不调模型;每次最多生成 30 本 / 15 万 token,连续失败 5 本即中止。
+# oneshot 且不设 Restart=,失败不会自动重跑，只等第二天的定时。
+ExecStart=/usr/bin/node --env-file=.env src/cli/backfill-tags.ts --generate --max-generate=30 --max-tokens=150000 --max-failures=5 --concurrency=2
+TimeoutStartSec=30min
+Nice=10
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=pia-tag-backfill
+NoNewPrivileges=true

@@ -1,0 +1,11 @@
+[Unit]
+Description=每天 04:00(北京时间)运行分类标签回填
+
+[Timer]
+OnCalendar=*-*-* 04:00:00 Asia/Shanghai
+RandomizedDelaySec=5min
+Persistent=true
+Unit=pia-tag-backfill.service
+
+[Install]
+WantedBy=timers.target
