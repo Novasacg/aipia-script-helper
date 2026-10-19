@@ -19,6 +19,8 @@ function maybeUnauthorized(path, error) {
   if (error.status !== 401 && error.status !== 403) return;
   // 登录本身失败不算会话过期
   if (path === "/api/login") return;
+  // 本地没有令牌(新访客)被拒只是"未登录",不是会话过期,不弹"登录已失效"
+  if (!getToken()) return;
   onUnauthorized?.(error);
 }
 

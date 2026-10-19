@@ -1,11 +1,11 @@
-import { HttpError, annotateSSE, api, setUnauthorizedHandler, uploadFileSSE, watchAnnotationSSE } from "./api.js?v=9";
+import { HttpError, annotateSSE, api, setUnauthorizedHandler, uploadFileSSE, watchAnnotationSSE } from "./api.js?v=10";
 import { applyAnnotations, initAnnotationControls, syncAnnotationToggles } from "./annotations.js?v=8";
 import { bookmarkletHref } from "./bookmarklet.js?v=2";
 import { applyMyRoles, renderScript } from "./reader.js?v=12";
 import { createRequestScope } from "./request-scope.js?v=1";
 import { renderRoleChips, roleColor } from "./roles.js?v=4";
 import {
-  forgetRecent, getAnalysisOpen, getMyRoles, getReadPos, getRecent,
+  forgetRecent, getAnalysisOpen, getMyRoles, getReadPos, getRecent, getToken,
   setAnalysisOpen, setMyRoles, setReadPos, setToken, touchRecent,
 } from "./settings.js?v=2";
 import { initThemeSegments } from "./theme.js?v=3";
@@ -1591,11 +1591,20 @@ function unlock(me) {
 async function tryRestore() {
   const err = $("login-error");
   err.textContent = "";
+  // 新访客没有令牌:直接显示登录表单,不请求 /api/me,也不提示"登录已失效"
+  if (!getToken()) {
+    showLoginGate({ focus: true });
+    return;
+  }
   let me;
   try {
     me = await api.me();
   } catch (e) {
     if (e instanceof TypeError) err.textContent = "无法连接服务器,请确认服务已启动";
+    // 401/403 已由 handleUnauthorized 提示"登录已失效";其余(如 500)是服务端问题,不是会话问题
+    else if (!(e instanceof HttpError && (e.status === 401 || e.status === 403))) {
+      err.textContent = "服务暂时不可用,请稍后再试";
+    }
     showLoginGate({ focus: true });
     return;
   }

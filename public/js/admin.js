@@ -124,7 +124,8 @@ async function req(path, opts = {}) {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const error = new HttpError(res.status, data.error || `HTTP ${res.status}`);
-    if (path !== "/api/login" && isAdminAuthError(error)) enterAdminAuthRequired();
+    // 没带令牌被拒只是"未登录",回登录门但不提示"会话已失效"
+    if (path !== "/api/login" && isAdminAuthError(error)) enterAdminAuthRequired(token ? undefined : "");
     throw error;
   }
   return data;
@@ -1427,6 +1428,11 @@ async function showPanels(me = null) {
 async function tryRestore() {
   const err = $("login-error");
   err.textContent = "";
+  // 新访客没有会话:直接显示登录表单,不请求 /api/me,也不提示"会话已失效"
+  if (!getAdminSession()) {
+    showAdminLoginGate({ focus: true });
+    return;
+  }
   let me;
   try {
     me = await req("/api/me");
@@ -1435,7 +1441,11 @@ async function tryRestore() {
       enterAdminAuthRequired();
       return;
     }
-    const detail = e instanceof TypeError ? "无法连接服务器,请确认服务已启动" : e?.message || String(e);
+    const detail = e instanceof TypeError
+      ? "无法连接服务器,请确认服务已启动"
+      : e instanceof HttpError && e.status >= 500
+        ? "服务暂时不可用,请稍后再试"
+        : e?.message || String(e);
     const panelsAvailable = await showPanels();
     if (panelsAvailable) showStatus(`管理员身份信息加载失败:${detail};已继续加载可用面板`, true);
     return;

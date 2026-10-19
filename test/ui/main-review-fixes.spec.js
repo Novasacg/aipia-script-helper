@@ -66,7 +66,9 @@ test("a shared script survives the login gate and opens after login", async ({ p
   });
 
   await page.goto("/#alpha");
-  await expect(page.locator("#login-error")).toContainText("请重新登录");
+  // 新访客没有令牌:只显示登录表单,不误报"登录已失效"
+  await expect(page.locator("#login-gate")).toBeVisible();
+  await expect(page.locator("#login-error")).toHaveText("");
   await expect(page).toHaveURL(/#alpha$/);
   await page.locator("#login-username").fill("reader");
   await page.locator("#login-password").fill("password");
