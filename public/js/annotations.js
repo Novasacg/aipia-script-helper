@@ -95,7 +95,7 @@ function syncAnnotationToggle(lineEl) {
   lineEl.setAttribute("aria-controls", ensureBarId(bar));
   const hint = expanded ? "点击收起这句的标注" : "点击展开这句的标注";
   lineEl.setAttribute("aria-description", hint);
-  lineEl.title = hint;
+  lineEl.removeAttribute("title"); // 不弹悬停提示:折叠行在视觉上和普通台词一样
 }
 
 /** 按全局折叠、我的角色和单行 pinned 状态同步台词行的折叠开关。 */

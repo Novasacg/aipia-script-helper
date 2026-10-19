@@ -362,17 +362,38 @@ test("while folded, the dialogue line itself toggles its annotation (no separate
   await expect(dialogue).toHaveAttribute("tabindex", "0");
   await expect(dialogue).toHaveAttribute("aria-expanded", "false");
   await expect(dialogue).toHaveAttribute("aria-controls", await bar.getAttribute("id"));
-  await expect(dialogue).toHaveCSS("cursor", "pointer");
+  // 外观和普通台词一样:没有行尾三角、不变光标、没有悬停提示
+  await expect(dialogue).not.toHaveCSS("cursor", "pointer");
+  await expect(dialogue).not.toHaveAttribute("title");
+  expect(await dialogue.evaluate((e) => getComputedStyle(e, "::after").content)).toBe("none");
+  const look = (loc) => loc.evaluate((e) => {
+    const c = getComputedStyle(e);
+    return [c.backgroundColor, c.boxShadow, c.color, c.outlineStyle, c.transform, c.getPropertyValue("-webkit-tap-highlight-color")];
+  });
+  const idle = await look(dialogue);
+  expect(idle[5]).toBe("rgba(0, 0, 0, 0)");
+  await dialogue.hover();
+  expect(await look(dialogue)).toEqual(idle);
 
-  // 鼠标:点一下展开，再点收起
-  await dialogue.click();
+  // 鼠标:点一下展开，再点收起;鼠标点击不出焦点框，也没有按下态
+  await page.mouse.move(0, 0);
+  const box = await dialogue.boundingBox();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down();
+  expect(await look(dialogue)).toEqual(idle);
+  await page.mouse.up();
   await expect(bar).toBeVisible();
+  await expect(dialogue).toBeFocused();
+  await expect(dialogue).toHaveCSS("outline-style", "none");
   await expect(dialogue).toHaveAttribute("aria-expanded", "true");
   await dialogue.click();
   await expect(bar).toBeHidden();
 
   // 键盘:Tab 聚焦后 Enter / 空格切换
-  await dialogue.focus();
+  await page.keyboard.press("Shift+Tab");
+  await page.keyboard.press("Tab");
+  await expect(dialogue).toBeFocused();
+  await expect(dialogue).toHaveCSS("outline-style", "solid"); // 键盘聚焦保留焦点框
   await page.keyboard.press("Enter");
   await expect(bar).toBeVisible();
   await page.keyboard.press(" ");

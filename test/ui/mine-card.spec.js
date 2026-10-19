@@ -1,7 +1,7 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test } from "@playwright/test";
 
-// 选了「我的角色」后，自己的台词是白色圆角卡片 + 淡柔影;深色、折叠可点、打印都要兼容
+// 选了「我的角色」后，自己的台词是浅色胶囊卡片(左右大圆角)+ 淡柔影，页面底色不变;深色、折叠可点、打印都要兼容
 
 const roles = ["林夏", "周野"];
 const lines = [
@@ -56,13 +56,17 @@ for (const theme of ["light", "dark"]) {
     await setup(page, { theme });
     const mine = await style(card(page, "l1"));
     const other = await style(card(page, "l0"));
-    expect(mine.radius).toBeGreaterThanOrEqual(10);
-    expect(mine.radius).toBeLessThanOrEqual(14);
+    expect(mine.radius).toBe(28); // 单行时浏览器按半高截断成完整半圆端头
+    const box = await card(page, "l1").boundingBox();
+    expect(mine.radius).toBeGreaterThanOrEqual(box.height / 2);
     expect(mine.shadow).not.toBe("none");
     expect(other.shadow).toBe("none");
-    // 卡片底色和正文底色要拉开，不能白卡片贴白纸
+    // 页面底色保持和没选角色时一样，卡片自己带浅色底
     const pageBg = await page.locator("#reader").evaluate((e) => getComputedStyle(e).backgroundColor);
+    const surface = await page.evaluate(() => { const d = document.createElement("div"); d.style.background = "var(--surface)"; document.body.append(d); const c = getComputedStyle(d).backgroundColor; d.remove(); return c; });
+    expect(pageBg).toBe(surface);
     expect(mine.bg).not.toBe(pageBg);
+    expect(other.bg).toBe("rgba(0, 0, 0, 0)");
     // 卡片伸出 line-block 的圆角和阴影不被 content-visibility 裁掉
     await expect(card(page, "l1").locator("xpath=..")).toHaveCSS("content-visibility", "visible");
     const results = await new AxeBuilder({ page }).include("#reader").withRules(["color-contrast"]).analyze();
@@ -75,9 +79,19 @@ test("folded my-line stays clickable inside the card and the jump flash keeps th
   const line = card(page, "l3");
   await expect(line).toHaveAttribute("role", "button");
   await expect(line).toHaveAttribute("aria-expanded", "false");
-  await line.click();
+  // 卡片折叠行:没有三角、悬停/按下不加深阴影、不变色、光标不变
+  expect(await line.evaluate((e) => getComputedStyle(e, "::after").content)).toBe("none");
+  await expect(line).not.toHaveCSS("cursor", "pointer");
+  const idle = await style(line);
+  expect(idle.shadow).not.toBe("none");
+  await line.hover();
+  expect(await style(line)).toEqual(idle);
+  await page.mouse.down();
+  expect(await style(line)).toEqual(idle);
+  await page.mouse.up();
   await expect(line).toHaveAttribute("aria-expanded", "true");
-  expect((await style(line)).shadow).not.toBe("none");
+  expect(await style(line)).toEqual(idle);
+  await expect(line).toHaveCSS("outline-style", "none");
   await page.locator("#next-mine").click();
   const flashed = page.locator("#reader .dialogue.mine.jump-flash");
   await expect(flashed).toHaveCount(1);
