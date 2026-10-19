@@ -390,3 +390,8 @@ body.admin .dialog-close:hover { color: var(--ink); background: var(--surface-2)
 .admin-empty strong { display: block; color: var(--ink); font-size: 15px; }
 .admin-empty p { margin: 9px auto 18px; max-width: 46ch; font-size: 12px; line-height: 1.7; }
 .user-role { margin-left: 6px; white-space: nowrap; }
+
+/* 剧本标签列与标签建议表 */
+.tags-cell { font-size: 12.5px; white-space: nowrap; }
+.tags-cell .mini { margin-left: 4px; }
+#tag-sug-table td { font-size: 13px; }

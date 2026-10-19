@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>管理后台 - 爱Pia戏剧本辅助</title>
 <script>(function(){try{var t=localStorage.getItem('pia.theme')||'auto';var d=t==='dark'||(t==='auto'&&matchMedia('(prefers-color-scheme: dark)').matches);document.documentElement.setAttribute('data-theme',d?'dark':'light');}catch(e){}})();</script>
-<link rel="stylesheet" href="/css/app.css?v=85">
-<link rel="stylesheet" href="/css/admin.css?v=26">
+<link rel="stylesheet" href="/css/app.css?v=86">
+<link rel="stylesheet" href="/css/admin.css?v=27">
 </head>
 <body class="admin">
 
@@ -55,9 +55,12 @@
     </section>
     <section class="tab-panel" data-tab="scripts" hidden>
 <header class="page-heading"><div><h1 class="page-title" tabindex="-1">剧本管理</h1><p class="page-sub">全站共享的剧本缓存。用户移出书架不影响这里;在这里删除会从所有人书架移除。</p></div><div class="page-actions"><button id="btn-refresh-scripts" class="ghost" aria-label="刷新剧本列表">刷新列表</button></div></header>
+      <div class="card" id="tag-sug-card"><div class="card-head"><div><h2>标签建议 <span id="tag-sug-count" class="badge"></span></h2><p class="hint">用户提交的分类修正。采纳后写入人工标签,AI 回填不再覆盖。</p></div></div>
+        <div class="table-wrap"><table id="tag-sug-table"><thead><tr><th>剧本</th><th>提交人</th><th>当前标签</th><th>建议标签</th><th>备注</th><th>提交时间</th><th>操作</th></tr></thead><tbody></tbody></table></div>
+      </div>
       <div class="card"><div class="card-head"><h2>全部剧本 <span id="admin-script-count" class="badge"></span></h2></div>
-        <div class="filter-bar"><input id="script-search" type="search" placeholder="搜索剧本标题或本号" aria-label="搜索剧本"><select id="script-source" aria-label="按剧本来源筛选"><option value="">全部来源</option><option value="public-fetch">公开抓取</option><option value="cookie-fetch">Cookie 代抓</option><option value="bookmarklet">书签导入</option><option value="upload">文件导入</option></select></div>
-        <div class="table-wrap"><table id="admin-script-table"><thead><tr><th>剧本</th><th>本号</th><th>台词</th><th>标注</th><th>来源</th><th>导入时间</th><th>操作</th></tr></thead><tbody></tbody></table></div>
+        <div class="filter-bar"><input id="script-search" type="search" placeholder="搜索剧本标题或本号" aria-label="搜索剧本"><select id="script-source" aria-label="按剧本来源筛选"><option value="">全部来源</option><option value="public-fetch">公开抓取</option><option value="cookie-fetch">Cookie 代抓</option><option value="bookmarklet">书签导入</option><option value="upload">文件导入</option></select><select id="script-era" aria-label="按时代筛选"><option value="">全部时代</option></select><select id="script-genre" aria-label="按类型筛选"><option value="">全部类型</option></select></div>
+        <div class="table-wrap"><table id="admin-script-table"><thead><tr><th>剧本</th><th>本号</th><th>台词</th><th>标注</th><th>标签</th><th>来源</th><th>导入时间</th><th>操作</th></tr></thead><tbody></tbody></table></div>
         <p class="form-note">点击标题在新标签页打开阅读器。删除会同时清掉该剧本的标注与分析缓存,不可恢复。</p>
       </div>
     </section>
@@ -181,6 +184,6 @@
   <div class="dialog-foot"><p class="dialog-status" role="alert" hidden></p><button class="ghost" data-close-dialog>取消</button><button id="btn-add-user">创建用户</button></div>
 </dialog>
 <p id="admin-status" class="status" role="status" aria-live="polite" hidden></p>
-<script type="module" src="/js/admin.js?v=51"></script>
+<script type="module" src="/js/admin.js?v=52"></script>
 </body>
 </html>

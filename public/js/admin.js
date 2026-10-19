@@ -1,4 +1,5 @@
 import { initThemeToggle } from "./theme.js?v=3";
+import { openTagDialog } from "./tag-dialog.js?v=1";
 
 const $ = (id) => document.getElementById(id);
 
@@ -6,10 +7,11 @@ const ADMIN_SESSION_KEY = "pia.adminSession";
 const LEGACY_ADMIN_SESSION_KEY = "pia.adminToken";
 
 class HttpError extends Error {
-  constructor(status, message) {
+  constructor(status, message, code = "") {
     super(message);
     this.name = "HttpError";
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -123,7 +125,7 @@ async function req(path, opts = {}) {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const error = new HttpError(res.status, data.error || `HTTP ${res.status}`);
+    const error = new HttpError(res.status, data.error || `HTTP ${res.status}`, typeof data.code === "string" ? data.code : "");
     // 没带令牌被拒只是"未登录",回登录门但不提示"会话已失效"
     if (path !== "/api/login" && isAdminAuthError(error)) enterAdminAuthRequired(token ? undefined : "");
     throw error;
@@ -1223,21 +1225,176 @@ const SOURCE_LABEL = {
 
 let scriptRows = [];
 
+let tagVocab = null;
+
 async function loadScripts() {
-  scriptRows = await req("/api/admin/scripts");
+  const [rows] = await Promise.all([req("/api/admin/scripts"), loadTagVocab(), loadTagSuggestions()]);
+  scriptRows = rows;
   renderScripts();
+}
+
+async function loadTagVocab() {
+  if (tagVocab) return tagVocab;
+  try {
+    const vocab = await req("/api/tags/vocabulary");
+    if (!Array.isArray(vocab?.eras) || !Array.isArray(vocab?.genres)) return null;
+    tagVocab = vocab;
+  } catch {
+    return null;
+  }
+  const fill = (select, items) => {
+    for (const item of [...items, { key: "none", label: "未分类" }]) {
+      const option = document.createElement("option");
+      option.value = item.key;
+      option.textContent = item.label;
+      select.append(option);
+    }
+  };
+  fill($("script-era"), tagVocab.eras);
+  fill($("script-genre"), tagVocab.genres);
+  return tagVocab;
+}
+
+function tagLabel(tags) {
+  if (!tags) return "";
+  if (!tagVocab) return [tags.era, ...(tags.genres ?? [])].filter(Boolean).join(" · ");
+  const find = (list, key) => list.find((x) => x.key === key)?.label ?? key;
+  const era = tags.subEra === "fantasy-other"
+    ? find(tagVocab.subEras, tags.subEra)
+    : tags.era ? find(tagVocab.eras, tags.era) + (tags.subEra ? `(${find(tagVocab.subEras, tags.subEra)})` : "") : "时代未知";
+  return [era, ...(tags.genres ?? []).map((g) => find(tagVocab.genres, g))].join(" · ");
+}
+
+function tagFilterPass(script) {
+  const era = $("script-era").value;
+  const genre = $("script-genre").value;
+  const tags = script.tags;
+  if (era === "none" && tags?.era) return false;
+  if (era && era !== "none" && tags?.era !== era) return false;
+  if (genre === "none" && tags?.genres?.length) return false;
+  if (genre && genre !== "none" && !tags?.genres?.includes(genre)) return false;
+  return true;
+}
+
+async function editScriptTags(script) {
+  const vocab = await loadTagVocab();
+  if (!vocab) return showStatus("标签词表加载失败", true);
+  const value = await openTagDialog({ vocab, title: script.title, current: script.tags, mode: "edit" });
+  if (!value) return;
+  try {
+    const { note: _note, ...tags } = value;
+    const res = await req(`/api/admin/scripts/${encodeURIComponent(script.id)}/tags`, { method: "PUT", body: tags });
+    script.tags = res.tags;
+    showStatus(`已保存《${script.title}》的标签`);
+    renderScripts();
+  } catch (err) {
+    showStatus(`保存失败:${err.message}`, true);
+  }
+}
+
+let tagSuggestions = [];
+
+async function loadTagSuggestions() {
+  try {
+    tagSuggestions = (await req("/api/admin/tag-suggestions")).items ?? [];
+  } catch (err) {
+    tagSuggestions = [];
+    renderTagSuggestions(`标签建议加载失败:${err.message}`);
+    return;
+  }
+  renderTagSuggestions();
+}
+
+async function reviewTagSuggestion(item, decision, force = false) {
+  const path = `/api/admin/tag-suggestions/${encodeURIComponent(item.scriptId)}/${encodeURIComponent(item.sugId)}/${decision}${force ? "?force=1" : ""}`;
+  try {
+    await req(path, { method: "POST" });
+    showStatus(decision === "accept" ? `已采纳《${item.title ?? item.scriptId}》的标签建议` : "已驳回该建议");
+  } catch (err) {
+    if (err.code === "tags_changed" && !force) {
+      if (confirm(`《${item.title ?? item.scriptId}》的标签在用户提交建议之后被人工改过。\n仍要用这条建议覆盖吗?`)) {
+        return reviewTagSuggestion(item, decision, true);
+      }
+      return;
+    }
+    showStatus(`操作失败:${err.message}`, true);
+    if (err.status !== 404) return;
+  }
+  await loadTagSuggestions();
+  if (decision === "accept") {
+    scriptRows = await req("/api/admin/scripts").catch(() => scriptRows);
+    renderScripts();
+  }
+}
+
+function renderTagSuggestions(error = "") {
+  $("tag-sug-count").textContent = tagSuggestions.length ? `${tagSuggestions.length} 条待审` : "";
+  const tbody = $("tag-sug-table").querySelector("tbody");
+  tbody.textContent = "";
+  if (!tagSuggestions.length) {
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 7;
+    td.className = "hint";
+    td.textContent = error || "暂无待审核的标签建议。";
+    tr.append(td);
+    tbody.append(tr);
+    return;
+  }
+  for (const item of tagSuggestions) {
+    const tr = document.createElement("tr");
+    const cell = (text) => {
+      const td = document.createElement("td");
+      td.textContent = text;
+      return td;
+    };
+    const tdTitle = document.createElement("td");
+    if (item.deleted) tdTitle.textContent = `${item.scriptId}(已删除)`;
+    else {
+      const link = document.createElement("a");
+      link.href = `/#${encodeURIComponent(item.scriptId)}`;
+      link.target = "_blank";
+      link.rel = "noopener";
+      link.textContent = item.title ?? item.scriptId;
+      tdTitle.append(link);
+    }
+    const tdOps = document.createElement("td");
+    const accept = document.createElement("button");
+    accept.className = "mini";
+    accept.textContent = "采纳";
+    accept.setAttribute("aria-label", `采纳《${item.title ?? item.scriptId}》的标签建议`);
+    accept.disabled = item.deleted;
+    accept.onclick = () => reviewTagSuggestion(item, "accept");
+    const reject = document.createElement("button");
+    reject.className = "ghost mini";
+    reject.textContent = "驳回";
+    reject.setAttribute("aria-label", `驳回《${item.title ?? item.scriptId}》的标签建议`);
+    reject.disabled = item.deleted;
+    reject.onclick = () => reviewTagSuggestion(item, "reject");
+    tdOps.append(accept, " ", reject);
+    tr.append(
+      tdTitle,
+      cell(item.userName),
+      cell(item.current ? tagLabel(item.current) : "未分类"),
+      cell(tagLabel(item.suggested)),
+      cell(item.note || "—"),
+      cell(fmtTime(item.updatedAt)),
+      tdOps,
+    );
+    tbody.append(tr);
+  }
 }
 
 function renderScripts() {
   const query = $("script-search").value.trim().toLowerCase();
   const source = $("script-source").value;
-  const list = scriptRows.filter((script) => (!source || script.source === source) &&
+  const list = scriptRows.filter((script) => (!source || script.source === source) && tagFilterPass(script) &&
     (!query || script.title.toLowerCase().includes(query) || String(script.id).toLowerCase().includes(query)));
   $("admin-script-count").textContent = `${list.length} / ${scriptRows.length} 个`;
   const tbody = $("admin-script-table").querySelector("tbody");
   tbody.textContent = "";
   if (!list.length) {
-    tbody.innerHTML = `<tr><td colspan="7" class="hint">${scriptRows.length ? "没有匹配的剧本，请调整搜索或筛选条件。" : "暂无剧本，用户导入后会显示在这里。"}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="8" class="hint">${scriptRows.length ? "没有匹配的剧本，请调整搜索或筛选条件。" : "暂无剧本，用户导入后会显示在这里。"}</td></tr>`;
     return;
   }
   for (const s of list) {
@@ -1259,6 +1416,17 @@ function renderScripts() {
 
     const tdAnn = document.createElement("td");
     tdAnn.innerHTML = s.hasAnnotations ? '<span class="tag-on">已标注</span>' : '<span class="muted">—</span>';
+    const tdTags = document.createElement("td");
+    tdTags.className = "tags-cell";
+    const tagText = document.createElement("span");
+    tagText.textContent = s.tags ? tagLabel(s.tags) : "未分类";
+    if (!s.tags) tagText.className = "muted";
+    const btnTags = document.createElement("button");
+    btnTags.className = "ghost mini";
+    btnTags.textContent = "编辑";
+    btnTags.setAttribute("aria-label", `编辑《${s.title}》的标签`);
+    btnTags.onclick = () => editScriptTags(s);
+    tdTags.append(tagText, " ", btnTags);
     const tdSrc = document.createElement("td");
     tdSrc.textContent = SOURCE_LABEL[s.source] ?? s.source;
 
@@ -1284,7 +1452,7 @@ function renderScripts() {
     };
     tdOps.append(btnDel);
 
-    tr.append(tdTitle, tdId, tdDlg, tdAnn, tdSrc, tdTime, tdOps);
+    tr.append(tdTitle, tdId, tdDlg, tdAnn, tdTags, tdSrc, tdTime, tdOps);
     tbody.append(tr);
   }
 }
@@ -1614,6 +1782,8 @@ function init() {
   $("user-status").onchange = renderUsers;
   $("script-search").oninput = renderScripts;
   $("script-source").onchange = renderScripts;
+  $("script-era").onchange = renderScripts;
+  $("script-genre").onchange = renderScripts;
   for (const key of Object.keys(drafts)) {
     $(drafts[key].form).addEventListener("input", (event) => {
       if (event.target.classList?.contains("limit-input")) validateLimitInput(event.target);

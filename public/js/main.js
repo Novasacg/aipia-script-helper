@@ -1,4 +1,4 @@
-import { HttpError, annotateSSE, api, setUnauthorizedHandler, uploadFileSSE, watchAnnotationSSE } from "./api.js?v=12";
+import { HttpError, annotateSSE, api, setUnauthorizedHandler, uploadFileSSE, watchAnnotationSSE } from "./api.js?v=13";
 import { applyAnnotations, initAnnotationControls, syncAnnotationToggles } from "./annotations.js?v=8";
 import { bookmarkletHref } from "./bookmarklet.js?v=3";
 import { applyMyRoles, renderScript } from "./reader.js?v=12";
@@ -14,6 +14,8 @@ import { openPrintExport } from "./print-export.js?v=21";
 import { askConfirm, askHint } from "./prompt-dialog.js?v=3";
 import { aiStyleColor, aiStyleScore, aiTraceColor, aiTraceIndex, appendAiAssessment, appendAiStyle } from "./ai-assessment.js?v=6";
 import { focusEvidenceTarget } from "./evidence-focus.js?v=1";
+import * as shelfFilter from "./library-filter.js?v=1";
+import { openTagDialog } from "./tag-dialog.js?v=1";
 
 const $ = (id) => document.getElementById(id);
 
@@ -43,6 +45,7 @@ let aiStyleError = "";
 const wideAnalysisQuery = matchMedia("(min-width: 1180px)");
 let listRequestSeq = 0;
 let libraryItems = null; // 最近一次拉到的书架;null = 还没加载
+let isAdminUser = false;
 let libraryScrollY = 0;
 let enteredFromLibrary = false; // 从书架点进来的:返回键直接退回历史,地址栏不留痕
 const ANNOTATION_REVEAL_INTERVAL_MS = 40;
@@ -197,7 +200,8 @@ function sortedLibrary() {
     .map(({ item }) => item);
 }
 
-function libraryMatches() {
+/** 只按搜索框过滤(不含分类筛选) */
+function librarySearchMatches() {
   const query = $("script-url").value.trim();
   const items = sortedLibrary();
   if (!query) return items;
@@ -207,6 +211,13 @@ function libraryMatches() {
   return items.filter((item) => item.title.toLowerCase().includes(q) || String(item.id).includes(q));
 }
 
+/** 搜索 + 分类筛选;本号/链接精确查找不受筛选影响 */
+function libraryMatches() {
+  const query = $("script-url").value.trim();
+  if (query && scriptRef(query)) return librarySearchMatches();
+  return librarySearchMatches().filter(shelfFilter.itemPasses);
+}
+
 function syncOmni() {
   const query = $("script-url").value.trim();
   const ref = query ? scriptRef(query) : null;
@@ -214,22 +225,34 @@ function syncOmni() {
   const hint = $("omni-hint");
   $("omni-clear").hidden = !$("script-url").value;
   if (btn.dataset.busy) return;
+  const filtering = shelfFilter.filterActive() && Boolean(libraryItems);
+  const label = filtering ? shelfFilter.filterLabel() : "";
   if (!query) {
     btn.textContent = "添加";
     btn.disabled = false;
-    hint.textContent = "";
+    hint.textContent = filtering ? `筛选「${label}」:${libraryMatches().length} 个` : "";
   } else if (ref) {
-    const owned = libraryItems?.some((item) => String(item.id) === ref);
+    const owned = libraryItems?.find((item) => String(item.id) === ref);
     btn.textContent = owned ? "打开" : "添加";
     btn.disabled = false;
-    hint.textContent = owned ? `本号 ${ref} 已在书架,回车直接打开` : `回车添加本号 ${ref}`;
+    const outside = owned && filtering && !shelfFilter.itemPasses(owned) ? "(不在当前筛选内)" : "";
+    hint.textContent = owned ? `本号 ${ref} 已在书架${outside},回车直接打开` : `回车添加本号 ${ref}`;
   } else {
     const count = libraryMatches().length;
     btn.textContent = "打开";
     btn.disabled = count === 0;
-    hint.textContent = count
-      ? `书架里找到 ${count} 个,回车打开第一个`
-      : "书架里没有匹配的剧本。添加新剧本请粘贴本号或爱Pia戏链接";
+    if (filtering) {
+      const all = librarySearchMatches().length;
+      hint.textContent = count
+        ? `在「${label}」中找到 ${count} 个,回车打开第一个`
+        : all
+          ? `当前筛选下没有匹配,全部书架里有 ${all} 个`
+          : "书架里没有匹配的剧本。添加新剧本请粘贴本号或爱Pia戏链接";
+    } else {
+      hint.textContent = count
+        ? `书架里找到 ${count} 个,回车打开第一个`
+        : "书架里没有匹配的剧本。添加新剧本请粘贴本号或爱Pia戏链接";
+    }
   }
 }
 
@@ -249,7 +272,7 @@ function renderContinueCard() {
   const card = $("continue-card");
   const recent = getRecent();
   const query = $("script-url").value.trim();
-  const last = query ? null : sortedLibrary().find((item) => recent[item.id]);
+  const last = query || shelfFilter.filterActive() ? null : sortedLibrary().find((item) => recent[item.id]);
   const pos = last ? getReadPos(last.id) : null;
   card.hidden = !last || !pos || pos.p < 3 || pos.p >= 97;
   if (card.hidden) return;
@@ -271,24 +294,63 @@ function renderLibrary() {
   const focusedRow = active instanceof Element ? active.closest("#script-list li[data-id]") : null;
   const focusPart = active?.classList?.contains("del") ? ".del" : ".grow";
   ul.textContent = "";
-  $("shelf-count").textContent = libraryItems?.length ? String(libraryItems.length) : "";
-  const empty = (text) => {
+  renderShelfFilter();
+  const filtering = shelfFilter.filterActive();
+  const items = libraryItems ? libraryMatches() : [];
+  $("shelf-count").textContent = !libraryItems?.length
+    ? ""
+    : filtering ? `${items.length} / ${libraryItems.length}` : String(libraryItems.length);
+  const empty = (text, actions = []) => {
     const li = document.createElement("li");
     li.className = "empty";
-    li.textContent = text;
+    li.append(document.createTextNode(text));
+    for (const [label, action] of actions) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "chip-btn empty-action";
+      b.textContent = label;
+      b.onclick = action;
+      li.append(b);
+    }
     ul.append(li);
+    syncOmni();
   };
   if (!libraryItems) return empty("正在加载书架…");
   if (!libraryItems.length) return empty("书架还是空的。在上面粘贴爱Pia戏剧本链接或本号,剧本就会出现在这里");
 
-  const items = libraryMatches();
-  if (!items.length) return empty("没有匹配的剧本");
+  if (!items.length) {
+    if (!filtering) return empty("没有匹配的剧本");
+    const clear = ["清除筛选", () => { shelfFilter.clearFilter(); renderLibrary(); $("script-list").querySelector("a.grow")?.focus(); }];
+    const query = $("script-url").value.trim();
+    if (!query) return empty(`没有「${shelfFilter.filterLabel()}」的剧本`, [clear]);
+    return empty("没有匹配的剧本", [clear, ["清空搜索", () => { $("script-url").value = ""; renderLibrary(); $("script-url").focus(); }]]);
+  }
   for (const item of items) ul.append(libraryRow(item));
   if (focusedRow) {
     const row = [...ul.children].find((li) => li.dataset.id === focusedRow.dataset.id);
     row?.querySelector(focusPart)?.focus({ preventScroll: true });
   }
   syncOmni();
+}
+
+/** 书架分类筛选面板 + 移动端「筛选」折叠按钮 */
+function renderShelfFilter() {
+  const panel = $("shelf-filter");
+  const toggle = $("btn-filter");
+  const hasItems = Boolean(libraryItems?.length) && Boolean(shelfFilter.vocabulary());
+  toggle.hidden = !hasItems;
+  if (!hasItems) {
+    shelfFilter.renderFilter(panel, null, renderLibrary);
+    return;
+  }
+  const query = $("script-url").value.trim();
+  const pool = query && !scriptRef(query) ? librarySearchMatches() : sortedLibrary();
+  shelfFilter.renderFilter(panel, pool, renderLibrary);
+  const n = shelfFilter.selectedCount();
+  toggle.textContent = n ? `筛选 · ${n}` : "筛选";
+  toggle.setAttribute("aria-label", n ? `筛选,已选 ${n} 项` : "筛选");
+  const open = toggle.getAttribute("aria-expanded") === "true";
+  panel.dataset.open = String(open);
 }
 
 function libraryRow(item) {
@@ -329,6 +391,13 @@ function libraryRow(item) {
     read.className = "meta-read";
     read.textContent = pos.p >= 97 ? "已读完" : `读到 ${pos.p}%`;
     meta.append(read);
+  }
+  const tagLine = shelfFilter.tagText(item.tags);
+  if (tagLine) {
+    const tags = document.createElement("span");
+    tags.className = "meta-tags";
+    tags.textContent = tagLine;
+    meta.append(tags);
   }
   grow.append(name, meta);
 
@@ -1540,6 +1609,43 @@ function renderMe(me) {
   $("account-name").textContent = me.name || "我的";
   $("account-quota").textContent = exhausted ? `${quota}(已用完,明天再来)` : quota;
   $("admin-link").hidden = !me.isAdmin;
+  isAdminUser = Boolean(me.isAdmin);
+  $("btn-tags").textContent = isAdminUser ? "编辑标签…" : "标签纠错…";
+}
+
+async function loadTagVocabulary() {
+  if (shelfFilter.vocabulary()) return shelfFilter.vocabulary();
+  try {
+    shelfFilter.setVocabulary(await api.tagVocabulary());
+  } catch {
+    return null; // 词表拿不到就不显示筛选,书架照常可用
+  }
+  if (readerUnlocked) renderLibrary();
+  return shelfFilter.vocabulary();
+}
+
+/** 阅读器「更多」菜单:普通用户提交标签建议,管理员直接改标签 */
+async function editCurrentTags() {
+  if (!current) return;
+  const vocab = await loadTagVocabulary();
+  if (!vocab) return showStatus("标签词表加载失败,请稍后再试", true);
+  const { id, title } = current.doc;
+  const item = libraryItems?.find((entry) => String(entry.id) === String(id));
+  const value = await openTagDialog({ vocab, title, current: item?.tags ?? null, mode: isAdminUser ? "edit" : "suggest" });
+  if (!value) return;
+  try {
+    if (isAdminUser) {
+      const { note: _note, ...tags } = value;
+      const res = await api.setScriptTags(id, tags);
+      if (item) item.tags = res.tags;
+      showStatus("标签已保存");
+    } else {
+      const res = await api.suggestTags(id, value);
+      showStatus(res.replaced ? "已更新你的标签建议,等待管理员审核" : "标签建议已提交,等待管理员审核");
+    }
+  } catch (err) {
+    showStatus(`提交失败:${err.message}`, true);
+  }
 }
 
 async function refreshMe() {
@@ -1776,8 +1882,10 @@ function unlock(me) {
   hideLoginGate();
   syncBookmarkletImport(me);
   renderMe(me);
+  shelfFilter.readFilterFromUrl();
   renderLibrary();
   refreshList();
+  void loadTagVocabulary();
   openFromHash();
 }
 
@@ -1958,6 +2066,12 @@ function init() {
     syncOmni();
   });
   on("btn-refresh-list", "onclick", refreshList);
+  on("btn-filter", "onclick", () => {
+    const open = $("btn-filter").getAttribute("aria-expanded") !== "true";
+    $("btn-filter").setAttribute("aria-expanded", String(open));
+    $("shelf-filter").dataset.open = String(open);
+    if (open) $("shelf-filter").querySelector(".facet-chip")?.focus();
+  });
 
   // 阅读顶栏
   on("btn-back", "onclick", goLibrary);
@@ -1994,6 +2108,7 @@ function init() {
       showStatus(`复制失败,请手动复制:${url}`, true);
     }
   });
+  menuAction("btn-tags", () => void editCurrentTags());
   menuAction("btn-remove", () => {
     if (!current) return;
     const { id, title } = current.doc;
