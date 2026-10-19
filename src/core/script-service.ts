@@ -97,6 +97,70 @@ export async function ingestPage(store: KVStore, input: IngestInput): Promise<Sc
   });
 }
 
+export interface BookmarkletIngestResult {
+  doc: ScriptDoc;
+  /** false = 已有共享版本被保留,本次导入未写入 article/script。 */
+  written: boolean;
+}
+
+const plainText = (paragraphs: ScriptDoc["paragraphs"]) =>
+  paragraphs.map((p) => p.text).join("").replace(/\s+/g, "");
+
+/**
+ * 书签导入能否替换一份被判定「可能不完整」的公开抓取版本:新版必须完整覆盖旧版正文
+ * (旧版去掉可能被截在半句的末段后,是新版的前缀),且确实更长。只能"补全",不能改写已有内容。
+ */
+export function bookmarkletExtendsTruncated(existing: ScriptDoc, next: ScriptDoc): boolean {
+  if (!existing.maybeTruncated || existing.source !== "public-fetch" || next.maybeTruncated) return false;
+  const oldText = plainText(existing.paragraphs);
+  const freshText = plainText(next.paragraphs);
+  if (!oldText || freshText.length <= oldText.length) return false;
+  const head = existing.paragraphs.length > 1 ? plainText(existing.paragraphs.slice(0, -1)) : oldText;
+  return head.length > 0 && freshText.startsWith(head);
+}
+
+/** 锁内读取当前共享版本;不调用 loadScript(它自己会拿同一把生命周期锁)。 */
+async function currentDocInLock(store: KVStore, id: string): Promise<ScriptDoc | null> {
+  const doc = await getJson<ScriptDoc>(store, scriptKey(id));
+  if (doc?.id === id && doc.parserVersion === PARSER_VERSION) return doc;
+  const record = await getJson<ArticleRecord>(store, articleKey(id));
+  if (!record) return doc?.id === id ? doc : null;
+  return parseArticle(
+    {
+      id: record.id, url: record.url, title: record.title, description: record.description,
+      source: record.source, fetchedAt: record.fetchedAt,
+    },
+    record.articleHtml,
+    record.knownRoles,
+  );
+}
+
+/**
+ * 书签导入:request body 里的 HTML 由客户端提供、不可信,而 article/script 是所有用户共享的缓存。
+ * 因此只有在没有共享版本、或仅是"补全"一份可能截断的公开抓取版本时才写入;
+ * 已有版本一律保留(管理员 overwrite 除外),导入者照常把它加入书架。
+ */
+export async function ingestBookmarkletPage(
+  store: KVStore,
+  input: IngestInput,
+  options: { overwrite?: boolean } = {},
+): Promise<BookmarkletIngestResult> {
+  const token = await captureScriptGeneration(store, input.id);
+  return withExternalContentRefreshLock(store, token, undefined, async () => {
+    await assertScriptGenerationCurrent(store, token);
+    const prepared = await prepareIngest(input);
+    return withCurrentScriptGeneration(store, token, async () => {
+      const existing = await currentDocInLock(store, input.id);
+      if (existing && !options.overwrite && !bookmarkletExtendsTruncated(existing, prepared.doc)) {
+        return { doc: existing, written: false };
+      }
+      await putJson(store, articleKey(token.id), prepared.record);
+      await putJson(store, scriptKey(token.id), prepared.doc);
+      return { doc: prepared.doc, written: true };
+    });
+  });
+}
+
 export interface UploadIngestResult {
   doc: ScriptDoc;
   created: boolean;

@@ -6,7 +6,7 @@ import { clientIp } from "../http/audit.ts";
 import { extractArticleId } from "../core/fetcher.ts";
 import { addToLibrary } from "../core/library.ts";
 import { getSettings, isBookmarkletImportOn } from "../core/settings.ts";
-import { ArticleNotFoundError, ingestPage } from "../core/script-service.ts";
+import { ArticleNotFoundError, ingestBookmarkletPage } from "../core/script-service.ts";
 import { authenticateBookmarklet } from "../core/users.ts";
 
 const ALLOWED_ORIGINS = new Set(["https://www.aipiaxi.com", "https://aipiaxi.com"]);
@@ -78,20 +78,20 @@ export function importRoutes(deps: AppDeps): Hono {
     }
 
     try {
-      const doc = await ingestPage(store, {
-        id,
-        url: sourceUrl,
-        fullHtml: body.html,
-        source: "bookmarklet",
-      });
+      // 页面 HTML 来自客户端,不可信:已有共享版本时不覆盖(仅管理员或"补全截断版"可写),见 ingestBookmarkletPage。
+      const { doc, written } = await ingestBookmarkletPage(
+        store,
+        { id, url: sourceUrl, fullHtml: body.html, source: "bookmarklet" },
+        { overwrite: identity.isAdmin === true },
+      );
       await addToLibrary(store, identity.slug, id);
       const dialogueCount = doc.paragraphs.filter((p) => p.type === "dialogue").length;
-      log(`OK id=${id} 段落=${doc.paragraphs.length} 台词=${dialogueCount}`);
+      log(`OK id=${id} ${written ? "已写入" : "保留已有版本"} 段落=${doc.paragraphs.length} 台词=${dialogueCount}`);
       logEvent(store, {
         slug: identity.slug,
         name: identity.name,
         action: "import-bookmarklet",
-        target: `${doc.title}(${id})`,
+        target: `${doc.title}(${id})${written ? "" : " 保留已有版本"}`,
         ip: clientIp(c),
       }).catch(() => {});
       return c.json({
@@ -101,6 +101,7 @@ export function importRoutes(deps: AppDeps): Hono {
         paragraphCount: doc.paragraphs.length,
         dialogueCount,
         roles: doc.roles.map((r) => r.name),
+        ...(written ? {} : { kept: true, message: "站内已有该剧本的版本,已加入你的书架(未覆盖)" }),
       });
     } catch (err) {
       if (err instanceof ArticleNotFoundError) {
