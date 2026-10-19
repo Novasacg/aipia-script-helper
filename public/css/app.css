@@ -229,8 +229,10 @@ html[data-view="reader"] #library { display: none; }
 
 .lib-main { max-width: 760px; margin: 0 auto; padding: clamp(12px, 5vh, 56px) clamp(16px, 3vw, 32px) 96px; }
 .omni {
-  display: flex; align-items: center; gap: 6px; height: 56px; padding: 0 8px 0 16px;
-  background: var(--surface); border: 1px solid var(--line); border-radius: 16px; box-shadow: var(--shadow-card);
+  /* 胶囊形输入条:「添加」是嵌在里面的小胶囊,上下右三边留同样的间距(内框 54 − 按钮 40 = 2×7),两条圆弧同心 */
+  --omni-inset: 7px;
+  display: flex; align-items: center; gap: 6px; height: 56px; padding: 0 var(--omni-inset) 0 22px;
+  background: var(--surface); border: 1px solid var(--line); border-radius: 999px; box-shadow: var(--shadow-card);
   transition: border-color 0.15s, box-shadow 0.15s;
 }
 .omni:focus-within { border-color: var(--accent); box-shadow: 0 0 0 4px var(--accent-soft), var(--shadow-card); }
@@ -248,7 +250,7 @@ html[data-view="reader"] #library { display: none; }
 .omni-clear:hover { filter: none; background: var(--surface-3); color: var(--ink); }
 .omni-clear[hidden] { display: none; }
 .omni input:focus-visible { outline: none; }
-.omni button { flex: none; height: 40px; min-width: 64px; padding: 0 16px; border-radius: 11px; font-size: 14px; }
+.omni button { flex: none; height: 40px; min-width: 64px; padding: 0 18px; border-radius: 999px; font-size: 14px; }
 .omni-hint { margin: 8px 6px 0; font-size: 12px; line-height: 1.5; color: var(--muted); }
 .omni-hint:empty { display: none; }
 .lib-import { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 0; }
@@ -981,7 +983,7 @@ body:not(.analysis-open) #analysis-panel { display: none; }
   .ann-progress[data-short] { font-size: 0; }
   .ann-progress[data-short]::after { content: attr(data-short); font-size: 12px; }
   .reader-bar:has(.ann-progress:not([hidden])) .bar-title { visibility: hidden; }
-  .omni { height: 52px; padding-left: 14px; border-radius: 14px; }
+  .omni { --omni-inset: 3px; height: 52px; padding-left: 20px; } /* 内框 50 − 按钮 44(触控下限)= 2×3 */
   .omni input, #login-gate .login-card input { font-size: 16px; }
   .shelf h2 { padding: 0 4px; }
   #script-list li .grow { padding: 11px 6px; }
