@@ -838,9 +838,18 @@ body:not(.analysis-open) #analysis-panel { display: none; }
 }
 #login-gate[hidden] { display: none; }
 #login-gate:not([open]) { display: none; }
+/* 暖纸底:两团很淡的暖色光晕,纯 CSS,不用图片 */
+#login-gate {
+  background:
+    radial-gradient(1200px 600px at 12% -10%, color-mix(in srgb, var(--accent) 9%, transparent), transparent 60%),
+    radial-gradient(900px 500px at 110% 110%, color-mix(in srgb, var(--accent) 6%, transparent), transparent 60%),
+    var(--bg);
+}
+:root { --login-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.85), 0 0 0 1px var(--line), 0 2px 4px rgba(70, 50, 25, 0.05), 0 22px 44px -24px rgba(70, 50, 25, 0.32); }
+:root[data-theme="dark"] { --login-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 0 0 1px var(--line), 0 2px 4px rgba(0, 0, 0, 0.3), 0 22px 44px -22px rgba(0, 0, 0, 0.75); }
 .login-card {
-  width: min(100%, 350px); margin: auto; padding: 28px 26px 20px; text-align: center;
-  background: var(--surface); border: 1px solid var(--line); border-radius: 20px; box-shadow: var(--shadow-card);
+  width: min(100%, 360px); margin: auto; padding: 30px 28px 20px; text-align: center;
+  background: var(--surface); border: 0; border-radius: 24px; box-shadow: var(--login-shadow);
 }
 .login-card h1 {
   font-family: var(--font-serif); font-size: 21px; font-weight: 600; letter-spacing: 0.06em;
@@ -850,18 +859,75 @@ body:not(.analysis-open) #analysis-panel { display: none; }
   content: "戏"; display: grid; place-items: center; margin: 0 auto 18px;
   width: 46px; height: 46px; border-radius: 12px 12px 5px 12px; padding-bottom: 2px;
   background: var(--accent); color: var(--on-accent); font-size: 22px; font-weight: 600; letter-spacing: 0;
-  box-shadow: 0 4px 14px -6px color-mix(in srgb, var(--accent) 55%, transparent);
+  box-shadow: inset 0 0 0 3px var(--accent), inset 0 0 0 4px color-mix(in srgb, var(--on-accent) 25%, transparent), 0 6px 16px -6px color-mix(in srgb, var(--accent) 60%, transparent);
 }
-.login-card .hint { letter-spacing: 0.14em; font-size: 11.5px; margin: 8px 0 18px; }
+.login-card .hint { letter-spacing: 0.14em; font-size: 11.5px; margin: 8px 0 20px; color: var(--muted); }
+/* 胶囊输入框和按钮,和首页搜索条/「添加」一致 */
 #login-gate .login-card input {
-  width: 100%; padding: 9px 12px; margin: 0 0 12px;
-  border: 1px solid var(--line); border-radius: 9px;
+  width: 100%; height: 46px; padding: 0 20px; margin: 0 0 12px;
+  border: 1px solid var(--line); border-radius: 999px;
   font: inherit; font-size: 14px; letter-spacing: 0.05em; text-align: left;
   background: var(--surface-2); color: var(--ink); transition: border-color 0.2s ease;
+  box-shadow: inset 0 1px 2px rgba(70, 50, 25, 0.06);
 }
-#login-gate .login-card input:focus { outline: none; background: var(--surface); border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+#login-gate .login-card input:focus { outline: none; background: var(--surface); border-color: var(--accent); box-shadow: 0 0 0 4px var(--accent-soft); }
 .login-card input::placeholder { color: var(--muted); }
-.login-card button { width: 100%; padding: 9px; margin-top: 10px; letter-spacing: 0.3em; text-indent: 0.3em; }
+.login-card button {
+  width: 100%; height: 46px; padding: 0 20px; margin-top: 8px; border-radius: 999px;
+  letter-spacing: 0.3em; text-indent: 0.3em; font-size: 15px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 6px 14px -8px color-mix(in srgb, var(--accent) 70%, transparent);
+}
+.login-card button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+
+/* 访客登录页(只有首页有介绍):宽屏两栏，介绍在左、登录卡在右;窄屏单栏，登录卡在上 */
+.login-shell { width: min(100%, 980px); margin: auto; display: grid; gap: 28px; justify-items: center; }
+.login-rich .login-card { margin: 0; }
+.login-intro { width: min(100%, 460px); color: var(--ink-soft); font-size: 14px; line-height: 1.7; }
+.login-brand {
+  display: flex; align-items: center; gap: 9px; margin: 0 0 14px;
+  font: 600 17px/1 var(--font-serif); letter-spacing: 0.02em; color: var(--ink);
+}
+.login-brand-mark {
+  display: grid; place-items: center; width: 30px; height: 32px; border-radius: 10px 10px 4px 10px;
+  background: var(--accent); color: var(--on-accent); font-size: 18px;
+  box-shadow: inset 0 0 0 3px var(--accent), inset 0 0 0 4px color-mix(in srgb, var(--on-accent) 25%, transparent);
+}
+.login-intro h2 { margin: 0 0 8px; font: 600 24px/1.35 var(--font-serif); letter-spacing: 0.04em; color: var(--ink); }
+.login-tagline { margin: 0 0 18px; }
+.login-features { list-style: none; margin: 0 0 20px; padding: 0; display: grid; gap: 10px; }
+.login-features li { display: flex; gap: 12px; align-items: flex-start; font-size: 13px; line-height: 1.6; }
+.login-features strong { display: block; color: var(--ink); font-size: 14px; font-weight: 600; }
+.lf-icon {
+  flex: none; display: grid; place-items: center; width: 30px; height: 30px; border-radius: 999px;
+  background: var(--surface); color: var(--accent-ink); font: 600 13px/1 var(--font-serif);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.8), 0 0 0 1px var(--line), 0 3px 8px -5px rgba(70, 50, 25, 0.3);
+}
+/* 装饰用的标注片段预览(aria-hidden),样式仿阅读器 */
+.login-preview {
+  position: relative; padding: 28px 18px 14px; border-radius: 20px; background: var(--surface);
+  box-shadow: var(--login-shadow); font-family: var(--font-serif); font-size: 13.5px; line-height: 1.75;
+  pointer-events: none; user-select: none;
+}
+.lp-caption { position: absolute; top: 10px; right: 16px; margin: 0; font: 11px/1 var(--font); letter-spacing: 0.12em; color: var(--muted); }
+.lp-line { display: flex; gap: 0.75em; align-items: baseline; padding: 3px 0; }
+.lp-role { flex: none; min-width: 2em; font-weight: 600; }
+.lp-r0 { color: var(--role-0); }
+.lp-r1 { color: var(--role-1); }
+.lp-text { color: var(--ink-soft); }
+.lp-mine { margin: 6px -10px; padding: 6px 14px; border-radius: 28px; background: var(--mine-card); box-shadow: var(--mine-shadow); }
+.lp-mine .lp-text { color: var(--ink); }
+.lp-ann { margin: 2px 0 8px calc(2em + 0.75em); padding-left: 10px; border-left: 2px solid var(--line-2); font: 12px/1.7 var(--font); color: var(--ink-soft); }
+.lp-ann > div { margin: 2px 0; }
+@media (min-width: 880px) {
+  .login-shell { grid-template-columns: minmax(0, 1fr) 360px; grid-template-areas: "intro card"; gap: 56px; align-items: center; }
+  .login-rich .login-card { grid-area: card; }
+  .login-intro { grid-area: intro; justify-self: start; }
+  .login-intro h2 { font-size: 28px; }
+}
+@media (max-width: 879px) {
+  #login-gate.login-rich { align-items: flex-start; }
+  .login-rich .login-intro { padding: 0 4px 8px; }
+}
 .login-error { color: var(--danger); font-size: 12px; min-height: 16px; margin: 12px 0 0; }
 
 
