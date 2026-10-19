@@ -4,6 +4,7 @@ import type { ArticleRecord, ScriptDoc, ScriptSource, ScriptSummary } from "../t
 import { withExternalContentRefreshLock } from "./external-content-refresh.ts";
 import { articleUrl, fetchArticleDetail } from "./fetcher.ts";
 import { loadTags, tagKey, tagSummary } from "./tags.ts";
+import { notifyScriptSaved } from "./script-events.ts";
 import { hasAnnotationArtifacts, hasCurrentAnnotationCache, legacyAnnotationKey } from "./annotation-cache.ts";
 import { listLibrary, removeIdFromAllLibraries } from "./library.ts";
 import { extractPageParts, PARSER_VERSION, parseArticle } from "./parser.ts";
@@ -87,6 +88,7 @@ function commitPreparedAtGeneration(
     signal?.throwIfAborted();
     await putJson(store, articleKey(token.id), prepared.record);
     await putJson(store, scriptKey(token.id), prepared.doc);
+    notifyScriptSaved(store, token.id);
     return prepared.doc;
   });
 }
@@ -159,6 +161,7 @@ export async function ingestBookmarkletPage(
       }
       await putJson(store, articleKey(token.id), prepared.record);
       await putJson(store, scriptKey(token.id), prepared.doc);
+      notifyScriptSaved(store, token.id);
       return { doc: prepared.doc, written: true };
     });
   });
@@ -188,6 +191,7 @@ export async function ingestUploadAtGeneration(
     } catch (error) {
       throw new UploadCanonicalPersistedError(error);
     }
+    notifyScriptSaved(store, input.id);
     return { doc: prepared.doc, created: true };
   });
 }

@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { setAipiaxiAuthKey } from "./core/fetcher.ts";
+import { onScriptSaved } from "./core/script-events.ts";
 import { authenticate } from "./core/users.ts";
 import { bearerToken } from "./http/auth-token.ts";
 import type { AppDeps, AppEnv } from "./http/context.ts";
@@ -25,6 +26,10 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
   const { store, config } = deps;
   setAipiaxiAuthKey(config.aipiaxiAuthKey);
+  if (deps.autoTagger) {
+    const tagger = deps.autoTagger;
+    onScriptSaved(store, (id) => void tagger.schedule(id));
+  }
 
   // 请求体上限:普通 JSON 接口 1MB;文件导入、书签导入各自在路由里设更大的上限。
   const jsonLimit = bodyLimit({

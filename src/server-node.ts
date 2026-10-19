@@ -6,6 +6,7 @@ import { activeLlmKey, loadConfig } from "./config.ts";
 import { nodeRichFileTextExtractor } from "./node/file-extract.ts";
 import { FsStore } from "./storage/fs-store.ts";
 import { purgeLegacyBookmarkletSessions } from "./core/bookmarklet-token.ts";
+import { AutoTagger } from "./core/auto-tag.ts";
 
 const config = loadConfig(process.env);
 const fontAssetBase = (process.env.FONT_ASSET_BASE ?? "").replace(/\/+$/, "");
@@ -23,6 +24,8 @@ const app = createApp({
   store,
   config,
   richFileTextExtractor: nodeRichFileTextExtractor,
+  // 新剧本入库后后台打分类标签(每日 04:00 定时任务兜底)
+  autoTagger: new AutoTagger({ store, config }),
 });
 // 静态资源放在 API 路由之后注册,/api/* 不会落到这里。
 // HTML 永远 no-store(防旧页面);字体文件名/字体 CSS 带版本或内容稳定,允许长期缓存。

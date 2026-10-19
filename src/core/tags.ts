@@ -217,6 +217,15 @@ export function buildTagContext(doc: ScriptDoc, upstreamTags: string[] = []): st
   ].filter(Boolean).join("\n");
 }
 
+/**
+ * 计算指纹时用的上游 tag:已打过标签的本沿用当时存下的(空数组不存);新本用入库时保存的。
+ * 返回 null = 新本且本地没有上游 tag(可选择去爱Pia戏补抓)。CLI 与入库自动打标签必须共用这条规则，
+ * 否则两边指纹不一致会互相判定「过期」反复重打。
+ */
+export function knownUpstreamTags(prev: TagDoc | null, articleUpstream: string[] | undefined): string[] | null {
+  return prev ? (prev.upstreamTags ?? []) : (articleUpstream ?? null);
+}
+
 export async function tagInputFingerprint(doc: ScriptDoc, upstreamTags: string[] = []): Promise<string> {
   return sha256Hex(JSON.stringify([TAG_PROMPT_VERSION, TAG_SYSTEM_PROMPT, buildTagContext(doc, upstreamTags)]));
 }

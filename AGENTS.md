@@ -49,7 +49,7 @@ Run `npm run typecheck && npm test` after every change. Both must pass.
 - Session token (from `/api/login`, 90d) → `ACCESS_TOKEN` (shared identity, `.env`). No token = reject. No anonymous admin, no static admin password. `app.ts` middleware sets `c.get("identity")`; `/api/admin/*` additionally requires `isAdmin`. Password = PBKDF2 + salt; disabling/resetting a user revokes all their sessions.
 - Secrets live only in the server `.env` (systemd `--env-file`): LLM keys, `AIPIAXI_API_AUTH_KEY` (upstream detail API, injected via `createApp` → `setAipiaxiAuthKey`). Never hard-code them.
 - Limits: `/api/*` JSON bodies ≤ 1MB (`/api/import` 40MB, `/api/import-file` own limit); model-spending POSTs (annotate, analysis, ai-style, upload) are rate-limited per user (6/min) and per IP (15/min), admins exempt (`src/http/rate-limit.ts`).
-- Tags: `tags:{id}` / `tagsug:{id}:{slug}` are outside contentHash; changing them never invalidates caches. Backfill: `node --env-file=.env src/cli/backfill-tags.ts [--generate]` (dry-run by default).
+- Tags: `tags:{id}` / `tagsug:{id}:{slug}` are outside contentHash; changing them never invalidates caches. Backfill: `node --env-file=.env src/cli/backfill-tags.ts [--generate]` (dry-run by default). New scripts are tagged in the background on save (`AutoTagger`, wired in `server-node.ts` via `script-events.ts`); the `pia-tag-backfill.timer` (04:00 Asia/Shanghai, `scripts/systemd/`) is the safety net, max 30/run.
 - Deploy: `scripts/deploy.sh --smoke-script <id>` (backup → upload → restart → smoke → auto-rollback).
 
 ## Deploy (production = piaxi.fun)

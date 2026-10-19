@@ -17,7 +17,7 @@
 import { activeLlmKey, loadConfig, type AppConfig } from "../config.ts";
 import { fetchArticleDetail, setAipiaxiAuthKey } from "../core/fetcher.ts";
 import { configForTask } from "../core/settings.ts";
-import { generateTags, loadTags, saveAiTags, tagInputFingerprint, TAG_PROMPT_VERSION, type TagDoc } from "../core/tags.ts";
+import { generateTags, knownUpstreamTags, loadTags, saveAiTags, tagInputFingerprint, TAG_PROMPT_VERSION, type TagDoc } from "../core/tags.ts";
 import { FsStore } from "../storage/fs-store.ts";
 import { getJson, type KVStore } from "../storage/types.ts";
 import type { ArticleRecord, ScriptDoc } from "../types.ts";
@@ -107,7 +107,7 @@ export async function runBackfill(
     if (prev?.source === "manual") { stats.manual++; continue; }
     const article = await getJson<ArticleRecord>(store, `article:${id}`);
     // 已打过标签的本:当时用的上游 tag 已存进标签(空数组不存);新本优先用入库时保存的上游 tag
-    const known = prev ? (prev.upstreamTags ?? []) : (article?.upstreamTags ?? null);
+    const known = knownUpstreamTags(prev, article?.upstreamTags);
     const fp = await tagInputFingerprint(doc, known ?? []);
     if (!opts.force && prev && prev.tagPromptVersion === TAG_PROMPT_VERSION && prev.inputFingerprint === fp) {
       stats.upToDate++;
