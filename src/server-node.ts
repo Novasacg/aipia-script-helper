@@ -22,14 +22,16 @@ const app = createApp({
 // HTML 永远 no-store(防旧页面);字体文件名/字体 CSS 带版本或内容稳定,允许长期缓存。
 // 其他 js/css 暂保留短缓存 5 分钟,避免忘记 bump ?v 时旧前端卡太久。
 // CSP:script 只允许本源 + 两页内联主题防闪 IIFE(sha256 hash);style 放行 inline(admin.html 有内联样式);
-// img 放行 https(aipiaxi CDN 图片)+ data;frame-ancestors none 防点击劫持。
+// img 只放行本源、data: 与剧本插图实际用到的图床(2026-10-19 扫描线上 script/article:static.aipiaxi.com 为主,
+// 个别老本引用 img.baidu.com);新增图源时在 IMG_HOSTS 补充。frame-ancestors none 防点击劫持。
+export const IMG_HOSTS = ["https://static.aipiaxi.com", "https://img.baidu.com"];
 const THEME_IIFE_HASH = "fzDgezceHGUTWTwB8yVXX6BZEzSicKAPB9w9hU5DB3I=";
 const CSP = [
   "default-src 'self'",
   `script-src 'self' 'sha256-${THEME_IIFE_HASH}'`,
   "style-src 'self' 'unsafe-inline'",
   "font-src 'self'",
-  "img-src 'self' data: https:",
+  `img-src 'self' data: ${IMG_HOSTS.join(" ")}`,
   "connect-src 'self'",
   "base-uri 'self'",
   "form-action 'self'",
