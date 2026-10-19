@@ -213,6 +213,7 @@ test("admin settings:GET 返回精确公开 DTO 且不泄露原始 API Key", asy
     tasks: [
       { key: "annotate", label: "台词标注" },
       { key: "analysis", label: "剧本分析" },
+      { key: "aiStyle", label: "AI 写作判断", fallback: "analysis" },
       { key: "moderate", label: "上传审核" },
       { key: "structure", label: "上传结构化" },
     ],

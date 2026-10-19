@@ -39,19 +39,28 @@ export interface ResolvedLlmPreset extends LlmPreset {
   openaiFormat: OpenAICompatFormat;
 }
 
-/** 需要调用大模型的 4 类任务 */
-export type LlmTask = "annotate" | "analysis" | "moderate" | "structure";
+/** 需要调用大模型的任务 */
+export type LlmTask = "annotate" | "analysis" | "aiStyle" | "moderate" | "structure";
 export const LLM_TASKS: LlmTask[] = [
   "annotate",
   "analysis",
+  "aiStyle",
   "moderate",
   "structure",
 ];
 export const TASK_LABELS: Record<LlmTask, string> = {
   annotate: "台词标注",
   analysis: "剧本分析",
+  aiStyle: "AI 写作判断",
   moderate: "上传审核",
   structure: "上传结构化",
+};
+/**
+ * 任务未单独指定时先跟随的另一任务(再回落默认预设)。
+ * AI 写作判断原先与剧本分析共用模型；未单独分配时保持原行为,旧缓存照常命中。
+ */
+export const TASK_FALLBACK: Partial<Record<LlmTask, LlmTask>> = {
+  aiStyle: "analysis",
 };
 
 /** 旧结构字段类型(仅用于读时迁移) */
@@ -293,6 +302,7 @@ function normalize(raw: RawSettings | null): AdminSettings {
   if (analysisAssignment !== undefined) assignments.analysis = analysisAssignment;
   if (rawAssignments.moderate !== undefined) assignments.moderate = rawAssignments.moderate;
   if (rawAssignments.structure !== undefined) assignments.structure = rawAssignments.structure;
+  if (rawAssignments.aiStyle !== undefined) assignments.aiStyle = rawAssignments.aiStyle;
 
   const {
     providers: _legacyProviders,
@@ -418,7 +428,8 @@ export function presetToConfig(base: AppConfig, p: ResolvedLlmPreset): AppConfig
 
 /** 任务实际生效的预设:任务分配 → 默认预设 → null(回落 .env) */
 export function resolvePreset(s: AdminSettings, task: LlmTask): ResolvedLlmPreset | null {
-  const id = s.assignments[task] ?? s.defaultPreset;
+  const fallback = TASK_FALLBACK[task];
+  const id = s.assignments[task] ?? (fallback ? s.assignments[fallback] : null) ?? s.defaultPreset;
   const preset = s.presets.find((p) => p.id === id);
   if (!preset) return null;
   const provider = s.providers.find((p) => p.id === preset.providerId);

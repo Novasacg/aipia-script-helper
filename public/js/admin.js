@@ -436,7 +436,8 @@ function renderAssignments(s) {
     const tdSel = document.createElement("td");
     const sel = document.createElement("select");
     sel.setAttribute("aria-label", `${t.label}使用的模型`);
-    sel.innerHTML = presetOptions(s, s.assignments?.[t.key] ?? "", "跟随默认");
+    const fallbackLabel = t.fallback ? `跟随${s.tasks.find((x) => x.key === t.fallback)?.label ?? "默认"}` : "跟随默认";
+    sel.innerHTML = presetOptions(s, s.assignments?.[t.key] ?? "", fallbackLabel);
     sel.onchange = () => saveAssignment(t.key, sel.value);
     tdSel.append(sel);
     tr.append(tdName, tdSel);
@@ -463,8 +464,8 @@ function setDatalist(dl, models) {
 }
 
 function usedByLabels(s, presetId) {
-  const eff = (key) => s.assignments?.[key] ?? s.defaultPreset ?? null;
-  return (s.tasks ?? []).filter((t) => eff(t.key) === presetId).map((t) => t.label);
+  const eff = (t) => s.assignments?.[t.key] ?? (t.fallback ? s.assignments?.[t.fallback] : null) ?? s.defaultPreset ?? null;
+  return (s.tasks ?? []).filter((t) => eff(t) === presetId).map((t) => t.label);
 }
 
 /* 供应商分组:每个供应商一张卡,旗下模型嵌在卡内,卡内直接加/改模型 */

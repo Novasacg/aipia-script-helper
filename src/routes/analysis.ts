@@ -32,9 +32,19 @@ import type { KVStore } from "../storage/types.ts";
 
 class AnalysisQuotaError extends Error {}
 
-async function cachedAiStyle(store: KVStore, doc: ScriptDoc, llmConfig: AppConfig) {
-  const identity = await aiStyleIdentity(doc, aiStyleConfigFingerprint(llmConfig));
-  return { identity, doc: await loadAiStyle(store, identity) };
+/**
+ * AI 写作判断有独立任务模型(aiStyle,未分配时跟随剧本分析)。
+ * 切换模型后，旧模型(剧本分析模型)生成的结果仍可读，不让已有分数消失、不重复扣配额;
+ * 只有显式 force 重新评估才用新模型覆盖。
+ */
+async function cachedAiStyle(store: KVStore, doc: ScriptDoc, styleConfig: AppConfig, legacyConfig?: AppConfig) {
+  const identity = await aiStyleIdentity(doc, aiStyleConfigFingerprint(styleConfig));
+  const current = await loadAiStyle(store, identity);
+  if (current || !legacyConfig) return { identity, doc: current };
+  const legacyFingerprint = aiStyleConfigFingerprint(legacyConfig);
+  if (legacyFingerprint === identity.configFingerprint) return { identity, doc: null };
+  const legacy = await loadAiStyle(store, await aiStyleIdentity(doc, legacyFingerprint));
+  return { identity, doc: legacy };
 }
 
 /** 分析视图附带 AI 写作判断(如有);旧分析没有时前端可单独补算。 */
@@ -58,7 +68,7 @@ export function analysisRoutes(deps: AppDeps): Hono<AppEnv> {
     const cached = await loadAnalysisCacheState(store, cacheIdentity);
     if (!cached.scriptCurrent) return c.json({ error: "未找到该剧本" }, 404);
     if (!cached.doc) return c.json(null);
-    const style = await cachedAiStyle(store, doc, llmConfig);
+    const style = await cachedAiStyle(store, doc, await configForTask(store, config, "aiStyle"), llmConfig);
     return c.json(withAiStyle(analysisView(cached.doc), style.doc));
   });
 
@@ -68,11 +78,12 @@ export function analysisRoutes(deps: AppDeps): Hono<AppEnv> {
     if (!doc) return c.json({ error: "未找到该剧本" }, 404);
     const body = await c.req.json().catch(() => ({}));
     const force = body.force === true;
-    const llmConfig = await configForTask(store, config, "analysis");
-    const style = await cachedAiStyle(store, doc, llmConfig);
+    const analysisConfig = await configForTask(store, config, "analysis");
+    const llmConfig = await configForTask(store, config, "aiStyle");
+    const style = await cachedAiStyle(store, doc, llmConfig, analysisConfig);
     if (style.doc && !force) return c.json({ aiStyle: aiStyleView(style.doc), fromCache: true });
     if (!activeLlmKey(llmConfig)) {
-      return c.json({ error: "剧本分析未配置可用模型(管理员可在后台「AI 模型」配置)" }, 400);
+      return c.json({ error: "AI 写作判断未配置可用模型(管理员可在后台「AI 模型」配置)" }, 400);
     }
     const identity = c.get("identity");
     const generate = async (signal: AbortSignal): Promise<AiStyleDoc> => {
@@ -118,6 +129,7 @@ export function analysisRoutes(deps: AppDeps): Hono<AppEnv> {
     const body = await c.req.json().catch(() => ({}));
     const force = body.force === true;
     const llmConfig = await configForTask(store, config, "analysis");
+    const styleConfig = await configForTask(store, config, "aiStyle");
     const fingerprint = analysisConfigFingerprint(llmConfig);
     const cacheIdentity = await analysisCacheIdentity(doc, fingerprint);
     const key = cacheIdentity.key;
@@ -126,7 +138,7 @@ export function analysisRoutes(deps: AppDeps): Hono<AppEnv> {
     if (!cached.scriptCurrent) return c.json({ error: "未找到该剧本" }, 404);
     if (!force) {
       if (cached.doc) {
-        const style = await cachedAiStyle(store, doc, llmConfig);
+        const style = await cachedAiStyle(store, doc, styleConfig, llmConfig);
         return c.json({ ...withAiStyle(analysisView(cached.doc), style.doc), fromCache: true });
       }
     }
@@ -153,14 +165,15 @@ export function analysisRoutes(deps: AppDeps): Hono<AppEnv> {
       const abortStyle = () => styleController.abort(sharedSignal.reason);
       sharedSignal.addEventListener("abort", abortStyle, { once: true });
       const stylePromise = (async () => {
-        const style = await cachedAiStyle(store, doc, llmConfig);
+        const style = await cachedAiStyle(store, doc, styleConfig, llmConfig);
         if (style.doc && !force) return style.doc;
+        if (!activeLlmKey(styleConfig)) return null;
         return persistAiStyle(store, style.identity,
-          await judgeAiStyle(doc, llmConfig, style.identity, undefined, styleController.signal));
+          await judgeAiStyle(doc, styleConfig, style.identity, undefined, styleController.signal));
       })().catch((error: unknown) => {
         if (!styleController.signal.aborted) {
           console.warn("[ai-style] generation failed alongside analysis", {
-            scriptId: doc.id, model: llmConfig.model, reason: error instanceof Error ? error.message : String(error),
+            scriptId: doc.id, model: styleConfig.model, reason: error instanceof Error ? error.message : String(error),
           });
         }
         return null;
