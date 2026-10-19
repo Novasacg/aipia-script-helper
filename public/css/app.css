@@ -679,8 +679,54 @@ mark {
   font: 0.72em/1.4 ui-monospace, "SF Mono", Menlo, monospace; color: var(--muted);
   border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; margin-right: 6px; vertical-align: 0.08em;
 }
-.dialogue.mine { background: var(--accent-soft); border-left-color: currentColor; }
+/* 我的台词:白色圆角卡片 + 很淡的分层柔影,像纸片轻轻浮起;正文底色同时稍稍压暗,让白卡片看得出来 */
+:root {
+  --mine-page: color-mix(in srgb, var(--surface) 35%, var(--surface-3));
+  --mine-card: #ffffff;
+  --mine-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    0 0 0 1px rgba(70, 50, 25, 0.07),
+    0 1px 2px rgba(70, 50, 25, 0.07),
+    0 4px 12px -6px rgba(70, 50, 25, 0.2);
+  --mine-shadow-hover:
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    0 0 0 1px rgba(70, 50, 25, 0.1),
+    0 1px 2px rgba(70, 50, 25, 0.08),
+    0 6px 16px -6px rgba(70, 50, 25, 0.24);
+}
+:root[data-theme="dark"] {
+  --mine-page: var(--surface);
+  --mine-card: var(--surface-3);
+  --mine-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.06),
+    0 0 0 1px rgba(0, 0, 0, 0.35),
+    0 1px 2px rgba(0, 0, 0, 0.35),
+    0 6px 14px -8px rgba(0, 0, 0, 0.7);
+  --mine-shadow-hover:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 0 0 1px rgba(0, 0, 0, 0.4),
+    0 1px 2px rgba(0, 0, 0, 0.4),
+    0 8px 18px -8px rgba(0, 0, 0, 0.8);
+}
+@media screen {
+  body.has-mine #reader { background: var(--mine-page); }
+  body.has-mine #reader-header { background: var(--mine-page); }
+}
+.dialogue.mine {
+  background: var(--mine-card); border-radius: 12px; box-shadow: var(--mine-shadow);
+  padding-top: 7px; padding-bottom: 7px; margin-top: 6px; margin-bottom: 8px;
+}
 .dialogue.mine .text { font-size: 1.05em; }
+.dialogue.mine { transition: none; }
+/* content-visibility:auto 自带绘制裁剪,会切掉卡片伸出去的圆角和阴影;我的台词所在块照常渲染 */
+#reader > .line-block:has(> .dialogue.mine) { content-visibility: visible; }
+/* 「我的下一句」跳到的行:卡片外圈闪一下描边,不盖掉卡片本身 */
+@keyframes mine-flash {
+  0% { outline-color: var(--accent); }
+  100% { outline-color: transparent; }
+}
+.dialogue.mine.jump-flash { outline: 2px solid transparent; outline-offset: 2px; animation: mine-flash 1.6s ease-out; }
+@media (prefers-reduced-motion: reduce) { .dialogue.mine.jump-flash { animation: none; outline-color: var(--accent); } }
 body.has-mine .dialogue:not(.mine) .text { color: var(--ink-soft) !important; }
 
 /* ── 标注:演/景/心。缩进到台词文字的起点,标签用浅底彩字,不和正文抢视线 ── */
@@ -714,7 +760,10 @@ body.has-mine .dialogue:not(.mine) + .ann-bar.pinned { display: block; }
   color: var(--accent-ink); font-size: 0.75em; line-height: 1.6;
 }
 .dialogue.ann-foldable.ann-open::after { content: "▾"; }
-@media (hover: hover) { .dialogue.ann-foldable:hover { background: var(--accent-soft); } }
+@media (hover: hover) {
+  .dialogue.ann-foldable:hover { background: var(--accent-soft); }
+  .dialogue.mine.ann-foldable:hover { background: var(--mine-card); box-shadow: var(--mine-shadow-hover); }
+}
 .dialogue.ann-foldable:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 /* ── 剧本分析:宽屏右侧栏(可收起),窄屏从右侧/底部弹出 ── */
@@ -1062,7 +1111,7 @@ body:not(.analysis-open) #analysis-panel { display: none; }
 .pia-export-root .dialogue { display: flex; gap: 8px; align-items: baseline; padding: 1px 0; margin: 0 0 1px; border-left: none; border-radius: 0; }
 .pia-export-root .dialogue .role { flex: none; font-weight: 600; white-space: nowrap; }
 .pia-export-root .dialogue .text { white-space: pre-line; color: var(--ink) !important; }
-.pia-export-root .dialogue.mine { background: none; }
+.pia-export-root .dialogue.mine { background: none; box-shadow: none; border-radius: 0; margin-top: 0; padding-top: 1px; padding-bottom: 1px; }
 .pia-export-root.export-mine .dialogue.mine {
   background: var(--accent-soft); border-left: 2.5px solid var(--accent);
   padding-left: 7px; margin-left: -9px;
@@ -1180,7 +1229,7 @@ body.has-mine .pia-export-root .dialogue:not(.mine) .text { color: var(--ink) !i
   .line-block, .para, .announce, .prelude, .char-card, .ann-bar { break-inside: avoid; }
   .heading, .prelude { break-after: avoid; } /* 标题不孤悬在页尾 */
   .dialogue { padding: 1px 0; margin: 0 0 1px; border-left: none; }
-  .dialogue.mine { background: none; }
+  .dialogue.mine { background: none; box-shadow: none; border-radius: 0; margin-top: 0; padding-top: 1px; padding-bottom: 1px; }
   body.print-mine .dialogue.mine { background: var(--accent-soft); border-left: 2.5px solid var(--accent); padding-left: 7px; margin-left: -9px; }
   body.has-mine .dialogue:not(.mine) .text { color: var(--ink) !important; } /* 纸面不淡化其它角色 */
   .script-img { max-height: 110mm; }

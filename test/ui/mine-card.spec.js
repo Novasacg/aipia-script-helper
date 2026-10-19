@@ -1,0 +1,96 @@
+import AxeBuilder from "@axe-core/playwright";
+import { expect, test } from "@playwright/test";
+
+// 选了「我的角色」后，自己的台词是白色圆角卡片 + 淡柔影;深色、折叠可点、打印都要兼容
+
+const roles = ["林夏", "周野"];
+const lines = [
+  "雨下了一整夜，你还在等那封信？",
+  "等。信不来，我就一直等。",
+  "可你明明知道，他不会回来了。",
+  "我知道。但知道和放下，是两回事。",
+  "那你打算怎么办？",
+  "先把这盏灯点着吧，万一他认得路。",
+  "……好，我陪你。",
+  "谢谢你，阿野。",
+];
+const paragraphs = [
+  { id: "n0", index: 0, type: "narration", text: "第一场，旧城车站，雨声压住了脚步。" },
+  ...lines.map((text, i) => ({ id: `l${i}`, index: i + 1, type: "dialogue", role: roles[i % 2], text, ...(i === 5 ? { voiceEffect: true } : {}) })),
+];
+const doc = { id: "mine", title: "雨夜来信", description: "", source: "upload",
+  roles: roles.map((name, colorIndex) => ({ name, colorIndex, lineCount: 4 })), paragraphs };
+const ann = { performance: "先压住情绪，再把重音落在句尾", scene: "站台灯一明一暗", subtext: "嘴上说等，心里已经慌了" };
+const items = Object.fromEntries(["l1", "l2", "l3", "l5"].map((k) => [k, ann]));
+
+async function setup(page, { collapsed = false, theme = "light" } = {}) {
+  await page.addInitScript(({ collapsed, theme }) => {
+    localStorage.setItem("pia.token", JSON.stringify("mine-shots"));
+    localStorage.setItem("pia.theme", theme);
+    localStorage.setItem("pia.annPrefs", JSON.stringify({ performance: true, scene: true, subtext: true, collapsed }));
+  }, { collapsed, theme });
+  await page.route("**/api/**", async (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === "/api/me") return route.fulfill({ json: { name: "截图", used: 0, limit: 10 } });
+    if (pathname === "/api/scripts") return route.fulfill({ json: [{ id: "mine", title: doc.title, source: "upload", dialogueCount: 8, hasAnnotations: true }] });
+    if (pathname === "/api/scripts/mine") return route.fulfill({ json: doc });
+    if (pathname === "/api/annotations/mine") return route.fulfill({ json: { items, skipped: [], complete: true } });
+    if (pathname.startsWith("/api/analysis/")) return route.fulfill({ json: null });
+    if (pathname === "/api/tags/vocabulary") return route.fulfill({ json: { eras: [], subEras: [], genres: [], maxGenres: 3 } });
+    return route.fulfill({ status: 418, json: { error: pathname } });
+  });
+  await page.goto("/#mine");
+  await expect(page.locator("#reader-title")).toHaveText(doc.title);
+  await page.locator(".role-chip", { hasText: "周野" }).click();
+  await expect(page.locator("#reader .dialogue.mine")).toHaveCount(4);
+}
+
+const card = (page, pid) => page.locator(`#reader [data-pid="${pid}"]`);
+const style = (loc) => loc.evaluate((e) => {
+  const c = getComputedStyle(e);
+  return { radius: parseFloat(c.borderRadius), shadow: c.boxShadow, bg: c.backgroundColor };
+});
+
+for (const theme of ["light", "dark"]) {
+  test(`my lines render as a raised rounded card and pass axe contrast (${theme})`, async ({ page }) => {
+    await setup(page, { theme });
+    const mine = await style(card(page, "l1"));
+    const other = await style(card(page, "l0"));
+    expect(mine.radius).toBeGreaterThanOrEqual(10);
+    expect(mine.radius).toBeLessThanOrEqual(14);
+    expect(mine.shadow).not.toBe("none");
+    expect(other.shadow).toBe("none");
+    // 卡片底色和正文底色要拉开，不能白卡片贴白纸
+    const pageBg = await page.locator("#reader").evaluate((e) => getComputedStyle(e).backgroundColor);
+    expect(mine.bg).not.toBe(pageBg);
+    // 卡片伸出 line-block 的圆角和阴影不被 content-visibility 裁掉
+    await expect(card(page, "l1").locator("xpath=..")).toHaveCSS("content-visibility", "visible");
+    const results = await new AxeBuilder({ page }).include("#reader").withRules(["color-contrast"]).analyze();
+    expect(results.violations).toEqual([]);
+  });
+}
+
+test("folded my-line stays clickable inside the card and the jump flash keeps the card", async ({ page }) => {
+  await setup(page, { collapsed: true });
+  const line = card(page, "l3");
+  await expect(line).toHaveAttribute("role", "button");
+  await expect(line).toHaveAttribute("aria-expanded", "false");
+  await line.click();
+  await expect(line).toHaveAttribute("aria-expanded", "true");
+  expect((await style(line)).shadow).not.toBe("none");
+  await page.locator("#next-mine").click();
+  const flashed = page.locator("#reader .dialogue.mine.jump-flash");
+  await expect(flashed).toHaveCount(1);
+  expect((await style(flashed)).shadow).not.toBe("none");
+  const results = await new AxeBuilder({ page }).include("#reader").withRules(["color-contrast"]).analyze();
+  expect(results.violations).toEqual([]);
+});
+
+test("print drops the card shadow and the tinted page", async ({ page }) => {
+  await setup(page);
+  await page.emulateMedia({ media: "print" });
+  const mine = await style(card(page, "l1"));
+  expect(mine.shadow).toBe("none");
+  expect(mine.radius).toBe(0);
+  await expect(page.locator("#reader")).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+});
