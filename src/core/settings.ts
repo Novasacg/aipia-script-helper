@@ -40,7 +40,7 @@ export interface ResolvedLlmPreset extends LlmPreset {
 }
 
 /** 需要调用大模型的任务 */
-export type LlmTask = "annotate" | "analysis" | "aiStyle" | "moderate" | "structure" | "tag";
+export type LlmTask = "annotate" | "analysis" | "aiStyle" | "moderate" | "structure" | "tag" | "clutter";
 export const LLM_TASKS: LlmTask[] = [
   "annotate",
   "analysis",
@@ -48,6 +48,7 @@ export const LLM_TASKS: LlmTask[] = [
   "moderate",
   "structure",
   "tag",
+  "clutter",
 ];
 export const TASK_LABELS: Record<LlmTask, string> = {
   annotate: "台词标注",
@@ -56,6 +57,7 @@ export const TASK_LABELS: Record<LlmTask, string> = {
   moderate: "上传审核",
   structure: "上传结构化",
   tag: "分类标签",
+  clutter: "制作信息识别",
 };
 /**
  * 任务未单独指定时先跟随的另一任务(再回落默认预设)。
@@ -63,6 +65,8 @@ export const TASK_LABELS: Record<LlmTask, string> = {
  */
 export const TASK_FALLBACK: Partial<Record<LlmTask, LlmTask>> = {
   aiStyle: "analysis",
+  // 制作信息识别是和打标签同级的轻任务:未单独分配时跟随分类标签的模型
+  clutter: "tag",
 };
 
 /** 旧结构字段类型(仅用于读时迁移) */
@@ -306,6 +310,7 @@ function normalize(raw: RawSettings | null): AdminSettings {
   if (rawAssignments.structure !== undefined) assignments.structure = rawAssignments.structure;
   if (rawAssignments.aiStyle !== undefined) assignments.aiStyle = rawAssignments.aiStyle;
   if (rawAssignments.tag !== undefined) assignments.tag = rawAssignments.tag;
+  if (rawAssignments.clutter !== undefined) assignments.clutter = rawAssignments.clutter;
 
   const {
     providers: _legacyProviders,
