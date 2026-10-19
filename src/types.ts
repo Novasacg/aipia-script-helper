@@ -61,6 +61,8 @@ export interface ArticleRecord {
   articleHtml: string;
   /** 老编辑器从页面 JSON 提取的角色名(用于 `角色:台词` 识别) */
   knownRoles?: string[];
+  /** 爱Pia戏详情接口的 tag 数组(如 ["轮本","游戏","历史"]),仅作分类提示 */
+  upstreamTags?: string[];
   source: ScriptSource;
   fetchedAt: string;
 }
@@ -187,4 +189,6 @@ export interface ScriptSummary {
   roleNames: string[];
   maybeTruncated: boolean;
   hasAnnotations: boolean;
+  /** 分类标签;null = 尚未打标签,era:null = 判断不出时代 */
+  tags: { era: string | null; subEra: string | null; genres: string[] } | null;
 }

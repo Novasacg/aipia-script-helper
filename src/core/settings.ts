@@ -40,13 +40,14 @@ export interface ResolvedLlmPreset extends LlmPreset {
 }
 
 /** 需要调用大模型的任务 */
-export type LlmTask = "annotate" | "analysis" | "aiStyle" | "moderate" | "structure";
+export type LlmTask = "annotate" | "analysis" | "aiStyle" | "moderate" | "structure" | "tag";
 export const LLM_TASKS: LlmTask[] = [
   "annotate",
   "analysis",
   "aiStyle",
   "moderate",
   "structure",
+  "tag",
 ];
 export const TASK_LABELS: Record<LlmTask, string> = {
   annotate: "台词标注",
@@ -54,6 +55,7 @@ export const TASK_LABELS: Record<LlmTask, string> = {
   aiStyle: "AI 写作判断",
   moderate: "上传审核",
   structure: "上传结构化",
+  tag: "分类标签",
 };
 /**
  * 任务未单独指定时先跟随的另一任务(再回落默认预设)。
@@ -303,6 +305,7 @@ function normalize(raw: RawSettings | null): AdminSettings {
   if (rawAssignments.moderate !== undefined) assignments.moderate = rawAssignments.moderate;
   if (rawAssignments.structure !== undefined) assignments.structure = rawAssignments.structure;
   if (rawAssignments.aiStyle !== undefined) assignments.aiStyle = rawAssignments.aiStyle;
+  if (rawAssignments.tag !== undefined) assignments.tag = rawAssignments.tag;
 
   const {
     providers: _legacyProviders,

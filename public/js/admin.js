@@ -1090,6 +1090,7 @@ const ACTION_LABEL = {
   analyze: "剧本分析",
   upload: "上传导入",
   "import-bookmarklet": "书签导入",
+  "edit-tags": "编辑标签",
 };
 const fmtTime = (iso) => {
   try {

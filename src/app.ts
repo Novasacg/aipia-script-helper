@@ -11,6 +11,7 @@ import { importRoutes } from "./routes/import.ts";
 import { meRoutes } from "./routes/me.ts";
 import { scriptRoutes } from "./routes/scripts.ts";
 import { uploadRoutes } from "./routes/upload.ts";
+import { adminTagRoutes, scriptTagRoutes, tagRoutes } from "./routes/tags.ts";
 
 export type { AppDeps, AppEnv } from "./http/context.ts";
 
@@ -51,12 +52,15 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
   app.route("/api", authRoutes(deps));
   app.route("/api/me", meRoutes(deps));
   app.route("/api/scripts", scriptRoutes(deps));
+  app.route("/api/scripts", scriptTagRoutes(deps));
+  app.route("/api/tags", tagRoutes(deps));
   app.route("/api/import", importRoutes(deps));
   app.route("/api/import-file", uploadRoutes(deps));
   app.route("/api/annotations", annotateRoutes(deps));
   app.route("/api/analysis", analysisRoutes(deps));
   app.route("/api/admin", adminRoutes(deps));
   app.route("/api/admin", adminSettingsRoutes(deps));
+  app.route("/api/admin", adminTagRoutes(deps));
 
   return app;
 }

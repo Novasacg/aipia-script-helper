@@ -2,7 +2,8 @@ import type { KVStore } from "../storage/types.ts";
 import { getJson, putJson } from "../storage/types.ts";
 import type { ArticleRecord, ScriptDoc, ScriptSource, ScriptSummary } from "../types.ts";
 import { withExternalContentRefreshLock } from "./external-content-refresh.ts";
-import { articleUrl, fetchArticlePage } from "./fetcher.ts";
+import { articleUrl, fetchArticleDetail } from "./fetcher.ts";
+import { loadTags, tagKey, tagSummary } from "./tags.ts";
 import { hasAnnotationArtifacts, legacyAnnotationKey } from "./annotation-cache.ts";
 import { listLibrary, removeIdFromAllLibraries } from "./library.ts";
 import { extractPageParts, PARSER_VERSION, parseArticle } from "./parser.ts";
@@ -42,6 +43,7 @@ export interface IngestInput {
   url?: string;
   fullHtml: string;
   source: ScriptSource;
+  upstreamTags?: string[];
 }
 
 interface PreparedIngest {
@@ -62,6 +64,7 @@ async function prepareIngest(input: IngestInput): Promise<PreparedIngest> {
     description: parts.description,
     articleHtml: parts.articleHtml,
     knownRoles: parts.knownRoles,
+    ...(input.upstreamTags?.length ? { upstreamTags: input.upstreamTags } : {}),
     source: input.source,
     fetchedAt,
   };
@@ -198,11 +201,11 @@ export async function fetchAndIngest(
   return withExternalContentRefreshLock(store, token, signal, async () => {
     // 排队时可能已被管理员删除；在发起远程请求前先拒绝旧代。
     await assertScriptGenerationCurrent(store, token);
-    const fullHtml = await fetchArticlePage(id, signal);
+    const { html: fullHtml, upstreamTags } = await fetchArticleDetail(id, signal);
 
     // DOM 提取与解析可能较慢，不应阻塞删除或其他短提交。
     signal?.throwIfAborted();
-    const prepared = await prepareIngest({ id, fullHtml, source: "public-fetch" });
+    const prepared = await prepareIngest({ id, fullHtml, source: "public-fetch", upstreamTags });
 
     return commitPreparedAtGeneration(store, token, prepared, signal);
   });
@@ -225,6 +228,7 @@ async function summarize(store: KVStore, ids: string[]): Promise<ScriptSummary[]
       roleNames: doc.roles.map((r) => r.name),
       maybeTruncated: doc.maybeTruncated,
       hasAnnotations,
+      tags: tagSummary(await loadTags(store, doc.id)),
     });
   }
   return summaries;
@@ -262,9 +266,11 @@ export async function deleteScript(store: KVStore, id: string): Promise<void> {
       "ann-rag",
       "eval-an",
       "eval-an-aiprob",
+      "tagsug",
     ]) {
       for (const key of await store.list(`${ns}:${id}:`)) await store.delete(key);
     }
+    await store.delete(tagKey(id));
     await removeIdFromAllLibraries(store, id);
   });
 }

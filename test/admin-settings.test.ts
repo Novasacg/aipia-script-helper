@@ -216,6 +216,7 @@ test("admin settings:GET 返回精确公开 DTO 且不泄露原始 API Key", asy
       { key: "aiStyle", label: "AI 写作判断", fallback: "analysis" },
       { key: "moderate", label: "上传审核" },
       { key: "structure", label: "上传结构化" },
+      { key: "tag", label: "分类标签" },
     ],
     defaultDailyLimit: 12,
     uploadLimit: 6,

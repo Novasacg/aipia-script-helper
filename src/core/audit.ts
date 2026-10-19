@@ -9,7 +9,8 @@ export type AuditAction =
   | "annotate"
   | "analyze"
   | "upload"
-  | "import-bookmarklet";
+  | "import-bookmarklet"
+  | "edit-tags";
 
 export interface AuditEvent {
   ts: string;

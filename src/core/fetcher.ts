@@ -21,6 +21,8 @@ interface AipiaxiArticleDetail {
   name?: string;
   desc?: string;
   content?: string;
+  /** 作者在原站填写的标签，如 ["轮本","游戏","历史","川剧"] */
+  tag?: string[];
 }
 
 interface AipiaxiDetailResponse {
@@ -123,14 +125,26 @@ function asArticleDetail(value: unknown): AipiaxiArticleDetail | null {
   if (typeof detail.content !== "string" || !detail.content) return null;
   if (detail.name != null && typeof detail.name !== "string") return null;
   if (detail.desc != null && typeof detail.desc !== "string") return null;
+  const tag = Array.isArray(detail.tag)
+    ? detail.tag.filter((t): t is string => typeof t === "string" && t.trim() !== "").map((t) => t.trim().slice(0, 20)).slice(0, 20)
+    : undefined;
   return {
     content: detail.content,
     name: typeof detail.name === "string" ? detail.name : undefined,
     desc: typeof detail.desc === "string" ? detail.desc : undefined,
+    ...(tag ? { tag } : {}),
   };
 }
 
 export async function fetchArticlePage(id: string, clientSignal?: AbortSignal): Promise<string> {
+  return (await fetchArticleDetail(id, clientSignal)).html;
+}
+
+/** 详情接口:正文 HTML + 上游 tag(仅作分类提示)。 */
+export async function fetchArticleDetail(
+  id: string,
+  clientSignal?: AbortSignal,
+): Promise<{ html: string; upstreamTags: string[] }> {
   const apiUrl = `https://api.aipiaxi.com/article/v2/${encodeURIComponent(id)}/detail?preview=0`;
   let res: Response;
   try {
@@ -187,7 +201,7 @@ export async function fetchArticlePage(id: string, clientSignal?: AbortSignal): 
     throw new PublicFetchError("接口未返回剧本正文");
   }
 
-  return detailToHtml(id, detail);
+  return { html: detailToHtml(id, detail), upstreamTags: detail.tag ?? [] };
 }
 
 function detailToHtml(id: string, detail: AipiaxiArticleDetail): string {

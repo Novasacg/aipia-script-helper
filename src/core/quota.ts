@@ -8,7 +8,7 @@ interface QuotaRecord {
 }
 
 /** 配额种类:标注 / 分析 / 文件导入 各自独立计数 */
-export type QuotaKind = "annotate" | "analyze" | "upload";
+export type QuotaKind = "annotate" | "analyze" | "upload" | "tagsug";
 
 export const todayStr = () => new Date().toISOString().slice(0, 10);
 
