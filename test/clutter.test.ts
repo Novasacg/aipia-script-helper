@@ -268,3 +268,35 @@ test("开篇编剧/美工/版权旁白块:规则兜底", () => {
   const rules = validateClutter(d, ruleFlags(d));
   assert.ok(rules.some((r) => r.start <= 1 && r.end >= 3), JSON.stringify(rules));
 });
+
+
+test("v4 冠名/感谢:冠名句、单句感谢、人物卡后感谢一律折；报幕与标题保留", () => {
+  const d = doc("sponsor", [
+    ["heading", "【兔砸儿冠名】《红绡》"],
+    ["narration", "作者：牧山河"],
+    ["dialogue", "浪官人(饰酒肆老板)", "老板"],
+    ["narration", "该文本由兔砸儿永久冠名，禁止二传二改"],
+    ["cast", "红绡：妩媚", "红绡"],
+    ["narration", "故事简介：一段往事"],
+    ["narration", "感谢“小肋骨”的冠名！！老板大气！！"],
+    ["announce", "欢迎收听伊顿小姐独家冠名的《红绡》"],
+    ["bgm", "BGM1"],
+    ["dialogue", "谢谢你", "红绡"],
+    ["narration", "夜。"],
+  ]);
+  const r = validateClutter(d, []);
+  const folded = new Set(r.flatMap((x) => Array.from({ length: x.end - x.start + 1 }, (_, i) => x.start + i)));
+  assert.ok(folded.has(3) && folded.has(6), JSON.stringify(r));
+  for (const i of [0, 2, 4, 5, 7, 9]) assert.ok(!folded.has(i), `不应折 ${i}: ${JSON.stringify(r)}`);
+});
+
+test("v4 结尾单句感谢在剧情旁白之后也折", () => {
+  const rows: P[] = [["prelude", "《月牙疤》"]];
+  for (let i = 0; i < 70; i++) rows.push(["dialogue", `台词${i}`, "甲"]);
+  rows.push(["narration", "——完——"], ["image", "感谢各位的精彩演绎，写本后期不易，喜欢请三连支持！"], ["narration", "他转身离开。"]);
+  const d = doc("tail-thanks", rows);
+  const n = d.paragraphs.length;
+  const r = validateClutter(d, []);
+  assert.ok(r.some((x) => x.start <= n - 2 && x.end >= n - 2), JSON.stringify(r));
+  assert.ok(!r.some((x) => x.end >= n - 1), JSON.stringify(r));
+});

@@ -13,7 +13,7 @@ import type { LlmClient, LlmUsage } from "./llm-types.ts";
  * 结果存在 `clutter:{id}`,独立于 contentHash;不改剧本正文、不改段落编号，也不进入标注/分析/打标签的输入，
  * 所以不会让任何既有缓存失效。
  */
-export const CLUTTER_PROMPT_VERSION = 3;
+export const CLUTTER_PROMPT_VERSION = 4;
 export const HEAD_LINES = 60;
 export const TAIL_LINES = 30;
 const LINE_CHARS = 60;
@@ -71,7 +71,7 @@ export const CLUTTER_SYSTEM_PROMPT = `你在整理中文 pia 戏(配音剧本)�
 - 版权/授权声明:禁止转载/商用/二改、仅供学习交流、版权归属、纯属虚构、免责声明、温馨提示;
 - 联系方式与广告:QQ群/群号/微信/微博/B站视频号、招募 CV/后期、求点赞关注、工作室承接业务;
 - 剧本外的说明标签:如「一男一女古风普本」「类型:现代都市」这类分类说明，以及只起分隔作用的符号行;
-一定要收:感谢/鸣谢类小标题与名单、开篇制作组/配音组/赞助冠名行、以及「编剧：」「后期：」「美工：」「试本：」等职员行(哪怕夹在人物介绍/推荐语之后)。举例:「感谢干音提供老师:」+ 下面 CV 行;「鸣谢」+ 人名列表;「伊顿小姐 赞助冠名」「制作组：」「编剧：…」「后期：燃尔」「感谢干音老师：…」。
+一定要收:任何冠名/赞助内容(「某某冠名」「本剧由…独家赞助」「感谢某某的冠名」)、任何感谢/鸣谢/致谢内容(包括单独一句「感谢各位的精彩演绎」「感谢试本」,不论在小标题、人物介绍之前还是之后),感谢/鸣谢类小标题与名单、开篇制作组/配音组/赞助冠名行、以及「编剧：」「后期：」「美工：」「试本：」等职员行(哪怕夹在人物介绍/推荐语之后)。举例:「感谢干音提供老师:」+ 下面 CV 行;「鸣谢」+ 人名列表;「伊顿小姐 赞助冠名」「制作组：」「编剧：…」「后期：燃尔」「感谢干音老师：…」。
 一定不要选:
 - 任何角色台词、人物介绍(角色小传)、剧情旁白、场景/动作/音效提示、BGM 提示;
 - 报幕/开场白(演员要念出来的,如「欢迎收听由某某出品的…」)、剧本标题、故事简介/故事背景、演绎提示(如「有混响提示的地方再开混响」「推荐男女」「注意拉b」);
@@ -102,6 +102,17 @@ const STAFF_META_HEADING = /^(感谢|鸣谢|特别鸣谢|致谢|友情赞助|制
 export function isStaffMetaHeading(text: string): boolean {
   const t = String(text ?? "").trim();
   return Boolean(t) && STAFF_META_HEADING.test(t);
+}
+/** 冠名/赞助/感谢/鸣谢:开头/结尾窗口内一律折叠(报幕、剧本标题、台词除外) */
+const SPONSOR_THANKS = /^(特别)?(感谢|鸣谢|致谢)|^谢谢(各位|大家|老板|.{0,8}(冠名|赞助|试本|干音|支持))|冠名|赞助|永冠/;
+const SPOKEN_ANNOUNCE = /^(【?报幕】?\s*[:：]?|欢迎收听|欢迎来到)/;
+export function isSponsorThanks(p: Paragraph): boolean {
+  if (p.type === "dialogue" || p.type === "cast" || p.type === "lyrics" || p.type === "sound" || p.type === "bgm") return false;
+  const t = String(p.text ?? "").trim();
+  if (!t || !SPONSOR_THANKS.test(t) || SPOKEN_ANNOUNCE.test(t) || isProtectedClutterText(t)) return false;
+  // 带书名号的标题行(如「【某某冠名】《红绡》」)是剧本标题，保留
+  if ((p.type === "heading" || p.type === "prelude") && /《[^》]+》/.test(t)) return false;
+  return true;
 }
 /** 故事简介/演绎提示等:即使模型误选也不折叠 */
 const PROTECTED_TEXT = /^(故事(简介|背景)|简介|演绎提示|推荐[男女])|演绎提示/;
@@ -167,8 +178,22 @@ export function validateClutter(doc: ScriptDoc, ranges: ClutterRange[]): Clutter
   };
   const headRuns = runs(head);
   const tailRuns = runs([...tail].reverse()).map((r) => ({ start: Math.min(r.start, r.end), end: Math.max(r.start, r.end) }));
+  // 冠名/感谢:不论位置一律并入(扫描挡板之后的也要)
+  const keep = new Set<number>();
+  for (const r of [...headRuns, ...tailRuns]) for (let i = r.start; i <= r.end; i++) keep.add(i);
+  for (const p of [...head, ...tail]) if (isSponsorThanks(p)) keep.add(p.index);
+  const merge = (seq: Paragraph[]): ClutterRange[] => {
+    const out: ClutterRange[] = [];
+    let cur: ClutterRange | null = null;
+    for (const p of seq) {
+      if (keep.has(p.index)) {
+        if (cur) cur.end = p.index; else { cur = { start: p.index, end: p.index }; out.push(cur); }
+      } else if (!isGap(p)) cur = null;
+    }
+    return out;
+  };
   // 结尾块按正序;开头和结尾窗口不重叠，区间也不会重叠
-  const all = [...headRuns, ...tailRuns.reverse()];
+  const all = [...merge(head), ...merge(tail)];
   // 至少要有一段真正的文字(纯分隔线不算)
   return all.filter((r) => [...byIndex.values()].some((p) => p.index >= r.start && p.index <= r.end && !isGap(p)));
 }
