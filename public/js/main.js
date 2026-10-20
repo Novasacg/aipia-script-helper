@@ -1,7 +1,7 @@
 import { HttpError, annotateSSE, api, setUnauthorizedHandler, uploadFileSSE, watchAnnotationSSE } from "./api.js?v=13";
 import { applyAnnotations, clearLineToggle, initAnnotationControls, syncAnnotationToggles } from "./annotations.js?v=10";
 import { bookmarkletHref } from "./bookmarklet.js?v=3";
-import { applyMyRoles, renderScript } from "./reader.js?v=13";
+import { applyMyRoles, renderScript } from "./reader.js?v=14";
 import { createRequestScope } from "./request-scope.js?v=1";
 import { renderRoleChips, roleColor } from "./roles.js?v=4";
 import {

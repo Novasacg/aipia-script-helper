@@ -77,6 +77,28 @@ for (const theme of ["light", "dark"]) {
   });
 }
 
+test("mine card tint follows the selected role name color", async ({ page }) => {
+  await setup(page);
+  // 周野 colorIndex=1 (蓝灰)
+  const zhou = await style(card(page, "l1"));
+  const pageBg = await page.locator("#reader").evaluate((e) => getComputedStyle(e).backgroundColor);
+  expect(zhou.bg).not.toBe(pageBg);
+  await expect(card(page, "l0")).toHaveCSS("background-color", "rgba(0, 0, 0, 0)"); // 未选中不铺色
+  // 改选林夏 colorIndex=0 (赭石):先取消周野再点林夏(取消时有 background 过渡,用 toHaveCSS 等稳)
+  await page.locator(".role-chip").filter({ hasText: "周野" }).click();
+  await expect(page.locator("#reader .dialogue.mine")).toHaveCount(0);
+  await expect(card(page, "l1")).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+  await page.locator(".role-chip").filter({ hasText: "林夏" }).click();
+  await expect(page.locator("#reader .dialogue.mine")).toHaveCount(4);
+  const lin = await style(card(page, "l0"));
+  expect(lin.bg).not.toBe(pageBg);
+  expect(zhou.bg).not.toBe(lin.bg); // 不同角色名色 → 不同浅底
+  await expect(card(page, "l1")).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+  expect(lin.radius).toBe(28);
+  expect(lin.shadow).not.toMatch(/inset/);
+  expect(lin.shadow.split(/,(?![^(]*\))/).length).toBeGreaterThanOrEqual(3);
+});
+
 test("folded my-line stays clickable inside the card and the jump flash keeps the card", async ({ page }) => {
   await setup(page, { collapsed: true });
   const line = card(page, "l3");

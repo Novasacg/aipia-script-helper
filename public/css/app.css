@@ -687,26 +687,43 @@ mark {
   font: 0.72em/1.4 ui-monospace, "SF Mono", Menlo, monospace; color: var(--muted);
   border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; margin-right: 6px; vertical-align: 0.08em;
 }
-/* 我的台词:浅赭石色的胶囊卡片(左右两端大圆角)+ 几层很淡的柔影，轻轻浮起;不加内高光、不用渐变;页面底色保持不变 */
+/* 我的台词:胶囊卡片(左右大圆角)+ 柔影;底色跟随该行 --role-c 浅 tint(无则 accent);不加内高光、不用渐变;页面底色保持不变 */
 :root {
-  --mine-card: color-mix(in srgb, var(--accent) 10%, var(--surface));
+  --mine-tint: 10%;
+  --mine-ring: 14%;
+  /* 登录预览外框等无 --role-c 时用 accent 兜底 */
+  --mine-card: color-mix(in srgb, var(--accent) var(--mine-tint), var(--surface));
   --mine-shadow:
-    0 0 0 1px color-mix(in srgb, var(--accent) 14%, transparent),
+    0 0 0 1px color-mix(in srgb, var(--accent) var(--mine-ring), transparent),
     0 1px 2px rgba(90, 50, 20, 0.08),
     0 4px 12px -6px rgba(90, 50, 20, 0.24);
   --mine-pad-x: 18px; --mine-out: 10px; /* 内边距大于外扩:文字离圆弧端头有余量,卡片也不顶到正文栏边框 */
 }
 :root[data-theme="dark"] {
-  --mine-card: color-mix(in srgb, var(--accent) 17%, var(--surface));
+  --mine-tint: 17%;
+  --mine-ring: 22%;
+  --mine-card: color-mix(in srgb, var(--accent) var(--mine-tint), var(--surface));
   --mine-shadow:
-    0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent),
+    0 0 0 1px color-mix(in srgb, var(--accent) var(--mine-ring), transparent),
     0 1px 2px rgba(0, 0, 0, 0.35),
     0 6px 14px -8px rgba(0, 0, 0, 0.7);
 }
 /* 圆角上限 28px:单行时自动收成完整的半圆端头(浏览器按半高截断),三四行的长台词端头仍是大圆弧,不会变成椭圆 */
 .dialogue.mine {
-  background: var(--mine-card); border-radius: 28px; box-shadow: var(--mine-shadow);
+  /* 在元素上直接算,保证读到行内 --role-c */
+  background: color-mix(in srgb, var(--role-c, var(--accent)) var(--mine-tint), var(--surface));
+  border-radius: 28px;
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--role-c, var(--accent)) var(--mine-ring), transparent),
+    0 1px 2px rgba(90, 50, 20, 0.08),
+    0 4px 12px -6px rgba(90, 50, 20, 0.24);
   padding: 7px var(--mine-pad-x); margin: 6px calc(-1 * var(--mine-out)) 8px;
+}
+:root[data-theme="dark"] .dialogue.mine {
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--role-c, var(--accent)) var(--mine-ring), transparent),
+    0 1px 2px rgba(0, 0, 0, 0.35),
+    0 6px 14px -8px rgba(0, 0, 0, 0.7);
 }
 @media (max-width: 640px) { :root { --mine-pad-x: 14px; --mine-out: 7px; } }
 .dialogue.mine .text { font-size: 1.05em; }
@@ -936,7 +953,21 @@ body:not(.analysis-open) #analysis-panel { display: none; }
 .lp-r0 { color: var(--role-0); }
 .lp-r1 { color: var(--role-1); }
 .lp-text { color: var(--ink-soft); }
-.lp-mine { margin: 6px -10px; padding: 6px 14px; border-radius: 28px; background: var(--mine-card); box-shadow: var(--mine-shadow); }
+.lp-mine {
+  --role-c: var(--role-1); /* 示例周野=蓝灰,与阅读器同逻辑 */
+  margin: 6px -10px; padding: 6px 14px; border-radius: 28px;
+  background: color-mix(in srgb, var(--role-c) var(--mine-tint), var(--surface));
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--role-c) var(--mine-ring), transparent),
+    0 1px 2px rgba(90, 50, 20, 0.08),
+    0 4px 12px -6px rgba(90, 50, 20, 0.24);
+}
+:root[data-theme="dark"] .lp-mine {
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--role-c) var(--mine-ring), transparent),
+    0 1px 2px rgba(0, 0, 0, 0.35),
+    0 6px 14px -8px rgba(0, 0, 0, 0.7);
+}
 .lp-mine .lp-text { color: var(--ink); }
 .lp-ann { margin: 2px 0 8px calc(2em + 0.75em); padding-left: 10px; border-left: 2px solid var(--line-2); font: 12px/1.7 var(--font); color: var(--ink-soft); }
 .lp-ann > div { margin: 2px 0; }

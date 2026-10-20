@@ -28,7 +28,12 @@ export function renderScript(container, doc) {
         line.className = "dialogue para";
         line.dataset.role = p.role ?? "";
         line.dataset.pid = p.id;
-        line.style.color = colorOf.get(p.role) ?? "inherit";
+        {
+          const c = colorOf.get(p.role);
+          line.style.color = c ?? "inherit";
+          // 「我的角色」胶囊底色/描边环派生自此角色名色(浅 tint),未选中时不用
+          if (c) line.style.setProperty("--role-c", c);
+        }
         const role = document.createElement("span");
         role.className = "role";
         role.textContent = p.role ?? "?";
