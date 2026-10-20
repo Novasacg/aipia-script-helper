@@ -174,7 +174,7 @@ test("鸣谢在人物介绍之后:dialogue/cast 不阻断后续名单", () => {
   const ranges = validateClutter(d, [{ start: 3, end: 5 }]);
   assert.deepEqual(ranges, [{ start: 3, end: 5 }]);
   const rules = validateClutter(d, ruleFlags(d));
-  assert.ok(rules.some((r) => r.start <= 3 && r.end >= 4), rules);
+  assert.ok(rules.some((r) => r.start <= 3 && r.end >= 4), JSON.stringify(rules));
 });
 
 test("开篇赞助冠名与制作组:heading 制作信息可折，剧本标题与报幕保留", () => {
@@ -214,5 +214,5 @@ test("奥利奥开篇职员行可折，故事背景不折", () => {
   // 故事背景是未入选旁白，挡板之后不再扫(正文标签也扫不到，避免误伤简介)
   assert.deepEqual(validateClutter(d, [{ start: 0, end: 3 }, { start: 5, end: 8 }]), [{ start: 0, end: 3 }]);
   const rules = validateClutter(d, ruleFlags(d));
-  assert.ok(rules.some((r) => r.start === 0 && r.end >= 2), rules);
+  assert.ok(rules.some((r) => r.start === 0 && r.end >= 2), JSON.stringify(rules));
 });
