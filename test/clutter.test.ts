@@ -300,3 +300,20 @@ test("v4 结尾单句感谢在剧情旁白之后也折", () => {
   assert.ok(r.some((x) => x.start <= n - 2 && x.end >= n - 2), JSON.stringify(r));
   assert.ok(!r.some((x) => x.end >= n - 1), JSON.stringify(r));
 });
+
+
+test("v4 装饰/后置感谢标题、作者感谢段、角色名误判的感谢试本都折；剧情感谢旁白不折", () => {
+  const d = doc("deco", [
+    ["heading", "- 感谢干音 -"], ["narration", "甲、乙、丙"],
+    ["heading", "干音鸣谢"], ["narration", "丁、戊"],
+    ["dialogue", "不顾、风散。感谢宝贵意见", "感谢试本"],
+    ["narration", "因为每一天都不是自己能想象的，所以每一天都活在感谢里。所以从来就没有抱怨过。"],
+    ["heading", "感谢北北定制赐名《妄春山》"],
+    ["dialogue", "感谢你这么多年的照顾", "石头"],
+    ["narration", "作者有话说：写本不是专业的，后期也是一个人完成，感谢为此本录干音的cv们，因为你们让此本完整。"],
+  ]);
+  const r = validateClutter(d, [{ start: 0, end: 3 }]);
+  const f = new Set(r.flatMap((x) => Array.from({ length: x.end - x.start + 1 }, (_, i) => x.start + i)));
+  for (const i of [0, 1, 2, 3, 4, 6, 8]) assert.ok(f.has(i), `应折 ${i}: ${JSON.stringify(r)}`);
+  for (const i of [5, 7]) assert.ok(!f.has(i), `不应折 ${i}: ${JSON.stringify(r)}`);
+});

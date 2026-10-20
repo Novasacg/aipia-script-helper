@@ -104,15 +104,24 @@ export function isStaffMetaHeading(text: string): boolean {
   return Boolean(t) && STAFF_META_HEADING.test(t);
 }
 /** 冠名/赞助/感谢/鸣谢:开头/结尾窗口内一律折叠(报幕、剧本标题、台词除外) */
-const SPONSOR_THANKS = /^(特别)?(感谢|鸣谢|致谢)|^谢谢(各位|大家|老板|.{0,8}(冠名|赞助|试本|干音|支持))|冠名|赞助|永冠/;
+const THANKS_WORD = /感谢|鸣谢|致谢/;
+const THANKS_LEAD = /^(特别|超级|也特别|也|另外)?(感谢|鸣谢|致谢)|^谢谢(各位|大家|老板|.{0,8}(冠名|赞助|试本|干音|支持))/;
+const SPONSOR_WORD = /冠名|赞助|永冠/;
+/** 作者口吻/制作语境:旁白里的感谢只有带这些词才算制作信息(避免剧情旁白「活在感谢里」) */
+const AUTHOR_CONTEXT = /作者|写本|做本|发本|后期|干音|试本|测本|cv|CV|@|支持|此本|此篇|本子|鸣谢|冠名|一键三连/;
+const DECOR = /^[\s\-—–=*~·•_🌸✿❀★☆【\[（(「『|｜]+/;
 const SPOKEN_ANNOUNCE = /^(【?报幕】?\s*[:：]?|欢迎收听|欢迎来到)/;
+/** 冠名/赞助/感谢/鸣谢:开头/结尾窗口内一律折叠(报幕、剧本标题、剧情台词除外) */
 export function isSponsorThanks(p: Paragraph): boolean {
-  if (p.type === "dialogue" || p.type === "cast" || p.type === "lyrics" || p.type === "sound" || p.type === "bgm") return false;
+  if (p.type === "dialogue") return Boolean(p.role && THANKS_WORD.test(p.role)); // 解析把「感谢试本:名单」当成了台词
+  if (p.type === "cast" || p.type === "lyrics" || p.type === "sound" || p.type === "bgm") return false;
   const t = String(p.text ?? "").trim();
-  if (!t || !SPONSOR_THANKS.test(t) || SPOKEN_ANNOUNCE.test(t) || isProtectedClutterText(t)) return false;
-  // 带书名号的标题行(如「【某某冠名】《红绡》」)是剧本标题，保留
-  if ((p.type === "heading" || p.type === "prelude") && /《[^》]+》/.test(t)) return false;
-  return true;
+  if (!t || SPOKEN_ANNOUNCE.test(t) || isProtectedClutterText(t)) return false;
+  const core = t.replace(DECOR, "");
+  if (THANKS_LEAD.test(core)) return true;
+  if (THANKS_WORD.test(t)) return p.type !== "narration" || t.length <= 30 || AUTHOR_CONTEXT.test(t);
+  if (SPONSOR_WORD.test(t)) return !((p.type === "heading" || p.type === "prelude") && /《[^》]+》/.test(t)); // 带书名号的是剧本标题
+  return false;
 }
 /** 故事简介/演绎提示等:即使模型误选也不折叠 */
 const PROTECTED_TEXT = /^(故事(简介|背景)|简介|演绎提示|推荐[男女])|演绎提示/;
@@ -147,7 +156,7 @@ export function validateClutter(doc: ScriptDoc, ranges: ClutterRange[]): Clutter
       if (isGap(p)) continue;
       const raw = String(p.text ?? "");
       if (isProtectedClutterText(raw)) continue;
-      const staffHeading = (p.type === "heading" || p.type === "prelude") && isStaffMetaHeading(raw);
+      const staffHeading = ((p.type === "heading" || p.type === "prelude") && isStaffMetaHeading(raw)) || ((p.type === "heading" || p.type === "prelude" || p.type === "image") && isSponsorThanks(p));
       if (staffHeading || !NEVER.has(p.type)) flagged.add(p.index);
     }
   }
