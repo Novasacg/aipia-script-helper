@@ -66,8 +66,8 @@ test("误报防护：人物介绍、标题、报幕台词不折叠", () => {
   ]);
   assert.deepEqual(validateClutter(d, [{ start: 1, end: 1 }]), []);
   assert.deepEqual(validateClutter(d, [{ start: 3, end: 3 }]), []);
-  // 2 在人物介绍之后——人物介绍是正文，开头连续块到此为止
-  assert.deepEqual(validateClutter(d, [{ start: 2, end: 2 }]), []);
+  // 人物介绍不折叠，但其后的职员行仍可折(与「鸣谢在角色卡之后」同理)
+  assert.deepEqual(validateClutter(d, [{ start: 2, end: 2 }]), [{ start: 2, end: 2 }]);
 });
 
 test("误报防护：剧情旁白里出现「微信」「广告」不被规则判为制作信息", () => {
@@ -141,4 +141,78 @@ test("解析模型输出：接受对象、二元数组、单个段号;拒绝非�
   assert.deepEqual(parseClutterOutput('{"ranges":[]}'), []);
   assert.equal(parseClutterOutput('[["a","b"]]'), null);
   assert.equal(parseClutterOutput("没有"), null);
+});
+
+
+test("感谢名单:小标题与名单一并折叠，不被 heading 拆碎", () => {
+  const d = doc("yunhu", [
+    ["heading", ""], ["heading", "感谢干音提供老师:"],
+    ["narration", "侍卫:CV荒芜"], ["narration", "报幕:CV漓琛"],
+    ["heading", "感谢试本老师:"], ["narration", "大脑，北秋，皮蛋"],
+    ["heading", "感谢友情赞助:大不点"], ["heading", "角色介绍"],
+    ["narration", "推荐男女，可男男"], ["cast", "元昭: 旧朝公主", "元昭"],
+    ["dialogue", "你好", "元昭"],
+  ]);
+  const ranges = validateClutter(d, [{ start: 1, end: 6 }]);
+  assert.deepEqual(ranges, [{ start: 1, end: 6 }]);
+  // 角色介绍与演绎提示不折
+  assert.deepEqual(validateClutter(d, [{ start: 1, end: 8 }]), [{ start: 1, end: 6 }]);
+});
+
+test("鸣谢在人物介绍之后:dialogue/cast 不阻断后续名单", () => {
+  const d = doc("tiancheng", [
+    ["heading", "「理想的天秤」"],
+    ["dialogue", "29岁，曾是美院天才", "陆沉"],
+    ["dialogue", "27岁，陆沉的妻子", "林梦"],
+    ["heading", "鸣谢"],
+    ["narration", "星眠嘉宝、林梓糖、男龙套、赵轻鸿"],
+    ["narration", "小耳朵er 灵均"],
+    ["prelude", "序幕"],
+    ["narration", "清晨六点半，家里卧室/厨房"],
+    ["dialogue", "陆沉！帽子呢", "林梦"],
+  ]);
+  const ranges = validateClutter(d, [{ start: 3, end: 5 }]);
+  assert.deepEqual(ranges, [{ start: 3, end: 5 }]);
+  const rules = validateClutter(d, ruleFlags(d));
+  assert.ok(rules.some((r) => r.start <= 3 && r.end >= 4), rules);
+});
+
+test("开篇赞助冠名与制作组:heading 制作信息可折，剧本标题与报幕保留", () => {
+  const d = doc("chuantang", [
+    ["image", ""], ["heading", "穿堂惊掠琵琶声"],
+    ["heading", "同人剧情歌"], ["heading", "改编自高台树色原著同名小说"],
+    ["heading", "伊顿小姐 赞助冠名"], ["heading", ""],
+    ["narration", "制作组："], ["narration", "编剧：鹿无敌"],
+    ["narration", "配音组："], ["narration", "孟新堂：戈弈"],
+    ["heading", "欢迎收听"],
+    ["dialogue", "如果在以前…", "孟新堂"],
+    ["announce", "欢迎收听伊顿小姐独家冠名…"],
+  ]);
+  const ranges = validateClutter(d, [{ start: 2, end: 9 }]);
+  assert.deepEqual(ranges, [{ start: 2, end: 9 }]);
+  // 标题本身不因误选而折
+  const withTitle = validateClutter(d, [{ start: 1, end: 9 }]);
+  assert.equal(withTitle[0].start, 2);
+});
+
+test("奥利奥开篇职员行可折，故事背景不折", () => {
+  const d = doc("oreo", [
+    ["narration", "剧名：了不起的奥利奥第2集-戒网记"],
+    ["narration", "编剧/后期/美工：南川娜娜"],
+    ["narration", "预计时长：20分钟"],
+    ["narration", "主要角色："],
+    ["dialogue", "单身宅男", "梅弯"],
+    ["narration", "故事背景："],
+    ["narration", "假如你的猫会说话……"],
+    ["narration", "一只拥有特殊能力的小猫咪和宅男主人的故事。"],
+    ["narration", "正文"],
+    ["narration", "（早晨，卧室）"],
+    ["dialogue", "起床了", "梅弯"],
+  ]);
+  const ranges = validateClutter(d, [{ start: 0, end: 3 }]);
+  assert.deepEqual(ranges, [{ start: 0, end: 3 }]);
+  // 故事背景是未入选旁白，挡板之后不再扫(正文标签也扫不到，避免误伤简介)
+  assert.deepEqual(validateClutter(d, [{ start: 0, end: 3 }, { start: 5, end: 8 }]), [{ start: 0, end: 3 }]);
+  const rules = validateClutter(d, ruleFlags(d));
+  assert.ok(rules.some((r) => r.start === 0 && r.end >= 2), rules);
 });

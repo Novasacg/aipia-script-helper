@@ -13,8 +13,8 @@ import type { LlmClient, LlmUsage } from "./llm-types.ts";
  * 结果存在 `clutter:{id}`,独立于 contentHash;不改剧本正文、不改段落编号，也不进入标注/分析/打标签的输入，
  * 所以不会让任何既有缓存失效。
  */
-export const CLUTTER_PROMPT_VERSION = 1;
-export const HEAD_LINES = 50;
+export const CLUTTER_PROMPT_VERSION = 2;
+export const HEAD_LINES = 60;
 export const TAIL_LINES = 30;
 const LINE_CHARS = 60;
 
@@ -65,15 +65,18 @@ export function buildClutterInput(doc: ScriptDoc): string {
 
 export const CLUTTER_SYSTEM_PROMPT = `你在整理中文 pia 戏(配音剧本)的排版。给你剧本开头和结尾的若干段(每段前面是 [段号] 和段落类型)。
 找出其中「不属于剧本内容、演绎时不需要看」的制作信息段，输出它们的段号区间:
-- 制作名单:编剧/作者/策划/导演/后期/美工/宣传/校对/监制/出品方/剧团、CV/配音/人声音效名单、特别鸣谢;
-- 版权/授权声明:禁止转载/商用/二改、仅供学习交流、版权归属、纯属虚构声明;
+- 制作名单:编剧/作者/策划/导演/后期/美工/宣传/校对/监制/出品方/剧团、CV/配音/人声音效名单;小标题「制作组」「配音组」「参演CV」「试本CV」及其下面的名单行;
+- 感谢/鸣谢:「感谢…老师」「感谢试本」「感谢友情赞助」「鸣谢」「特别鸣谢」「致谢」等小标题,以及标题下的纯名单(可只有人名、顿号分隔);
+- 开篇制作/宣传信息:赞助冠名、同人剧情歌/改编说明、剧名/预计时长/主要角色等非剧情标签、选用歌曲列表;
+- 版权/授权声明:禁止转载/商用/二改、仅供学习交流、版权归属、纯属虚构、免责声明、温馨提示;
 - 联系方式与广告:QQ群/群号/微信/微博/B站视频号、招募 CV/后期、求点赞关注、工作室承接业务;
 - 剧本外的说明标签:如「一男一女古风普本」「类型:现代都市」这类分类说明，以及只起分隔作用的符号行;
+一定要收:感谢/鸣谢类小标题与名单、开篇制作组/配音组/赞助冠名行。举例:「感谢干音提供老师:」+ 下面 CV 行;「鸣谢」+ 人名列表;「伊顿小姐 赞助冠名」「制作组：」「编剧：…」。
 一定不要选:
-- 任何角色台词、人物介绍、剧情旁白、场景/动作/音效提示、BGM 提示;
-- 报幕/开场白(演员要念出来的,如「欢迎收听由某某出品的…」)、剧本标题、故事简介、演绎提示(如「有混响提示的地方再开混响」);
-- 拿不准的段落。宁可漏选，也不要错选。
-只在开头连续的一段和结尾连续的一段里选;区间两端都包含。没有就输出空数组。只输出 JSON。`;
+- 任何角色台词、人物介绍(角色小传)、剧情旁白、场景/动作/音效提示、BGM 提示;
+- 报幕/开场白(演员要念出来的,如「欢迎收听由某某出品的…」)、剧本标题、故事简介/故事背景、演绎提示(如「有混响提示的地方再开混响」「推荐男女」「注意拉b」);
+- 拿不准且像剧情/简介的段落。制作/鸣谢/感谢/版权/群号广告宁可不漏;故事简介与演绎提示宁可不动。
+开头和结尾都可以有多段制作信息(中间隔着标题/人物介绍/报幕也不要把制作信息漏掉);区间两端都包含。没有就输出空数组。只输出 JSON。`;
 
 const CLUTTER_JSON_SCHEMA = {
   type: "object", additionalProperties: false, required: ["ranges"],
@@ -90,14 +93,33 @@ export async function clutterInputFingerprint(doc: ScriptDoc): Promise<string> {
   return sha256Hex(JSON.stringify([CLUTTER_PROMPT_VERSION, CLUTTER_SYSTEM_PROMPT, buildClutterInput(doc)]));
 }
 
-/* ── 校验:把模型(或规则)给出的段号收拢成开头/结尾连续块，任何台词/人物介绍都不折叠 ── */
+/* ── 校验:把模型(或规则)给出的段号收拢成开头/结尾块，任何台词/人物介绍都不折叠 ── */
 
 /** 夹在制作信息之间不打断连续性、本身也可以一起折叠的段落 */
 const isGap = (p: Paragraph) => p.type === "boundary" || !String(p.text ?? "").trim();
-/** 不打断连续性、但永远不折叠(标题、插图) */
-const isKeptFiller = (p: Paragraph) => p.type === "prelude" || p.type === "heading" || p.type === "image";
-/** 永远不折叠的类型 */
+/** 制作/鸣谢类小标题:可以折叠，也不打断两侧名单 */
+const STAFF_META_HEADING = /^(感谢|鸣谢|特别鸣谢|致谢|友情赞助|制作组|配音组|参演\s*CV|试本\s*CV|选用歌曲|免责声明|温馨提示|剧名\s*[:：]|预计时长|主要角色)|^(正文)\s*$|(赞助|冠名)|改编自|同人(剧情歌|曲|歌)|制作[组人员表]|职员表/;
+export function isStaffMetaHeading(text: string): boolean {
+  const t = String(text ?? "").trim();
+  return Boolean(t) && STAFF_META_HEADING.test(t);
+}
+/** 故事简介/演绎提示等:即使模型误选也不折叠 */
+const PROTECTED_TEXT = /^(故事(简介|背景)|简介|演绎提示|推荐[男女])|演绎提示/;
+export function isProtectedClutterText(text: string): boolean {
+  return PROTECTED_TEXT.test(String(text ?? "").trim());
+}
+/** 开篇进入正文的小标题:碰到就停止本侧扫描 */
+const STORY_SECTION_HEADING = /^(角色介绍|人物介绍|序幕?|第[一二三四五六七八九十百零0-9]+幕)/;
+/** 不打断扫描、但默认不折叠(剧本标题、幕名、插图);制作类小标题除外 */
+const isKeptFiller = (p: Paragraph) => {
+  if (p.type === "image") return true;
+  if (p.type === "prelude" || p.type === "heading") return !isStaffMetaHeading(String(p.text ?? ""));
+  return false;
+};
+/** 永远不折叠的类型(制作类小标题除外,见 isStaffMetaHeading) */
 const NEVER: ReadonlySet<Paragraph["type"]> = new Set(["dialogue", "cast", "sound", "bgm", "lyrics", "image", "prelude", "heading"]);
+/** 正文挡板:未入选的旁白/强调/公告碰到就停;台词/人物介绍/音效等只隔开，后面若还有鸣谢名单仍可折 */
+const isStoryStop = (p: Paragraph) => ["narration", "emphasis", "announce"].includes(p.type);
 
 export function validateClutter(doc: ScriptDoc, ranges: ClutterRange[]): ClutterRange[] {
   const { head, tail } = windows(doc);
@@ -110,7 +132,13 @@ export function validateClutter(doc: ScriptDoc, ranges: ClutterRange[]): Clutter
     const inside = doc.paragraphs.filter((p) => p.index >= start && p.index <= end);
     // 区间里有任何台词(带角色)或人物介绍:整段作废，宁可不折
     if (inside.some((p) => (p.type === "dialogue" && p.role) || p.type === "cast")) continue;
-    for (const p of inside) if (!NEVER.has(p.type) && !isGap(p)) flagged.add(p.index);
+    for (const p of inside) {
+      if (isGap(p)) continue;
+      const raw = String(p.text ?? "");
+      if (isProtectedClutterText(raw)) continue;
+      const staffHeading = (p.type === "heading" || p.type === "prelude") && isStaffMetaHeading(raw);
+      if (staffHeading || !NEVER.has(p.type)) flagged.add(p.index);
+    }
   }
   const runs = (seq: Paragraph[]): ClutterRange[] => {
     const out: ClutterRange[] = [];
@@ -121,9 +149,17 @@ export function validateClutter(doc: ScriptDoc, ranges: ClutterRange[]): Clutter
         else { cur = { start: p.index, end: p.index }; out.push(cur); }
       } else if (isGap(p)) {
         // 分隔线/空段:不打断，夹在两段制作信息之间时一起折叠
-      } else if (isKeptFiller(p)) {
-        cur = null; // 标题不折叠:前后分成两块
-      } else break; // 碰到正文就停:只折开头/结尾连续的一段
+      } else if ((p.type === "heading" || p.type === "prelude") && STORY_SECTION_HEADING.test(String(p.text ?? "").trim())) {
+        break; // 角色介绍/第N幕等:正文开始
+      } else if (p.type === "dialogue" || p.type === "cast" || isKeptFiller(p)) {
+        // 人物介绍/台词/普通标题不折叠，但后面若还有鸣谢名单仍可再开一块
+        cur = null;
+      } else if (p.type === "sound" || p.type === "bgm" || p.type === "lyrics" || isStoryStop(p)) {
+        // 音效/BGM/歌词或未入选旁白:视为正文已开始，停止本侧扫描
+        break;
+      } else {
+        cur = null;
+      }
     }
     return out;
   };
@@ -137,18 +173,31 @@ export function validateClutter(doc: ScriptDoc, ranges: ClutterRange[]): Clutter
 
 /* ── 规则兜底(AI 结果还没有时用):只认非常明确的格式 ── */
 
-const STAFF = /^(原著|原作|作者|编剧|文案|策划|导演|后期|美工|美术|海报|宣传|宣发|校对|监制|出品|统筹|剪辑|混音|字幕|作曲|作词|编曲|cv|CV|配音)\s*[:：]/;
-const COPYRIGHT = /((禁止|严禁|未经).{0,16}(转载|商用|二改|改编|公演|授权|搬运))|版权(声明|归)|仅供.{0,8}(学习|交流)|纯属虚构/;
-const CONTACT = /((QQ|qq|扣扣)?群号?\s*[:：]?\s*\d{6,})|BV[0-9A-Za-z]{8,}/;
+const STAFF = /^(原著|原作|作者|编剧|文案|策划|导演|后期|美工|美术|海报|宣传|宣发|校对|监制|出品|统筹|剪辑|混音|字幕|作曲|作词|编曲|cv|CV|配音|剧名|预计时长|制作组|配音组|参演\s*CV|试本\s*CV|选用歌曲)\s*[:：／/]?/;
+const THANKS = /^(感谢|鸣谢|特别鸣谢|致谢|友情赞助)\b/;
+const COPYRIGHT = /((禁止|严禁|未经).{0,16}(转载|商用|二改|改编|公演|授权|搬运))|版权(声明|归)|仅供.{0,8}(学习|交流)|纯属虚构|免责声明|温馨提示/;
+const CONTACT = /((QQ|qq|扣扣)?群号?\s*[:：]?\s*\d{6,})|BV[0-9A-Za-z]{8,}|承接.{0,12}(业务|制作|pia)/i;
 const SEPARATOR = /^[\s\-—=*~·•❉★☆_.。]{3,}$/;
+/** 纯名单行:顿号/逗号分隔的短人名,无句号 */
+const NAME_LIST = /^[\u4e00-\u9fffA-Za-z0-9·.•\s]{1,16}([、|｜][\u4e00-\u9fffA-Za-z0-9·.•\s]{1,16})+$/;
+const ROLE_CV = /^.{1,20}[:：].{0,6}CV/;
+
+function lineIsStaff(l: string): boolean {
+  return STAFF.test(l) || THANKS.test(l) || COPYRIGHT.test(l) || CONTACT.test(l) || SEPARATOR.test(l) || NAME_LIST.test(l) || ROLE_CV.test(l) || isStaffMetaHeading(l);
+}
 
 export function ruleFlags(doc: ScriptDoc): ClutterRange[] {
   const { head, tail } = windows(doc);
   const out: ClutterRange[] = [];
   for (const p of [...head, ...tail]) {
+    const text = String(p.text ?? "").trim();
+    if ((p.type === "heading" || p.type === "prelude") && isStaffMetaHeading(text)) {
+      out.push({ start: p.index, end: p.index });
+      continue;
+    }
     if (!["narration", "emphasis", "announce"].includes(p.type)) continue;
-    const lines = String(p.text ?? "").split("\n").map((l) => l.trim()).filter(Boolean);
-    if (lines.length && lines.every((l) => STAFF.test(l) || COPYRIGHT.test(l) || CONTACT.test(l) || SEPARATOR.test(l))) {
+    const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
+    if (lines.length && lines.every(lineIsStaff)) {
       out.push({ start: p.index, end: p.index });
     }
   }
