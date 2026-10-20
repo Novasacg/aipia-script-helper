@@ -74,7 +74,10 @@ test("误报防护：剧情旁白里出现「微信」「广告」不被规则�
   const d = doc("y", [
     ["narration", "他打开微信，看到一条广告。"], ["narration", "编剧：甲"], ["dialogue", "嗯", "林"],
   ]);
-  assert.deepEqual(validateClutter(d, ruleFlags(d)), []);
+  const rules = ruleFlags(d);
+  // 剧情句不得因「微信/广告」入选；职员行仍可折
+  assert.ok(!rules.some((r) => r.start <= 0 && r.end >= 0), JSON.stringify(rules));
+  assert.deepEqual(validateClutter(d, rules), [{ start: 1, end: 1 }]);
 });
 
 test("规则兜底：只认整段都是明确格式的旁白", () => {
@@ -215,4 +218,53 @@ test("奥利奥开篇职员行可折，故事背景不折", () => {
   assert.deepEqual(validateClutter(d, [{ start: 0, end: 3 }, { start: 5, end: 8 }]), [{ start: 0, end: 3 }]);
   const rules = validateClutter(d, ruleFlags(d));
   assert.ok(rules.some((r) => r.start === 0 && r.end >= 2), JSON.stringify(rules));
+});
+
+
+test("中文感谢行:规则不受 \\b 影响；职员 heading 可折", () => {
+  const d = doc("staff-head", [
+    ["heading", "《冷庐》"],
+    ["heading", "编辑：燃尔"],
+    ["heading", "后期：燃尔"],
+    ["heading", "美工：燃尔"],
+    ["heading", "鸣谢"],
+    ["heading", "试本：酒汐，识秋"],
+    ["heading", "试本人员"],
+    ["narration", "棒棒冰 三尺"],
+    ["cast", "严：冷漠", "严"],
+    ["dialogue", "你好", "严"],
+  ]);
+  const ranges = validateClutter(d, [{ start: 1, end: 7 }]);
+  assert.deepEqual(ranges, [{ start: 1, end: 7 }]);
+  const rules = validateClutter(d, ruleFlags(d));
+  assert.ok(rules.some((r) => r.start <= 1 && r.end >= 3), JSON.stringify(rules));
+  assert.ok(rules.some((r) => r.start <= 5 && r.end >= 5), JSON.stringify(rules));
+});
+
+test("人物介绍后的感谢干音老师:规则与校验都能折", () => {
+  const d = doc("thanks-after-cast", [
+    ["dialogue", "男/女导游", "海辰"],
+    ["dialogue", "男/女程序员", "陈序"],
+    ["emphasis", "友情提示：陈序提前看本"],
+    ["narration", "感谢干音老师：许诺，绎声，弋笙（按出场顺序）"],
+    ["boundary", ""],
+    ["dialogue", "你醒啦", "陈序"],
+  ]);
+  assert.deepEqual(validateClutter(d, [{ start: 3, end: 3 }]), [{ start: 3, end: 3 }]);
+  const rules = validateClutter(d, ruleFlags(d));
+  assert.ok(rules.some((r) => r.start === 3 && r.end === 3), JSON.stringify(rules));
+});
+
+test("开篇编剧/美工/版权旁白块:规则兜底", () => {
+  const d = doc("night-fall", [
+    ["narration", "空空荡荡"],
+    ["narration", "编剧：夜糜"],
+    ["narration", "音效提供：瑚琏"],
+    ["narration", "美工：泽鹿"],
+    ["narration", "已申请国家著作权，谢绝任何形式的转载，禁止上传录音。"],
+    ["narration", "==== 角 色 ===="],
+    ["dialogue", "女主简介", "女"],
+  ]);
+  const rules = validateClutter(d, ruleFlags(d));
+  assert.ok(rules.some((r) => r.start <= 1 && r.end >= 3), JSON.stringify(rules));
 });

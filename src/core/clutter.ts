@@ -13,7 +13,7 @@ import type { LlmClient, LlmUsage } from "./llm-types.ts";
  * 结果存在 `clutter:{id}`,独立于 contentHash;不改剧本正文、不改段落编号，也不进入标注/分析/打标签的输入，
  * 所以不会让任何既有缓存失效。
  */
-export const CLUTTER_PROMPT_VERSION = 2;
+export const CLUTTER_PROMPT_VERSION = 3;
 export const HEAD_LINES = 60;
 export const TAIL_LINES = 30;
 const LINE_CHARS = 60;
@@ -71,7 +71,7 @@ export const CLUTTER_SYSTEM_PROMPT = `你在整理中文 pia 戏(配音剧本)�
 - 版权/授权声明:禁止转载/商用/二改、仅供学习交流、版权归属、纯属虚构、免责声明、温馨提示;
 - 联系方式与广告:QQ群/群号/微信/微博/B站视频号、招募 CV/后期、求点赞关注、工作室承接业务;
 - 剧本外的说明标签:如「一男一女古风普本」「类型:现代都市」这类分类说明，以及只起分隔作用的符号行;
-一定要收:感谢/鸣谢类小标题与名单、开篇制作组/配音组/赞助冠名行。举例:「感谢干音提供老师:」+ 下面 CV 行;「鸣谢」+ 人名列表;「伊顿小姐 赞助冠名」「制作组：」「编剧：…」。
+一定要收:感谢/鸣谢类小标题与名单、开篇制作组/配音组/赞助冠名行、以及「编剧：」「后期：」「美工：」「试本：」等职员行(哪怕夹在人物介绍/推荐语之后)。举例:「感谢干音提供老师:」+ 下面 CV 行;「鸣谢」+ 人名列表;「伊顿小姐 赞助冠名」「制作组：」「编剧：…」「后期：燃尔」「感谢干音老师：…」。
 一定不要选:
 - 任何角色台词、人物介绍(角色小传)、剧情旁白、场景/动作/音效提示、BGM 提示;
 - 报幕/开场白(演员要念出来的,如「欢迎收听由某某出品的…」)、剧本标题、故事简介/故事背景、演绎提示(如「有混响提示的地方再开混响」「推荐男女」「注意拉b」);
@@ -98,7 +98,7 @@ export async function clutterInputFingerprint(doc: ScriptDoc): Promise<string> {
 /** 夹在制作信息之间不打断连续性、本身也可以一起折叠的段落 */
 const isGap = (p: Paragraph) => p.type === "boundary" || !String(p.text ?? "").trim();
 /** 制作/鸣谢类小标题:可以折叠，也不打断两侧名单 */
-const STAFF_META_HEADING = /^(感谢|鸣谢|特别鸣谢|致谢|友情赞助|制作组|配音组|参演\s*CV|试本\s*CV|选用歌曲|免责声明|温馨提示|剧名\s*[:：]|预计时长|主要角色)|^(正文)\s*$|(赞助|冠名)|改编自|同人(剧情歌|曲|歌)|制作[组人员表]|职员表/;
+const STAFF_META_HEADING = /^(感谢|鸣谢|特别鸣谢|致谢|友情赞助|制作组|配音组|参演\s*CV|试本(\s*CV|\s*人员)?|选用歌曲|免责声明|温馨提示|剧名\s*[:：]|预计时长|主要角色)|^(正文)\s*$|(赞助|冠名)|改编自|同人(剧情歌|曲|歌)|制作[组人员表]|职员表|^(编辑|编剧|后期|美工|宣传|校对|监制|导演|策划|作者|原著|原作|CV|配音|试本|音效|报幕)\s*[:：／/]/
 export function isStaffMetaHeading(text: string): boolean {
   const t = String(text ?? "").trim();
   return Boolean(t) && STAFF_META_HEADING.test(t);
@@ -155,8 +155,10 @@ export function validateClutter(doc: ScriptDoc, ranges: ClutterRange[]): Clutter
         // 人物介绍/台词/普通标题不折叠，但后面若还有鸣谢名单仍可再开一块
         cur = null;
       } else if (p.type === "sound" || p.type === "bgm" || p.type === "lyrics" || isStoryStop(p)) {
-        // 音效/BGM/歌词或未入选旁白:视为正文已开始，停止本侧扫描
-        break;
+        // 音效/BGM/歌词或未入选旁白:若本侧已折过制作信息，视为正文开始并停止;
+        // 若还没折过(前面只是标题/题记/友情提示)，跳过继续找后面的职员/鸣谢
+        if (out.length > 0 || cur) break;
+        cur = null;
       } else {
         cur = null;
       }
@@ -173,9 +175,9 @@ export function validateClutter(doc: ScriptDoc, ranges: ClutterRange[]): Clutter
 
 /* ── 规则兜底(AI 结果还没有时用):只认非常明确的格式 ── */
 
-const STAFF = /^(原著|原作|作者|编剧|文案|策划|导演|后期|美工|美术|海报|宣传|宣发|校对|监制|出品|统筹|剪辑|混音|字幕|作曲|作词|编曲|cv|CV|配音|剧名|预计时长|制作组|配音组|参演\s*CV|试本\s*CV|选用歌曲)\s*[:：／/]?/;
-const THANKS = /^(感谢|鸣谢|特别鸣谢|致谢|友情赞助)\b/;
-const COPYRIGHT = /((禁止|严禁|未经).{0,16}(转载|商用|二改|改编|公演|授权|搬运))|版权(声明|归)|仅供.{0,8}(学习|交流)|纯属虚构|免责声明|温馨提示/;
+const STAFF = /^(原著|原作|作者|编剧|文案|策划|导演|后期|美工|美术|海报|宣传|宣发|校对|监制|出品|统筹|剪辑|混音|字幕|作曲|作词|编曲|音效|cv|CV|配音|编辑|试本|报幕|剧名|预计时长|制作组|配音组|参演\s*CV|试本\s*CV|选用歌曲)\s*[:：／/]?/;
+const THANKS = /^(感谢|鸣谢|特别鸣谢|致谢|友情赞助)/;
+const COPYRIGHT = /((禁止|严禁|未经|谢绝).{0,16}(转载|商用|二改|改编|公演|授权|搬运|上传))|版权(声明|归)|国家著作权|仅供.{0,8}(学习|交流|pia|PIA|娱乐)|纯属虚构|免责声明|温馨提示/;
 const CONTACT = /((QQ|qq|扣扣)?群号?\s*[:：]?\s*\d{6,})|BV[0-9A-Za-z]{8,}|承接.{0,12}(业务|制作|pia)/i;
 const SEPARATOR = /^[\s\-—=*~·•❉★☆_.。]{3,}$/;
 /** 纯名单行:顿号/逗号分隔的短人名,无句号 */
