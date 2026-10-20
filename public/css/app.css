@@ -689,8 +689,8 @@ mark {
 }
 /* 我的台词:胶囊卡片(左右大圆角)+ 柔影;底色跟随该行 --role-c 浅 tint(无则 accent);不加内高光、不用渐变;页面底色保持不变 */
 :root {
-  --mine-tint: 10%;
-  --mine-ring: 14%;
+  --mine-tint: 5%;
+  --mine-ring: 10%;
   /* 登录预览外框等无 --role-c 时用 accent 兜底 */
   --mine-card: color-mix(in srgb, var(--accent) var(--mine-tint), var(--surface));
   --mine-shadow:
@@ -700,8 +700,8 @@ mark {
   --mine-pad-x: 18px; --mine-out: 10px; /* 内边距大于外扩:文字离圆弧端头有余量,卡片也不顶到正文栏边框 */
 }
 :root[data-theme="dark"] {
-  --mine-tint: 17%;
-  --mine-ring: 22%;
+  --mine-tint: 10%;
+  --mine-ring: 16%;
   --mine-card: color-mix(in srgb, var(--accent) var(--mine-tint), var(--surface));
   --mine-shadow:
     0 0 0 1px color-mix(in srgb, var(--accent) var(--mine-ring), transparent),
