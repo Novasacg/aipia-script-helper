@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { openAIReasoningOptions } from "../src/core/llm.ts";
+import { openAIReasoningOptions } from "../src/core/llm-compat.ts";
 
-test("DeepSeek 系列启用思考但不设置推理强度", () => {
+test("DeepSeek 系列使用模型专属思考开关", () => {
   assert.deepEqual(openAIReasoningOptions("deepseek-v4-pro"), {
     thinking: { type: "enabled" },
   });
