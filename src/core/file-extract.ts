@@ -67,6 +67,23 @@ async function extractRichText(
   }
 }
 
+/** 按 BOM / UTF-8 / GB18030 解码纯文本,兼容 Windows 记事本常见的 GBK 编码剧本 */
+function decodePlainText(bytes: Uint8Array): string {
+  if (bytes.byteLength >= 2) {
+    if (bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder("utf-16le").decode(bytes);
+    if (bytes[0] === 0xfe && bytes[1] === 0xff) return new TextDecoder("utf-16be").decode(bytes);
+  }
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    try {
+      return new TextDecoder("gb18030").decode(bytes);
+    } catch {
+      return new TextDecoder("utf-8").decode(bytes);
+    }
+  }
+}
+
 /** 按文件名后缀提取纯文本，返回去除多余空白的正文。 */
 export async function extractText(
   filename: string,
@@ -74,18 +91,23 @@ export async function extractText(
   options: ExtractTextOptions = {},
 ): Promise<string> {
   if (bytes.byteLength > MAX_UPLOAD_BYTES) throw new UnsupportedFileError("文件过大(上限 20MB)");
-  const ext = (filename.split(".").pop() ?? "").toLowerCase();
+  const dot = filename.lastIndexOf(".");
+  const ext = dot > 0 && dot < filename.length - 1 ? filename.slice(dot + 1).toLowerCase() : "";
   let raw: string;
 
   ensureActive(options.signal);
   if (ext === "txt" || ext === "md") {
-    raw = new TextDecoder("utf-8").decode(bytes);
+    raw = decodePlainText(bytes);
   } else if (ext === "docx" || ext === "pdf") {
     raw = await extractRichText(ext, bytes, options);
   } else if (ext === "doc") {
     throw new UnsupportedFileError("旧版 .doc 暂不支持,请另存为 .docx 后再上传");
   } else {
-    throw new UnsupportedFileError(`不支持的文件类型:.${ext}(支持 txt / docx / pdf)`);
+    throw new UnsupportedFileError(
+      ext
+        ? `不支持的文件类型:.${ext}(支持 txt / md / docx / pdf)`
+        : "不支持的文件类型(缺少扩展名,支持 txt / md / docx / pdf)",
+    );
   }
 
   // 先按原始长度拒绝，避免为超大输出继续 split/map/join 制造多份副本。

@@ -8,17 +8,17 @@
     "start": "node --env-file-if-exists=.env src/server-node.ts",
     "test": "node --test \"test/*.test.ts\"",
     "test:ui": "playwright test --config=playwright.config.js",
-    "typecheck": "tsc --noEmit",
-    "eval:aiprob": "node scripts/eval-ai-prob.ts"
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.104.1",
-    "@hono/node-server": "^2.0.4",
-    "hono": "^4.12.25",
-    "mammoth": "^1.12.0",
+    "@breezystack/lamejs": "^1.2.7",
+    "@hono/node-server": "^2.1.5",
+    "hono": "^4.13.13",
+    "mammoth": "^1.13.0",
     "node-html-parser": "^7.1.0",
     "pdf-parse": "^2.4.5",
-    "zod": "^4.4.3"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@axe-core/playwright": "^4.12.1",
@@ -26,6 +26,7 @@
     "@types/node": "^25.9.3",
     "html2canvas": "^1.4.1",
     "jspdf": "^4.2.1",
+    "pdfmake": "0.3.15",
     "typescript": "^6.0.3"
   }
 }

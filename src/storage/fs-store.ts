@@ -3,6 +3,7 @@ import { join, dirname } from "node:path";
 import type { KVStore } from "./types.ts";
 
 const NAMESPACE_RE = /^[a-z][a-z0-9-]*$/;
+let tmpSeq = 0;
 
 function splitKey(key: string): { ns: string; name: string } {
   const idx = key.indexOf(":");
@@ -42,7 +43,8 @@ export class FsStore implements KVStore {
     const dir = dirname(file);
     await mkdir(dir, { recursive: true });
     // 同目录 tmp + rename:崩溃/杀进程不会留下半截 JSON(同文件系统上 rename 原子)。
-    const tmp = join(dir, `.${encodeURIComponent(key)}.${process.pid}.${Date.now()}.tmp`);
+    // 进程内自增序号:同毫秒并发写同一 key 时 tmp 名也不撞(否则一方 rename 报 ENOENT 或内容交错)。
+    const tmp = join(dir, `.${encodeURIComponent(key)}.${process.pid}.${Date.now()}.${++tmpSeq}.tmp`);
     try {
       await writeFile(tmp, value, "utf8");
       await rename(tmp, file);

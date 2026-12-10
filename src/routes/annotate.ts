@@ -3,7 +3,7 @@ import { modelRateLimiter } from "../http/rate-limit.ts";
 import { streamSSE, type SSEStreamingApi } from "hono/streaming";
 import type { AppDeps, AppEnv } from "../http/context.ts";
 import { activeLlmKey, type AppConfig } from "../config.ts";
-import { AnnotationJob, AnnotationJobRegistry } from "../core/annotation-jobs.ts";
+import { AnnotationJob, type AnnotationJobRegistry } from "../core/annotation-jobs.ts";
 import {
   type AnnotationCacheIdentity,
   annotationCacheIdentity,
@@ -21,6 +21,7 @@ import {
   AnnotationCheckpointSchedule,
   annotationConfigFingerprint,
 } from "../core/annotator.ts";
+import { restoreCurve } from "../core/intensity-curve.ts";
 import { consumeQuota, refundQuota } from "../core/quota.ts";
 import { loadScript } from "../core/script-service.ts";
 import { ScriptUnavailableError } from "../core/script-lifecycle.ts";
@@ -29,6 +30,16 @@ import { annotationView } from "../http/views.ts";
 import { getJson, type KVStore } from "../storage/types.ts";
 import type { AnnotationDoc, AnnotationItem, ScriptDoc } from "../types.ts";
 import type { Identity } from "../core/users.ts";
+
+function formatAnnotateErrorDetail(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const trimmed = raw.trim();
+  if (!trimmed) return "模型响应异常,请稍后重试";
+  if (/<(?:!doctype|html|head|body)\b/i.test(trimmed) || trimmed.length > 160) {
+    return "模型服务响应异常,请稍后重试";
+  }
+  return trimmed;
+}
 
 class AnnotationCancelledError extends Error {
   constructor() {
@@ -49,15 +60,13 @@ interface AnnotationRunContext {
   audit: () => void;
 }
 
-/** 解析当前剧本的标注缓存身份;剧本不存在返回 null */
-async function resolveAnnotationTarget(deps: AppDeps, id: string) {
-  const doc = await loadScript(deps.store, id);
+/** 解析当前剧本的标注缓存身份(不含模型:换模型不换键,进行中的任务照常接回);剧本不存在返回 null */
+async function resolveAnnotationTarget(store: KVStore, id: string) {
+  const doc = await loadScript(store, id);
   if (!doc) return null;
-  const llmConfig = await effectiveConfig(deps.store, deps.config);
-  const configFingerprint = annotationConfigFingerprint(llmConfig);
-  const cacheIdentity = await annotationCacheIdentity(doc, configFingerprint);
+  const cacheIdentity = await annotationCacheIdentity(doc);
   const cacheKey = await annotationCacheKey(doc.id, cacheIdentity);
-  return { doc, llmConfig, configFingerprint, cacheIdentity, cacheKey };
+  return { doc, cacheIdentity, cacheKey };
 }
 
 function runningView(job: AnnotationJob, identity: Identity) {
@@ -128,6 +137,10 @@ async function runAnnotationJob(store: KVStore, job: AnnotationJob, ctx: Annotat
         cacheValid && !force && Boolean(cached) && cached!.complete === false;
       const existingItems = isResume ? cached!.items : undefined;
       if (existingItems) job.seedItems(existingItems);
+      // 强度曲线(实验):续标沿用进度里存的那条(没有就照没有的标,前后一致);新标注/重新标注按后台开关
+      let curveStored = isResume ? cached!.intensityCurve : undefined;
+      const curve = restoreCurve(curveStored);
+      const planCurve = !isResume && llmConfig.annotationCurve === true;
       if (!activeLlmKey(llmConfig)) {
         send("error", { message: "服务端未配置 LLM API Key(管理员可在 /admin.html 配置)" });
         return;
@@ -181,6 +194,7 @@ async function runAnnotationJob(store: KVStore, job: AnnotationJob, ctx: Annotat
           items: acc,
           skipped: [],
           complete: false,
+          ...(curveStored ? { intensityCurve: curveStored } : {}),
         } satisfies AnnotationDoc, { force, aborted: isAborted(), outcome });
       const checkpointSchedule = new AnnotationCheckpointSchedule();
       let generatedItems = 0;
@@ -192,10 +206,12 @@ async function runAnnotationJob(store: KVStore, job: AnnotationJob, ctx: Annotat
         for await (const ev of annotateScript(
           doc,
           llmConfig,
-          { hint, existingItems, signal: job.signal },
+          { hint, existingItems, signal: job.signal, curve, planCurve },
         )) {
           ensureActive();
-          if (ev.type === "item") {
+          if (ev.type === "curve") {
+            curveStored = ev.curve;
+          } else if (ev.type === "item") {
             acc[ev.id] = ev.item;
             generatedItems += 1;
             generatedItemIds.push(ev.id);
@@ -287,8 +303,13 @@ async function runAnnotationJob(store: KVStore, job: AnnotationJob, ctx: Annotat
           console.error("[annotate] generation failed", {
             scriptId: doc.id, model: llmConfig.model, force, generatedItems, progressSaved,
           }, err);
+          const suffix = quotaRefunded
+            ? "(已退还配额)"
+            : progressSaved
+              ? "(已保留已标进度,可点「继续标注」免费续标)"
+              : "";
           send("error", {
-            message: `标注中断${quotaRefunded ? "(已退还配额)" : ""}:${err instanceof Error ? err.message : String(err)}`,
+            message: `标注中断${suffix}:${formatAnnotateErrorDetail(err)}`,
           });
         }
       }
@@ -299,19 +320,19 @@ async function runAnnotationJob(store: KVStore, job: AnnotationJob, ctx: Annotat
       send("cancelled", { message: "已取消标注", saved: false, refunded: false });
     } else {
       console.error("[annotate] job failed", { scriptId: doc.id, model: llmConfig.model, force }, err);
-      send("error", { message: `标注中断:${err instanceof Error ? err.message : String(err)}` });
+      send("error", { message: `标注中断:${formatAnnotateErrorDetail(err)}` });
     }
   }
 }
 
-export function annotateRoutes(deps: AppDeps): Hono<AppEnv> {
+/** jobs:进行中的标注任务,和示范朗读共用(朗读读任务里刚生成的条目,见 routes/tts.ts) */
+export function annotateRoutes(deps: AppDeps, jobs: AnnotationJobRegistry): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
   const { store } = deps;
-  const jobs = new AnnotationJobRegistry();
   const limiter = modelRateLimiter("annotate");
 
   app.get("/:id", async (c) => {
-    const target = await resolveAnnotationTarget(deps, c.req.param("id"));
+    const target = await resolveAnnotationTarget(store, c.req.param("id"));
     if (!target) return c.json({ error: "未找到该剧本" }, 404);
     const { doc: ann, scriptCurrent } = await loadAnnotationCache(store, target.doc.id, target.cacheIdentity);
     if (!scriptCurrent) return c.json({ error: "未找到该剧本" }, 404);
@@ -325,7 +346,7 @@ export function annotateRoutes(deps: AppDeps): Hono<AppEnv> {
 
   /** 只旁观、不发起:刷新后接回进行中的任务;没有任务时返回当前缓存状态 */
   app.get("/:id/stream", async (c) => {
-    const target = await resolveAnnotationTarget(deps, c.req.param("id"));
+    const target = await resolveAnnotationTarget(store, c.req.param("id"));
     if (!target) return c.json({ error: "未找到该剧本" }, 404);
     const identity = c.get("identity");
     return streamSSE(c, async (stream) => {
@@ -343,7 +364,7 @@ export function annotateRoutes(deps: AppDeps): Hono<AppEnv> {
 
   /** 显式暂停:只有发起人或管理员可以停,旁观者关页面不影响任务 */
   app.post("/:id/cancel", async (c) => {
-    const target = await resolveAnnotationTarget(deps, c.req.param("id"));
+    const target = await resolveAnnotationTarget(store, c.req.param("id"));
     if (!target) return c.json({ error: "未找到该剧本" }, 404);
     const job = jobs.get(target.cacheKey);
     if (!job) return c.json({ error: "没有进行中的标注" }, 404);
@@ -355,12 +376,14 @@ export function annotateRoutes(deps: AppDeps): Hono<AppEnv> {
   });
 
   app.post("/:id", limiter, async (c) => {
-    const target = await resolveAnnotationTarget(deps, c.req.param("id"));
+    const target = await resolveAnnotationTarget(store, c.req.param("id"));
     if (!target) return c.json({ error: "未找到该剧本" }, 404);
     const body = await c.req.json().catch(() => ({}));
     const force = Boolean(body.force);
     const hint = typeof body.hint === "string" ? body.hint : undefined;
     const identity = c.get("identity");
+    // 先取好配置:查同键任务与登记新任务之间不能有 await,否则会并发起两个同键任务
+    const llmConfig = await effectiveConfig(store, deps.config);
 
     return streamSSE(c, async (stream) => {
       // 已有同键任务(另一个标签页或别的用户发起)→ 直接旁观,不重复扣配额
@@ -379,6 +402,8 @@ export function annotateRoutes(deps: AppDeps): Hono<AppEnv> {
       });
       jobs.start(job, (started) => runAnnotationJob(store, started, {
         ...target,
+        llmConfig,
+        configFingerprint: annotationConfigFingerprint(llmConfig),
         force,
         hint,
         identity,

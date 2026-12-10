@@ -9,13 +9,12 @@
  *   --concurrency=1..8    并发,默认 4
  *   --max-tokens=N        累计 token 预算(输入+输出),默认 1000000,达到即停
  *   --max-failures=N      连续失败 N 本即中止(防止密钥失效时空转),默认 5
- *   --no-upstream         不向爱Pia戏补抓上游 tag
  *
+ * 上游 tag 只用入库时浏览器一并取回、存在 article 里的;服务器不连爱Pia戏(新服务器 IP 被它的高防拦了)。
  * 先做零成本预检:逐本比对输入指纹,全部是最新时直接退出，不创建模型客户端、不联网。
  * 每本最多调用模型 2 次(generateTags 内部),失败不重试，也不会循环。
  */
 import { activeLlmKey, loadConfig, type AppConfig } from "../config.ts";
-import { fetchArticleDetail, setAipiaxiAuthKey } from "../core/fetcher.ts";
 import { configForTask } from "../core/settings.ts";
 import { generateTags, knownUpstreamTags, loadTags, saveAiTags, tagInputFingerprint, TAG_PROMPT_VERSION, type TagDoc } from "../core/tags.ts";
 import { FsStore } from "../storage/fs-store.ts";
@@ -31,7 +30,6 @@ interface Options {
   concurrency: number;
   maxTokens: number;
   maxFailures: number;
-  upstream: boolean;
 }
 
 function positive(v: string, name: string): number {
@@ -43,13 +41,12 @@ function positive(v: string, name: string): number {
 export function parseBackfillArgs(args: string[]): Options {
   const o: Options = {
     generate: false, force: false, ids: [], limit: Infinity, maxGenerate: Infinity,
-    concurrency: 4, maxTokens: 1_000_000, maxFailures: 5, upstream: true,
+    concurrency: 4, maxTokens: 1_000_000, maxFailures: 5,
   };
   for (const a of args) {
     const [k, v = ""] = a.split("=", 2);
     if (k === "--generate") o.generate = true;
     else if (k === "--force") o.force = true;
-    else if (k === "--no-upstream") o.upstream = false;
     else if (k === "--ids") o.ids = v.split(",").map((s) => s.trim()).filter(Boolean);
     else if (k === "--limit") o.limit = positive(v, k);
     else if (k === "--max-generate") o.maxGenerate = positive(v, k);
@@ -66,13 +63,11 @@ interface Pending {
   doc: ScriptDoc;
   prev: TagDoc | null;
   upstreamTags: string[] | null;
-  fetchable: boolean;
 }
 
 async function main() {
   const opts = parseBackfillArgs(process.argv.slice(2));
   const base = loadConfig(process.env);
-  setAipiaxiAuthKey(base.aipiaxiAuthKey);
   const result = await runBackfill(new FsStore(base.dataDir), base, opts);
   if (result.aborted) process.exitCode = 2;
 }
@@ -92,8 +87,8 @@ export async function runBackfill(
   if (Number.isFinite(opts.limit)) ids = ids.slice(0, opts.limit);
 
   const stats = {
-    total: ids.length, manual: 0, upToDate: 0, pending: 0, tagged: 0, failed: 0, eraNull: 0,
-    upstreamFetched: 0, upstreamFailed: 0, skippedCap: 0, skippedBudget: 0, aborted: false,
+    total: ids.length, manual: 0, upToDate: 0, pending: 0, tagged: 0, failed: 0, eraNull: 0, missing: 0,
+    skippedCap: 0, skippedBudget: 0, aborted: false,
   };
   const tokens = { input: 0, output: 0, cacheRead: 0 };
   const failures: string[] = [];
@@ -114,8 +109,7 @@ export async function runBackfill(
       if (prev.era === null) stats.eraNull++;
       continue;
     }
-    const fetchable = !known && opts.upstream && (article?.source ?? doc.source) !== "upload" && /^\d+$/.test(id);
-    pending.push({ id, doc, prev, upstreamTags: known, fetchable });
+    pending.push({ id, doc, prev, upstreamTags: known });
   }
   stats.pending = pending.length;
 
@@ -148,27 +142,20 @@ export async function runBackfill(
     while (cursor < queue.length && !stats.aborted) {
       const item = queue[cursor++];
       if (tokens.input + tokens.output >= opts.maxTokens) { stats.skippedBudget++; continue; }
-      let upstreamTags = item.upstreamTags;
-      if (!upstreamTags && item.fetchable) {
-        try {
-          upstreamTags = (await fetchArticleDetail(item.id)).upstreamTags;
-          stats.upstreamFetched++;
-        } catch {
-          stats.upstreamFailed++;
-        }
-      }
       try {
         modelCalls++;
-        const tags = await generate(item.doc, config, upstreamTags ?? []);
+        const tags = await generate(item.doc, config, item.upstreamTags ?? []);
         tokens.input += tags.usage?.inputTokens ?? 0;
         tokens.output += tags.usage?.outputTokens ?? 0;
         tokens.cacheRead += tags.usage?.cacheReadTokens ?? 0;
         consecutiveFailures = 0;
-        if (await saveAiTags(store, item.id, tags)) {
+        const saved = await saveAiTags(store, item.id, tags);
+        if (saved === "saved") {
           stats.tagged++;
           if (tags.era === null) stats.eraNull++;
           console.log(`[tags] ${item.id} ${item.prev ? "更新" : "新增"} era=${tags.era ?? "null"} genres=${tags.genres.join(",") || "-"}`);
-        } else stats.manual++;
+        } else if (saved === "manual") stats.manual++;
+        else stats.missing++; // 生成期间剧本被彻底删除
       } catch (error) {
         stats.failed++;
         failures.push(`${item.id}: ${error instanceof Error ? error.message : String(error)}`);

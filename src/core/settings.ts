@@ -1,4 +1,5 @@
 import {
+  clampTtsCandidates,
   isOpenAIReasoningEffort,
   normalizeOpenAICompatBaseUrl,
   type AppConfig,
@@ -9,6 +10,7 @@ import {
 import type { KVStore } from "../storage/types.ts";
 import { getJson, putJson } from "../storage/types.ts";
 import { ScopedSerialLock } from "./serial-lock.ts";
+import { sanitizeVoiceLibrary, type LibraryVoice } from "./voice-library.ts";
 
 const KEY = "config:settings";
 
@@ -40,33 +42,35 @@ export interface ResolvedLlmPreset extends LlmPreset {
 }
 
 /** 需要调用大模型的任务 */
-export type LlmTask = "annotate" | "analysis" | "aiStyle" | "moderate" | "structure" | "tag" | "clutter";
+export type LlmTask = "annotate" | "analysis" | "review" | "moderate" | "structure" | "tag" | "clutter" | "direct";
 export const LLM_TASKS: LlmTask[] = [
   "annotate",
   "analysis",
-  "aiStyle",
+  "review",
   "moderate",
   "structure",
   "tag",
   "clutter",
+  "direct",
 ];
 export const TASK_LABELS: Record<LlmTask, string> = {
   annotate: "台词标注",
   analysis: "剧本分析",
-  aiStyle: "AI 写作判断",
+  review: "AI 率与剧本评分",
   moderate: "上传审核",
   structure: "上传结构化",
   tag: "分类标签",
   clutter: "制作信息识别",
+  direct: "朗读导演",
 };
-/**
- * 任务未单独指定时先跟随的另一任务(再回落默认预设)。
- * AI 写作判断原先与剧本分析共用模型；未单独分配时保持原行为,旧缓存照常命中。
- */
+/** 任务未单独指定时先跟随的另一任务(再回落默认预设)。 */
 export const TASK_FALLBACK: Partial<Record<LlmTask, LlmTask>> = {
-  aiStyle: "analysis",
+  // AI 率与剧本评分默认跟随剧本分析模型,后台也可单独指定更强的鉴评模型
+  review: "analysis",
   // 制作信息识别是和打标签同级的轻任务:未单独分配时跟随分类标签的模型
   clutter: "tag",
+  // 朗读导演和标注一样要通读整本:未单独分配时跟随台词标注的模型
+  direct: "annotate",
 };
 
 /** 旧结构字段类型(仅用于读时迁移) */
@@ -100,10 +104,25 @@ export interface AdminSettings {
   annotationStarterChunkSize: number | null;
   annotationFollowupChunkSize: number | null;
   annotationPrefetchConcurrency: number | null;
+  /** 实验:标注前先排整本强度曲线;null/false = 关 */
+  annotationCurve: boolean | null;
   /** 上传文件是否做违禁审核;null/true = 开,false = 关 */
   moderateUploads: boolean | null;
   /** 书签导入是否开启;null/true = 开,false = 关 */
   bookmarkletImportEnabled: boolean | null;
+  /** 示范朗读(Breeze TTS 2)总开关;null/true = 配齐密钥与声音即开,false = 关 */
+  ttsEnabled: boolean | null;
+  /** 以下 tts* 留空/null = 用 .env 的 BREEZE_API_KEY / BREEZE_TTS_VOICE_ID / BREEZE_TTS_MODEL / DAILY_TTS_LIMIT */
+  ttsApiKey: string | null;
+  ttsVoiceId: string | null;
+  ttsModel: string | null;
+  ttsDailyLimit: number | null;
+  /** 每句合成几遍挑最稳的(1–3);null = 用 .env 的 TTS_CANDIDATES */
+  ttsCandidates: number | null;
+  /** 朗读导演:按场说戏代替标注里的 voice;null = 用 .env 的 TTS_DIRECTOR(默认开) */
+  ttsDirector: boolean | null;
+  /** 预设音色库(按男女分):玩家在阅读页给角色选声音;空 = 所有角色都用默认声音 */
+  ttsVoiceLibrary: LibraryVoice[];
   updatedAt: string | null;
 }
 
@@ -117,6 +136,8 @@ interface RawSettings extends Partial<Omit<AdminSettings, "providers" | "presets
   assignments?: Partial<Record<LlmTask | LegacyAnalysisTask, string | null>>;
   llm?: LlmOverride | null;
   analysisLlm?: LlmOverride | null;
+  /** 旧版「按性别×年龄段自动分配声音」的格子,已改为音色库,读时丢弃 */
+  ttsVoiceSlots?: unknown;
 }
 
 const EMPTY: AdminSettings = {
@@ -132,8 +153,17 @@ const EMPTY: AdminSettings = {
   annotationStarterChunkSize: null,
   annotationFollowupChunkSize: null,
   annotationPrefetchConcurrency: null,
+  annotationCurve: null,
   moderateUploads: null,
   bookmarkletImportEnabled: null,
+  ttsEnabled: null,
+  ttsApiKey: null,
+  ttsVoiceId: null,
+  ttsModel: null,
+  ttsDailyLimit: null,
+  ttsCandidates: null,
+  ttsDirector: null,
+  ttsVoiceLibrary: [],
   updatedAt: null,
 };
 
@@ -306,11 +336,12 @@ function normalize(raw: RawSettings | null): AdminSettings {
   const assignments: AdminSettings["assignments"] = {};
   if (rawAssignments.annotate !== undefined) assignments.annotate = rawAssignments.annotate;
   if (analysisAssignment !== undefined) assignments.analysis = analysisAssignment;
+  if (rawAssignments.review !== undefined) assignments.review = rawAssignments.review;
   if (rawAssignments.moderate !== undefined) assignments.moderate = rawAssignments.moderate;
   if (rawAssignments.structure !== undefined) assignments.structure = rawAssignments.structure;
-  if (rawAssignments.aiStyle !== undefined) assignments.aiStyle = rawAssignments.aiStyle;
   if (rawAssignments.tag !== undefined) assignments.tag = rawAssignments.tag;
   if (rawAssignments.clutter !== undefined) assignments.clutter = rawAssignments.clutter;
+  if (rawAssignments.direct !== undefined) assignments.direct = rawAssignments.direct;
 
   const {
     providers: _legacyProviders,
@@ -318,6 +349,7 @@ function normalize(raw: RawSettings | null): AdminSettings {
     assignments: _legacyAssignments,
     llm: _legacyLlm,
     analysisLlm: _legacyAnalysisLlm,
+    ttsVoiceSlots: _legacyVoiceSlots,
     ...currentFields
   } = raw ?? {};
   const s: AdminSettings = {
@@ -326,6 +358,7 @@ function normalize(raw: RawSettings | null): AdminSettings {
     providers,
     presets: validPresets,
     assignments,
+    ttsVoiceLibrary: sanitizeVoiceLibrary(raw?.ttsVoiceLibrary),
   };
 
   const validPresetIds = new Set(validPresets.map((p) => p.id));
@@ -334,6 +367,8 @@ function normalize(raw: RawSettings | null): AdminSettings {
     if (s.assignments[task] && !validPresetIds.has(s.assignments[task]!)) s.assignments[task] = null;
   }
   s.openaiReasoningEffort = normalizeReasoningEffort(s.openaiReasoningEffort);
+  s.annotationCurve = typeof s.annotationCurve === "boolean" ? s.annotationCurve : null;
+  s.ttsDirector = typeof s.ttsDirector === "boolean" ? s.ttsDirector : null;
 
   if (s.presets.length === 0 && (raw?.llm || raw?.analysisLlm)) {
     if (raw.llm) {
@@ -417,6 +452,21 @@ export function applyGlobalSettings(base: AppConfig, s: AdminSettings): AppConfi
   if (s.annotationPrefetchConcurrency !== null && s.annotationPrefetchConcurrency >= 1) {
     m.annotationPrefetchConcurrency = s.annotationPrefetchConcurrency;
   }
+  if (s.annotationCurve !== null) m.annotationCurve = s.annotationCurve;
+  return m;
+}
+
+/** 示范朗读的生效配置:后台填了的项盖过 .env,留空回落;后台关掉开关 = 当作没配密钥 */
+export function resolveTtsConfig(base: AppConfig, s: AdminSettings): AppConfig {
+  const m: AppConfig = { ...base };
+  if (s.ttsApiKey) m.breezeApiKey = s.ttsApiKey;
+  if (s.ttsVoiceId) m.ttsVoiceId = s.ttsVoiceId;
+  if (s.ttsModel) m.ttsModel = s.ttsModel;
+  if (s.ttsDailyLimit !== null) m.dailyTtsLimit = s.ttsDailyLimit;
+  if (s.ttsCandidates !== null) m.ttsCandidates = clampTtsCandidates(s.ttsCandidates);
+  if (s.ttsDirector !== null) m.ttsDirector = s.ttsDirector;
+  m.ttsVoiceLibrary = s.ttsVoiceLibrary;
+  if (s.ttsEnabled === false) m.breezeApiKey = "";
   return m;
 }
 

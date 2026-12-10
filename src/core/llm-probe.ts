@@ -5,7 +5,7 @@ import {
   type OpenAICompatFormat,
 } from "../config.ts";
 import { createLlmClient } from "./llm.ts";
-import { withLightReasoning } from "./llm-compat.ts";
+import { geminiAuthHeaders, withLightReasoning } from "./llm-compat.ts";
 
 /** 测试一个供应商凭据 + 拉取它支持的模型列表(管理后台「测试连接 / 拉取模型」共用) */
 export interface ProbeInput {
@@ -91,7 +91,7 @@ export async function probeProvider(input: ProbeInput): Promise<ProbeResult> {
     input.provider === "anthropic"
       ? { "x-api-key": input.apiKey, "anthropic-version": "2023-06-01" }
       : input.openaiFormat === "gemini"
-        ? { authorization: `Bearer ${input.apiKey}`, "x-goog-api-key": input.apiKey }
+        ? geminiAuthHeaders(url, input.apiKey)
         : { authorization: `Bearer ${input.apiKey}` };
 
   try {

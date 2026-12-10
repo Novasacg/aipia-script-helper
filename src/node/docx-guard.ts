@@ -32,15 +32,15 @@ function invalidArchive(): never {
 }
 
 function invalidArchiveError(): DocxArchiveError {
-  return new DocxArchiveError("Word 文件不是有效的 DOCX 压缩包");
+  return new DocxArchiveError("Word 文件不是有效的 DOCX 压缩包,请用 Word / WPS 重新另存为 .docx 后重试");
 }
 
 function rejectZip64(): never {
-  throw new DocxArchiveError("Word 文件使用了不支持的 ZIP64 格式");
+  throw new DocxArchiveError("Word 文件使用了不支持的 ZIP64 格式,请用 Word / WPS 重新另存为 .docx 后重试");
 }
 
 function rejectEncryption(): never {
-  throw new DocxArchiveError("Word 文件包含加密内容");
+  throw new DocxArchiveError("Word 文件包含密码保护或加密内容,请取消保护后再上传");
 }
 
 function readUint16(view: DataView, offset: number): number {

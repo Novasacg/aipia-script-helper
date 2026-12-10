@@ -3,64 +3,82 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>爱Pia戏剧本辅助</title>
-<script>(function(){try{var t=localStorage.getItem('pia.theme')||'auto';var d=t==='dark'||(t==='auto'&&matchMedia('(prefers-color-scheme: dark)').matches);document.documentElement.setAttribute('data-theme',d?'dark':'light');}catch(e){}})();</script>
-<link rel="stylesheet" href="/css/font-assets.css?v=2">
-<link rel="stylesheet" href="/css/app.css?v=97">
+<meta name="color-scheme" content="light dark">
+<title>走本记</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg?v=1">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png?v=1">
+<script>(function(){try{var t=localStorage.getItem('pia.theme')||'auto';var d=t==='dark'||(t==='auto'&&matchMedia('(prefers-color-scheme: dark)').matches);var m=document.querySelector('meta[name="color-scheme"]');if(m)m.content=t==='light'||t==='dark'?t:'light dark';document.documentElement.setAttribute('data-theme',d?'dark':'light');}catch(e){}})();</script>
+<template id="shelf-assets">
+<link id="site-fonts" rel="stylesheet" href="/css/font-assets.css?v=2">
+<link rel="stylesheet" href="/css/base.css?v=7">
+<link rel="stylesheet" href="/css/app.css?v=125">
+<link rel="stylesheet" href="/css/shelf.css?v=6">
+<link rel="modulepreload" href="/js/analysis-panel.js?v=12">
+<link rel="modulepreload" href="/js/outline-dialog.js?v=5">
+<link rel="modulepreload" href="/js/book-cover.js?v=4">
+<link rel="modulepreload" href="/js/cover-sync.js?v=2">
+<link rel="modulepreload" href="/js/shelf.js?v=12">
+<link rel="modulepreload" href="/js/dialog.js?v=5">
+<link rel="modulepreload" href="/js/main.js?v=166">
+<link rel="modulepreload" href="/js/api.js?v=36">
+<link rel="modulepreload" href="/js/settings.js?v=8">
+<link rel="modulepreload" href="/js/reader.js?v=18">
+<link rel="modulepreload" href="/js/annotations.js?v=22">
+<link rel="modulepreload" href="/js/library-filter.js?v=4">
+<link rel="modulepreload" href="/js/roles.js?v=4">
+<link rel="modulepreload" href="/js/theme.js?v=7">
+<link rel="modulepreload" href="/js/reader-font.js?v=6">
+<link rel="modulepreload" href="/js/request-scope.js?v=1">
+<link rel="modulepreload" href="/js/tts.js?v=32">
+<link rel="modulepreload" href="/js/bgm.js?v=4">
+<link rel="modulepreload" href="/js/http.js?v=1">
+<link rel="modulepreload" href="/js/session.js?v=2">
+<script type="module" src="/js/main.js?v=166"></script>
+</template>
+<script>(function () {
+  var token;
+  try { token = JSON.parse(localStorage.getItem('pia.token')); } catch {}
+  if (typeof token !== 'string' || !token) {
+    document.documentElement.hidden = true;
+    location.replace('/login.html' + location.search + location.hash);
+    return;
+  }
+  document.documentElement.dataset.view = location.hash.length > 1 ? 'reader' : 'library';
+  var assets = document.getElementById('shelf-assets').content;
+  var entry = assets.querySelector('script');
+  entry.remove();
+  document.head.append(assets);
+  document.addEventListener('DOMContentLoaded', function () {
+    var script = document.createElement('script');
+    script.type = 'module';
+    script.src = entry.src;
+    document.head.append(script);
+  });
+})();</script>
 </head>
 <body>
-<dialog id="login-gate" class="login-rich" aria-labelledby="login-title" open>
-  <div class="login-shell">
-    <!-- DOM 里登录卡在前:手机单栏时表单在最上面;宽屏用 grid 把介绍放到左边 -->
-    <div class="login-card">
-      <h1 id="login-title">爱Pia戏剧本辅助</h1>
-      <p class="hint">剧本理解 · 标注 · 分析</p>
-      <input id="login-username" type="text" placeholder="账号" aria-label="账号" autocomplete="username">
-      <input id="login-password" type="password" placeholder="密码" aria-label="密码" autocomplete="current-password">
-      <button id="login-submit">登 录</button>
-      <p id="login-error" class="login-error" role="alert"></p>
-    </div>
-    <section class="login-intro" aria-labelledby="login-intro-title">
-      <p class="login-brand" aria-hidden="true"><span class="login-brand-mark">戏</span>爱Pia戏</p>
-      <h2 id="login-intro-title">把剧本读懂，再把戏演好</h2>
-      <p class="login-tagline">粘贴爱Pia戏剧本链接或本号就能导入。逐句标出表演、场景和潜台词，选好自己的角色，开本前心里就有数。</p>
-      <ul class="login-features">
-        <li><span class="lf-icon" aria-hidden="true">演</span><span><strong>演 · 景 · 心 标注</strong>每句台词配上表演提示、场景氛围和人物心理</span></li>
-        <li><span class="lf-icon" aria-hidden="true">我</span><span><strong>我的角色</strong>选好角色，自己的台词高亮显示，「我的下一句」一键跳到</span></li>
-        <li><span class="lf-icon" aria-hidden="true">架</span><span><strong>书架筛选</strong>按时代、类型快速找到想读的本</span></li>
-        <li><span class="lf-icon" aria-hidden="true">印</span><span><strong>导出 PDF</strong>带标注排版成纸面，可下载 PDF 或直接打印</span></li>
-      </ul>
-      <div class="login-preview" aria-hidden="true">
-        <p class="lp-caption">示例</p>
-        <div class="lp-line"><span class="lp-role lp-r0">林夏</span><span class="lp-text">雨下了一整夜，你还在等那封信？</span></div>
-        <div class="lp-line lp-mine"><span class="lp-role lp-r1">周野</span><span class="lp-text">等。信不来，我就一直等。</span></div>
-        <div class="lp-ann">
-          <div><span class="tag tag-perf">演</span>先压住情绪，再把重音落在句尾</div>
-          <div><span class="tag tag-scene">景</span>站台灯一明一暗，雨声压住脚步</div>
-          <div><span class="tag tag-sub">心</span>嘴上说等，心里已经慌了</div>
-        </div>
-        <div class="lp-line"><span class="lp-role lp-r0">林夏</span><span class="lp-text">可你明明知道，他不会回来了。</span></div>
-      </div>
-    </section>
-  </div>
-</dialog>
-
 <!-- 书架:首页。添加剧本、搜索、打开都在这一页完成 -->
-<div id="library" class="library" aria-labelledby="library-title" inert>
+<div id="library" class="library" inert>
   <header class="lib-top">
-    <h1 id="library-title" class="lib-brand">爱Pia戏</h1>
+    <h1 id="library-title" class="lib-brand"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 64 64" fill="none"><rect x="1" y="1" width="62" height="62" rx="16" fill="#2A2722" stroke="#474139" stroke-width="2"/><path d="M16 30.5V16H30.5" stroke="#FFFEFB" stroke-width="5.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M48 33.5V48H33.5" stroke="#D4693B" stroke-width="5.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M32 21.5C32.8 27.9 36.1 31.2 42.5 32C36.1 32.8 32.8 36.1 32 42.5C31.2 36.1 27.9 32.8 21.5 32C27.9 31.2 31.2 27.9 32 21.5Z" fill="#F6E2B3"/></svg></span>走本记</h1>
     <div class="lib-account">
       <span id="me-status" class="me-status"></span>
       <button id="account-btn" class="account-btn" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="account-menu">
         <span id="account-name" class="account-name">我的</span><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></svg>
       </button>
       <div id="account-menu" class="pop menu" hidden>
-        <p id="account-quota" class="menu-note"></p>
+        <section class="quota-panel" aria-labelledby="quota-title">
+          <h2 id="quota-title">今日用量</h2>
+          <ul id="account-quota"></ul>
+        </section>
         <div class="menu-row">
           <span class="menu-label">主题</span>
           <div class="seg theme-seg" role="radiogroup" aria-label="主题"></div>
         </div>
+        <div class="menu-sep" role="separator"></div>
+        <button id="btn-onboarding" class="menu-item" type="button">新手引导</button>
         <a id="admin-link" class="menu-item" href="/admin.html" hidden>管理后台</a>
+        <div class="menu-sep" role="separator"></div>
         <button id="btn-logout" class="menu-item" type="button">退出登录</button>
       </div>
     </div>
@@ -71,6 +89,7 @@
       <svg class="ui-icon omni-icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>
       <input id="script-url" type="search" placeholder="粘贴剧本链接或本号,也可搜索书架" data-ph-short="链接、本号或书名" aria-label="剧本链接、本号或书架搜索" autocomplete="off" enterkeyhint="go" spellcheck="false">
       <button id="omni-clear" class="omni-clear" type="button" title="清空(Esc)" aria-label="清空输入" hidden><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M7 7l10 10M17 7 7 17"/></svg></button>
+      <kbd class="omni-kbd" aria-hidden="true">/</kbd>
       <button id="btn-fetch" type="button">添加</button>
     </div>
     <p id="omni-hint" class="omni-hint" aria-live="polite"></p>
@@ -84,36 +103,60 @@
       </button>
     </div>
     <div id="bookmarklet-section" class="bookmarklet-box" hidden>
-      <p class="hint">付费或折叠的剧本抓不全时用它:生成个人书签，到已登录的爱Pia戏剧本页点一下，全文就进书架。</p>
+      <p class="hint">网页端付费或折叠的剧本抓不全时用它：生成个人书签，到已登录的原剧本页（aipiaxi.com）点一下，全文就进书架。</p>
       <p id="bm-status" class="bm-status"></p>
       <div class="bm-actions">
         <button id="bm-generate" class="chip-btn" type="button">生成书签</button>
         <button id="bm-revoke" class="chip-btn danger" type="button" hidden>停用书签</button>
       </div>
       <div id="bm-result" class="bm-result" hidden>
-        <a id="bookmarklet" class="bookmarklet" href="#" draggable="true" aria-describedby="bm-once">📥 导入爱Pia戏剧本</a>
+        <a id="bookmarklet" class="bookmarklet" href="#" draggable="true" aria-describedby="bm-once">📥 导入到走本记</a>
         <button id="bm-copy" class="chip-btn" type="button">复制书签代码</button>
         <p id="bm-once" class="hint bm-once"><b>只显示这一次。</b>离开或刷新页面后看不到，需要的话重新生成。</p>
-        <p class="hint bm-desktop">把上面的按钮<b>拖到书签栏</b>;如有旧书签，删除后换成这个。</p>
-        <p class="hint bm-mobile">手机浏览器不能拖拽:①点「复制书签代码」②随便把一个网页加成书签 ③编辑这个书签，把网址整个替换成刚复制的内容(以 javascript: 开头)④到爱Pia戏剧本页，从书签打开它。</p>
+        <p class="hint bm-desktop">把上面的按钮<b>拖到书签栏</b>，如有旧书签，删除后换成这个。</p>
+        <p class="hint bm-mobile">手机浏览器不能拖拽：①点「复制书签代码」②随便把一个网页加成书签 ③编辑这个书签，把网址整个替换成刚复制的内容（以 javascript: 开头）④到已登录的原剧本页，从书签打开它。</p>
       </div>
       <p id="bm-live" class="visually-hidden" role="status" aria-live="polite"></p>
     </div>
 
     <a id="continue-card" class="continue-card" href="#" hidden>
+      <span id="continue-cover" aria-hidden="true"></span>
       <span class="cc-label">继续阅读</span>
       <span id="continue-title" class="cc-title"></span>
       <span id="continue-meta" class="cc-meta"></span>
+      <svg class="ui-icon cc-arrow" aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>
       <span class="cc-bar" aria-hidden="true"><i id="continue-progress"></i></span>
     </a>
 
     <section class="shelf" aria-labelledby="shelf-title">
-      <h2 id="shelf-title">我的剧本 <span id="shelf-count" class="shelf-count"></span>
+      <h2 id="shelf-title" tabindex="-1">我的剧本 <span id="shelf-count" class="shelf-count"></span>
+        <span id="shelf-views" class="seg" hidden role="radiogroup" aria-label="书架视图">
+          <button type="button" role="radio" value="cover" aria-label="封面" title="封面" aria-controls="script-list" aria-checked="true"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/></svg></button>
+          <button type="button" role="radio" value="list" aria-label="列表" title="列表" aria-controls="script-list" aria-checked="false" tabindex="-1"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 7h14M5 12h14M5 17h14"/></svg></button>
+        </span>
+        <button id="btn-manage-shelf" class="chip-btn shelf-manage-toggle" type="button" aria-pressed="false" hidden>管理</button>
         <button id="btn-refresh-list" class="icon-btn" type="button" title="刷新书架" aria-label="刷新书架"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6"/></svg></button>
         <button id="btn-filter" class="chip-btn filter-toggle" type="button" aria-expanded="false" aria-controls="shelf-filter" hidden>筛选</button>
       </h2>
+      <div id="shelf-active-filters" class="shelf-active-filters" role="region" aria-label="已选筛选" hidden></div>
       <div id="shelf-filter" class="shelf-filter" data-open="false" hidden></div>
-      <ul id="script-list"><li class="empty">正在加载书架…</li></ul>
+      <div id="shelf-manage-bar" class="shelf-manage-bar" role="region" aria-label="书架管理" hidden>
+        <span id="shelf-picked" class="shelf-picked" aria-live="polite">点选要移出的剧本</span>
+        <button id="btn-shelf-pick-all" class="chip-btn" type="button">全选</button>
+        <button id="btn-shelf-pick-read" class="chip-btn" type="button" hidden></button>
+        <button id="btn-shelf-remove" class="chip-btn danger" type="button" disabled>移出书架</button>
+        <button id="btn-shelf-done" class="chip-btn" type="button">完成</button>
+      </div>
+      <ul id="script-list" data-view="cover">
+        <li class="skeleton-row"><span class="visually-hidden">正在加载书架…</span><i class="pia-skel"></i><i class="pia-skel"></i></li>
+        <li aria-hidden="true" class="skeleton-row"><i class="pia-skel"></i><i class="pia-skel"></i></li>
+        <li aria-hidden="true" class="skeleton-row"><i class="pia-skel"></i><i class="pia-skel"></i></li>
+        <li aria-hidden="true" class="skeleton-row"><i class="pia-skel"></i><i class="pia-skel"></i></li>
+        <li aria-hidden="true" class="skeleton-row"><i class="pia-skel"></i><i class="pia-skel"></i></li>
+        <li aria-hidden="true" class="skeleton-row"><i class="pia-skel"></i><i class="pia-skel"></i></li>
+        <li aria-hidden="true" class="skeleton-row"><i class="pia-skel"></i><i class="pia-skel"></i></li>
+        <li aria-hidden="true" class="skeleton-row"><i class="pia-skel"></i><i class="pia-skel"></i></li>
+      </ul>
     </section>
   </main>
 </div>
@@ -131,11 +174,11 @@
         <span id="ann-progress" class="ann-progress" hidden></span>
       </div>
       <div class="bar-toggles" role="group" aria-label="显示哪些标注">
-        <label title="演 · 表演指导:语气、节奏、重音"><input type="checkbox" data-ann-type="performance" aria-label="显示表演指导"><span class="tag tag-perf">演</span></label>
-        <label title="景 · 场景沉浸:画面、动作、位置"><input type="checkbox" data-ann-type="scene" aria-label="显示场景沉浸"><span class="tag tag-scene">景</span></label>
-        <label title="心 · 潜台词:没说出口的想法"><input type="checkbox" data-ann-type="subtext" aria-label="显示潜台词"><span class="tag tag-sub">心</span></label>
+        <label title="演 · 表演指导:基调、重音与节拍"><input type="checkbox" data-ann-type="performance" aria-label="显示表演指导"><span class="tag tag-perf">演</span></label>
+        <label title="景 · 场景沉浸:关键站位与动作变化"><input type="checkbox" data-ann-type="scene" aria-label="显示场景沉浸"><span class="tag tag-scene">景</span></label>
+        <label title="心 · 潜台词:戏眼句里没说出口的真话"><input type="checkbox" data-ann-type="subtext" aria-label="显示潜台词"><span class="tag tag-sub">心</span></label>
       </div>
-      <button id="btn-analysis" class="bar-btn" type="button" aria-expanded="false" aria-controls="analysis-panel" title="剧本分析:简介、人物、演绎建议、评分">
+      <button id="btn-analysis" class="bar-btn" type="button" aria-expanded="false" aria-controls="analysis-panel" title="BGM、剧本分析与 AI 率评分">
         <svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2.5"/><path d="M14 4v16M17 8h0M17 11h0"/></svg><span class="bar-lbl">分析</span>
       </button>
       <button id="btn-display" class="bar-btn" type="button" aria-expanded="false" aria-controls="display-panel" title="显示设置:标注、字号、主题" aria-label="显示设置">
@@ -153,14 +196,14 @@
             <label><input type="checkbox" id="toggle-scene" data-ann-type="scene"><span class="tag tag-scene">景</span>场景</label>
             <label><input type="checkbox" id="toggle-subtext" data-ann-type="subtext"><span class="tag tag-sub">心</span>潜台词</label>
           </div>
-          <label class="switch-row"><input type="checkbox" id="toggle-collapse"><span>折叠标注<small>台词行尾出现箭头,点开再看</small></span></label>
+          <label class="switch-row"><input type="checkbox" id="toggle-collapse"><span>折叠标注<small>点一下台词可展开或收起这句标注</small></span></label>
         </div>
         <div class="pop-sec">
           <div class="pop-label">正文</div>
           <div class="pop-line">
             <div class="ctrl-fontsize" role="group" aria-label="正文字号">
               <button type="button" id="font-dec" class="fs-btn" title="减小正文字号" aria-label="减小正文字号">A−</button>
-              <span id="font-val" class="fs-val">14</span>
+              <span id="font-val" class="fs-val" aria-live="polite">14</span>
               <button type="button" id="font-inc" class="fs-btn" title="增大正文字号" aria-label="增大正文字号">A+</button>
             </div>
             <button type="button" id="font-bold" class="fs-toggle" title="正文加粗" aria-pressed="false">加粗</button>
@@ -173,22 +216,28 @@
       </div>
 
       <div id="more-menu" class="pop menu" hidden>
+        <button id="btn-outline" class="menu-item" type="button">目录与查找…</button>
+        <button id="btn-review-menu" class="menu-item" type="button">AI 率与剧本评分</button>
+        <button id="btn-tts-here" class="menu-item" type="button" hidden>从这里连续朗读</button>
+        <button id="btn-tts-voices" class="menu-item" type="button" hidden>角色音色…</button>
         <button id="btn-reannotate" class="menu-item" type="button">重新标注…</button>
         <button id="btn-print" class="menu-item" type="button">导出 PDF…</button>
         <button id="btn-copy-link" class="menu-item" type="button">复制分享链接</button>
         <button id="btn-tags" class="menu-item" type="button">标签纠错…</button>
+        <button id="btn-studio" class="menu-item" type="button" hidden>做成有声剧…</button>
         <div class="menu-sep" role="separator"></div>
         <button id="btn-remove" class="menu-item danger" type="button">移出书架</button>
       </div>
     </div>
-    <div id="ann-meter" class="ann-meter" hidden><i></i></div>
+    <div id="read-meter" class="read-meter" aria-hidden="true" hidden><i></i></div>
+    <div id="ann-meter" class="ann-meter" aria-hidden="true" hidden><i></i></div>
   </header>
 
   <div id="content">
-    <div id="reader-col">
+    <main id="reader-col">
       <header id="reader-header" hidden>
         <div class="title-row">
-          <h2 id="reader-title"></h2>
+          <h1 id="reader-title"></h1>
           <span id="source-badge" class="badge warn" hidden></span>
         </div>
         <p id="reader-desc" class="desc"></p>
@@ -196,29 +245,55 @@
         <div class="roles-row">
           <span class="roles-label" id="roles-label">我演</span>
           <div id="role-chips" role="group" aria-labelledby="roles-label"></div>
+          <div class="roles-actions">
+            <button id="btn-role-play" class="roles-voices" type="button" title="从当前位置连续示范朗读" hidden><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5z" fill="currentColor" stroke="none"/></svg>朗读</button>
+            <button id="btn-role-voices" class="roles-voices" type="button" title="给每个角色挑示范朗读的音色" hidden><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 4a3 3 0 0 0-3 3v5a3 3 0 0 0 6 0V7a3 3 0 0 0-3-3z"/><path d="M6 11a6 6 0 0 0 12 0M12 17v3"/></svg>选音色</button>
+          </div>
         </div>
       </header>
       <div id="reader"></div>
-      <button id="next-mine" class="next-mine" type="button" hidden title="跳到我的下一句(快捷键 N,Shift+N 上一句)">
-        <span class="next-dot" aria-hidden="true"></span>我的下一句<svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14m0 0-5-5m5 5 5-5"/></svg>
-      </button>
-    </div>
+      <div id="mine-nav" class="mine-nav" hidden>
+        <button id="prev-mine" class="prev-mine" type="button" hidden title="跳到我的上一句(快捷键 Shift+N)" aria-label="我的上一句">
+          <svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 19V5m0 0-5 5m5-5 5 5"/></svg>
+        </button>
+        <button id="next-mine" class="next-mine" type="button" hidden title="跳到我的下一句(快捷键 N,Shift+N 上一句)">
+          <span class="next-dot" aria-hidden="true"></span><span>我的下一句</span><span id="next-mine-count" class="next-count"></span><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14m0 0-5-5m5 5 5-5"/></svg>
+        </button>
+      </div>
+      <div id="tts-bar" class="tts-bar" role="region" aria-label="示范朗读" hidden></div>
+    </main>
     <aside id="analysis-panel" aria-labelledby="analysis-heading" hidden>
-      <h3 id="analysis-heading" tabindex="-1">
+      <section id="bgm-panel" class="bgm-panel" aria-labelledby="bgm-heading" hidden>
+        <div class="bgm-head">
+          <h2 id="bgm-heading">BGM <span class="bgm-count"></span></h2>
+          <div class="bgm-head-actions">
+            <button class="ghost mini bgm-loop" type="button" aria-pressed="false" title="单曲循环">循环</button>
+            <button class="ghost mini bgm-refresh" type="button" aria-label="刷新 BGM 列表">刷新</button>
+          </div>
+        </div>
+        <p class="bgm-status hint" role="status" hidden></p>
+        <ol class="bgm-list"></ol>
+        <audio class="bgm-audio" controls preload="none" crossorigin="anonymous" aria-label="BGM 播放器" hidden></audio>
+      </section>
+      <h2 id="analysis-heading" tabindex="-1">
         <span class="analysis-title">剧本分析</span>
         <button id="analysis-close" class="icon-btn" type="button" title="收起分析" aria-label="收起剧本分析">
           <svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>
         </button>
-      </h3>
-      <div id="analysis-body"></div>
+      </h2>
+      <div class="analysis-tabs" role="tablist" aria-label="剧本分析视图">
+        <button id="tab-analysis" class="analysis-tab" type="button" role="tab" aria-selected="true" aria-controls="analysis-body" tabindex="0">剧情分析</button>
+        <button id="tab-review" class="analysis-tab" type="button" role="tab" aria-selected="false" aria-controls="review-body" tabindex="-1">AI 率 · 评分</button>
+      </div>
+      <div id="analysis-body" role="tabpanel" aria-labelledby="tab-analysis"></div>
+      <div id="review-body" role="tabpanel" aria-labelledby="tab-review" hidden></div>
     </aside>
   </div>
 
 </div>
 <div id="sheet-mask" class="sheet-mask" hidden></div>
 
-<div id="status" class="status" role="status" aria-live="polite" hidden><span id="status-text"></span><button id="status-action" class="status-action" type="button" hidden></button></div>
+<div id="status" class="status" role="status" aria-live="polite" hidden><span id="status-text"></span><button id="status-action" class="status-action" type="button" hidden></button><button id="status-close" class="status-close" type="button" aria-label="关闭提示" hidden>×</button></div>
 
-<script type="module" src="/js/main.js?v=112"></script>
 </body>
 </html>

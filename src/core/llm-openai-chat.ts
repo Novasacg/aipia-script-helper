@@ -8,6 +8,7 @@ import {
   openAIResponseFormatOptions,
   reasoningEffortRejectionKey,
   selectOpenAIChatOutput,
+  startWithPromptCacheKeyFallback,
   startWithReasoningEffortFallback,
 } from "./llm-compat.ts";
 import { startWithFormatFallback } from "./llm-format-fallback.ts";
@@ -40,11 +41,13 @@ function buildOpenAIChatBody(
   req: LlmRequest,
   formatMode: OpenAIChatFormatMode,
   sendEffort = true,
+  sendCacheKey = true,
 ): Record<string, unknown> {
   return {
     model: config.model,
     ...openAIProviderOptions(config.openaiCompatBaseUrl, sendEffort ? config.openaiReasoningEffort : null),
     ...openAIReasoningOptions(config.model),
+    ...(sendCacheKey && req.cacheKey ? { prompt_cache_key: req.cacheKey } : {}),
     max_tokens: req.maxOutputTokens ?? 16_000,
     ...compatibleTemperatureOptions(config.model, req.temperature),
     ...(formatMode === "json_object" ? openAIResponseFormatOptions(config.model) : {}),
@@ -67,19 +70,20 @@ async function startOpenAIChatWithFormatFallback(
     ? ["prompt"]
     : ["json_object", "prompt"];
   const effortKey = reasoningEffortRejectionKey("chat", config.openaiCompatBaseUrl, config.model);
-  return startWithReasoningEffortFallback(effortKey, (sendEffort) => startWithFormatFallback(modes, (mode) =>
-    startLlmStream({
-      url,
-      body: JSON.stringify(buildOpenAIChatBody(config, req, mode, sendEffort)),
-      headers: {
-        authorization: `Bearer ${config.openaiCompatApiKey}`,
-        "content-type": "application/json",
-      },
-      htmlErrorMessage:
-        "LLM 接口返回了网页而非数据,Base URL 可能填错(应指向 API 地址,通常以 /v1 结尾,如 https://api.xxx.com/v1)",
-      signal,
-    }),
-  isOpenAIChatFormatCompatibilityError));
+  return startWithPromptCacheKeyFallback(effortKey, Boolean(req.cacheKey), (sendCacheKey) =>
+    startWithReasoningEffortFallback(effortKey, (sendEffort) => startWithFormatFallback(modes, (mode) =>
+      startLlmStream({
+        url,
+        body: JSON.stringify(buildOpenAIChatBody(config, req, mode, sendEffort, sendCacheKey)),
+        headers: {
+          authorization: `Bearer ${config.openaiCompatApiKey}`,
+          "content-type": "application/json",
+        },
+        htmlErrorMessage:
+          "LLM 接口返回了网页而非数据,Base URL 可能填错(应指向 API 地址,通常以 /v1 结尾,如 https://api.xxx.com/v1)",
+        signal,
+      }),
+    isOpenAIChatFormatCompatibilityError)));
 }
 
 function consumeOpenAIChatSsePayload(

@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>登录 · 走本记</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg?v=1">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png?v=1">
+<script>(function(){try{var t=localStorage.getItem('pia.theme')||'auto';var d=t==='dark'||(t==='auto'&&matchMedia('(prefers-color-scheme: dark)').matches);var m=document.querySelector('meta[name="color-scheme"]');if(m)m.content=t==='light'||t==='dark'?t:'light dark';document.documentElement.setAttribute('data-theme',d?'dark':'light');}catch(e){}})();</script>
+<link id="site-fonts" rel="stylesheet" href="/css/font-assets.css?v=2">
+<link rel="stylesheet" href="/css/base.css?v=7">
+<link rel="stylesheet" href="/css/login.css?v=2">
+<link rel="modulepreload" href="/js/login.js?v=5">
+<link rel="modulepreload" href="/js/api.js?v=36">
+<link rel="modulepreload" href="/js/settings.js?v=8">
+<link rel="modulepreload" href="/js/session.js?v=2">
+<link rel="modulepreload" href="/js/http.js?v=1">
+<link rel="modulepreload" href="/js/theme.js?v=7">
+<link rel="modulepreload" href="/js/dialog.js?v=5">
+</head>
+<body>
+<dialog id="login-gate" class="login-rich" aria-labelledby="login-title" open>
+  <div class="login-shell">
+    <!-- DOM 里登录卡在前:手机单栏时表单在最上面;宽屏用 grid 把介绍放到左边 -->
+    <form class="login-card">
+      <h1 id="login-title">走本记</h1>
+      <p class="hint">台本精读 · 标注 · 分析</p>
+      <input id="login-username" type="text" placeholder="账号" aria-label="账号" autocomplete="username">
+      <input id="login-password" type="password" placeholder="密码" aria-label="密码" autocomplete="current-password">
+      <button id="login-submit" type="submit">登 录</button>
+      <p id="login-error" class="login-error" role="alert"></p>
+    </form>
+    <section class="login-intro" aria-labelledby="login-intro-title">
+      <p class="login-brand" aria-hidden="true"><span class="login-brand-mark"><svg viewBox="0 0 64 64" fill="none"><rect x="1" y="1" width="62" height="62" rx="16" fill="#2A2722" stroke="#474139" stroke-width="2"/><path d="M16 30.5V16H30.5" stroke="#FFFEFB" stroke-width="5.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M48 33.5V48H33.5" stroke="#D4693B" stroke-width="5.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M32 21.5C32.8 27.9 36.1 31.2 42.5 32C36.1 32.8 32.8 36.1 32 42.5C31.2 36.1 27.9 32.8 21.5 32C27.9 31.2 31.2 27.9 32 21.5Z" fill="#F6E2B3"/></svg></span>走本记</p>
+      <h2 id="login-intro-title">把剧本读懂，再把戏演好</h2>
+      <p class="login-tagline">粘贴剧本链接或本号，或导入本地文档即可开始。逐句标出表演、场景和潜台词，选好自己的角色，开本前心里就有数。</p>
+      <ul class="login-features">
+        <li><span class="lf-icon" aria-hidden="true">演</span><span><strong>演 · 景 · 心 标注</strong>逐句读表演、场景和潜台词</span></li>
+        <li><span class="lf-icon" aria-hidden="true">我</span><span><strong>我的角色</strong>高亮自己的台词，一键找下句</span></li>
+        <li><span class="lf-icon" aria-hidden="true">听</span><span><strong>AI 示范朗读 / 对戏</strong>先听一句，轮到你时接着演</span></li>
+        <li><span class="lf-icon" aria-hidden="true">析</span><span><strong>剧本分析 · AI 评分</strong>读懂人物，也看看评分依据</span></li>
+        <li><span class="lf-icon" aria-hidden="true">架</span><span><strong>书架筛选</strong>按时代、类型找到想演的本</span></li>
+        <li><span class="lf-icon" aria-hidden="true">印</span><span><strong>导出 PDF</strong>带着标注打印，排练时翻看</span></li>
+      </ul>
+      <div class="login-preview" aria-hidden="true">
+        <p class="lp-caption">示例</p>
+        <div class="lp-line"><span class="lp-role lp-r0">林夏</span><span class="lp-text">雨下了一整夜，你还在等那封信？</span></div>
+        <div class="lp-line lp-mine"><span class="lp-role lp-r1">周野</span><span class="lp-text">等。信不来，我就一直等。</span></div>
+        <div class="lp-ann">
+          <div><span class="tag tag-perf">演</span>先压住情绪，再把重音落在句尾</div>
+          <div><span class="tag tag-scene">景</span>站台灯一明一暗，雨声压住脚步</div>
+          <div><span class="tag tag-sub">心</span>嘴上说等，心里已经慌了</div>
+        </div>
+        <div class="lp-line"><span class="lp-role lp-r0">林夏</span><span class="lp-text">可你明明知道，他不会回来了。</span></div>
+      </div>
+    </section>
+  </div>
+  <button id="login-theme-toggle" class="login-theme-btn" type="button"></button>
+</dialog>
+<script type="module" src="/js/login.js?v=5"></script>
+</body>
+</html>

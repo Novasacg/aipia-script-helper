@@ -1,5 +1,23 @@
 import { roleColor } from "./roles.js?v=4";
 
+const ALLOWED_IMG_ORIGINS = new Set(["https://static.aipiaxi.com", "https://img.baidu.com"]);
+
+/** 只放行受信任图床 HTTPS、data:image/ 与非 /api/ 同源静态图,防止导入 HTML 借 <img> 探测本站接口 */
+export function safeScriptImageSrc(raw) {
+  const value = String(raw ?? "").trim();
+  if (!value) return "";
+  if (/^data:image\/[a-z0-9.+-]+(?:;[^,]*)?,/i.test(value)) return value;
+  try {
+    const url = new URL(value, location.href);
+    if (url.origin === location.origin) {
+      return url.pathname.startsWith("/api/") ? "" : url.href;
+    }
+    return url.protocol === "https:" && ALLOWED_IMG_ORIGINS.has(url.origin) ? url.href : "";
+  } catch {
+    return "";
+  }
+}
+
 /**
  * 渲染 ScriptDoc 到容器;返回 { lineEls: Map<段落id, 台词行元素> } 供标注注入。
  */
@@ -15,6 +33,7 @@ export function renderScript(container, doc) {
   // 制作信息(编剧/CV 名单、版权、招募群等)只在显示层收进一行可展开的折叠;段落和编号不变
   const clutterRanges = Array.isArray(doc.clutter?.ranges) ? doc.clutter.ranges : [];
   const rangeOf = (index) => clutterRanges.find((r) => index >= r.start && index <= r.end) ?? null;
+  const frag = document.createDocumentFragment();
   let fold = null;
 
   for (const p of doc.paragraphs) {
@@ -56,7 +75,7 @@ export function renderScript(container, doc) {
           cue.title = `BGM ${p.cue} 处播放`;
           text.append(cue);
         }
-        text.append(document.createTextNode(p.text));
+        appendOriginalText(text, p);
         line.append(role);
         line.append(text);
         lineEls.set(p.id, line);
@@ -81,7 +100,7 @@ export function renderScript(container, doc) {
       case "narration": {
         el = document.createElement("p");
         el.className = "narration para" + (p.align === "center" ? " center" : "");
-        el.textContent = p.text;
+        appendOriginalText(el, p);
         break;
       }
       case "sound": {
@@ -93,7 +112,9 @@ export function renderScript(container, doc) {
       case "bgm": {
         el = document.createElement("p");
         el.className = "para";
-        el.append(cuePill("pill bgm", "BGM", p.text));
+        const pill = cuePill("pill bgm", "BGM", p.text);
+        pill.dataset.bgmText = p.text;
+        el.append(pill);
         break;
       }
       case "announce": {
@@ -132,12 +153,20 @@ export function renderScript(container, doc) {
         if (!p.src) continue;
         el = document.createElement("p");
         el.className = "para";
+        const safeSrc = safeScriptImageSrc(p.src);
+        if (!safeSrc) {
+          const ph = document.createElement("span");
+          ph.className = "script-img-fallback";
+          ph.textContent = "[插图地址不受支持]";
+          el.append(ph);
+          break;
+        }
         const img = document.createElement("img");
         img.className = "script-img";
         img.loading = "lazy";
         img.referrerPolicy = "no-referrer";
         img.alt = "剧本插图";
-        img.src = p.src;
+        img.src = safeSrc;
         // 保留段落节点(含 data-paragraph-index),坏图只换占位,避免证据跳转失效。
         img.onerror = () => {
           const ph = document.createElement("span");
@@ -161,7 +190,7 @@ export function renderScript(container, doc) {
     const range = rangeOf(p.index);
     if (!range) {
       fold = null;
-      container.appendChild(el);
+      frag.appendChild(el);
       continue;
     }
     if (!fold || fold.range !== range) {
@@ -170,14 +199,29 @@ export function renderScript(container, doc) {
       const summary = document.createElement("summary");
       summary.className = "clutter-summary";
       details.append(summary);
-      container.appendChild(details);
+      frag.appendChild(details);
       fold = { range, details, summary, count: 0 };
     }
     fold.details.append(el);
     if (p.type !== "boundary") fold.count++;
     fold.summary.textContent = `制作信息 · ${fold.count} 段`;
   }
+  container.appendChild(frag);
   return { lineEls };
+}
+
+function appendOriginalText(el, paragraph) {
+  const { text, inlineCues = [] } = paragraph;
+  let cursor = 0;
+  for (const { start, end, kind } of inlineCues) {
+    el.append(text.slice(cursor, start));
+    const cue = document.createElement("span");
+    cue.className = "original-cue original-" + kind;
+    cue.textContent = text.slice(start, end);
+    el.append(cue);
+    cursor = end;
+  }
+  el.append(text.slice(cursor));
 }
 
 function cuePill(className, label, text) {
@@ -194,13 +238,16 @@ function cuePill(className, label, text) {
   return pill;
 }
 
-/** 应用"我的角色"高亮 */
+/** 应用"我的角色"高亮,返回命中的台词元素数组供「我的下一句」O(log N) 二分检索 */
 export function applyMyRoles(container, myRoles) {
-  let any = false;
+  const mineSet = new Set(myRoles);
+  const mineLines = [];
   for (const el of container.querySelectorAll(".dialogue")) {
-    const mine = myRoles.includes(el.dataset.role);
+    const mine = mineSet.has(el.dataset.role);
     el.classList.toggle("mine", mine);
-    if (mine) any = true;
+    el.parentElement?.classList.toggle("is-mine", mine);
+    if (mine) mineLines.push(el);
   }
-  document.body.classList.toggle("has-mine", any);
+  document.body.classList.toggle("has-mine", mineLines.length > 0);
+  return mineLines;
 }

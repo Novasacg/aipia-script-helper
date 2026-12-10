@@ -85,6 +85,11 @@ export class AnnotationJob {
     };
   }
 
+  /** 某句已生成的条目(示范朗读用它,不等 checkpoint 落盘);还没标到返回 null */
+  item(id: string): AnnotationItem | null {
+    return this.#items[id] ?? null;
+  }
+
   /** 已有条目(续标时的旧进度)计入快照,刷新后接回能看到完整画面 */
   seedItems(items: Record<string, AnnotationItem>): void {
     Object.assign(this.#items, items);

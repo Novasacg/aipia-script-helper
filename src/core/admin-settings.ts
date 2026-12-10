@@ -1,5 +1,6 @@
 import {
   isOpenAIReasoningEffort,
+  MAX_TTS_CANDIDATES,
   normalizeOpenAICompatBaseUrl,
   type AppConfig,
   type LlmProvider,
@@ -12,6 +13,7 @@ import {
   getSettings,
   LLM_TASKS,
   presetToConfig,
+  resolveTtsConfig,
   saveAssignments,
   saveSettings,
   TASK_FALLBACK,
@@ -23,6 +25,16 @@ import {
   type LlmTask,
   type SettingsPatch,
 } from "./settings.ts";
+import { cachedVoiceInfo, ttsEnabled } from "./tts.ts";
+import {
+  clipVoiceText,
+  fallbackVoiceId,
+  isVoiceGender,
+  MAX_LIBRARY_VOICES,
+  MAX_VOICE_NAME_CHARS,
+  MAX_VOICE_NOTE_CHARS,
+  type LibraryVoice,
+} from "./voice-library.ts";
 
 export class AdminSettingsInputError extends Error {}
 
@@ -69,8 +81,32 @@ export async function getAdminSettingsView(store: KVStore, config: AppConfig) {
     annotationStarterChunkSize: settings.annotationStarterChunkSize,
     annotationFollowupChunkSize: settings.annotationFollowupChunkSize,
     annotationPrefetchConcurrency: settings.annotationPrefetchConcurrency,
+    annotationCurve: settings.annotationCurve === true,
     moderateUploads: settings.moderateUploads !== false,
     bookmarkletImportEnabled: settings.bookmarkletImportEnabled !== false,
+    tts: {
+      enabled: settings.ttsEnabled !== false,
+      apiKeyMasked: maskKey(settings.ttsApiKey ?? ""),
+      hasKey: Boolean(settings.ttsApiKey),
+      voiceId: settings.ttsVoiceId,
+      model: settings.ttsModel,
+      dailyLimit: settings.ttsDailyLimit,
+      candidates: settings.ttsCandidates,
+      /** 朗读导演此刻是否生效(后台没设过就按 .env) */
+      director: settings.ttsDirector ?? config.ttsDirector,
+      voiceLibrary: settings.ttsVoiceLibrary.map(({ previewUrl, ...voice }) => ({ ...voice, hasSample: Boolean(previewUrl) })),
+      /** 后台 + .env 合并后,用户端此刻能不能用 */
+      active: ttsEnabled(resolveTtsConfig(config, settings)),
+      env: {
+        apiKeyMasked: maskKey(config.breezeApiKey),
+        hasKey: Boolean(config.breezeApiKey),
+        voiceId: config.ttsVoiceId,
+        model: config.ttsModel,
+        dailyLimit: config.dailyTtsLimit,
+        candidates: config.ttsCandidates,
+        director: config.ttsDirector,
+      },
+    },
     updatedAt: settings.updatedAt,
     envDefaults: {
       provider: config.provider,
@@ -122,11 +158,176 @@ export async function patchGlobalSettings(store: KVStore, input: Record<string, 
   if ("annotationPrefetchConcurrency" in input) {
     patch.annotationPrefetchConcurrency = parseAdminInteger(input.annotationPrefetchConcurrency, "预取并发数", 1);
   }
+  if ("annotationCurve" in input) patch.annotationCurve = Boolean(input.annotationCurve);
   if ("moderateUploads" in input) patch.moderateUploads = Boolean(input.moderateUploads);
   if ("bookmarkletImportEnabled" in input) {
     patch.bookmarkletImportEnabled = Boolean(input.bookmarkletImportEnabled);
   }
   await saveSettings(store, patch);
+}
+
+/* ── 示范朗读(Breeze TTS 2) ── */
+
+/** voice_id / model_id 会进 URL 路径与请求体,只放行常见 ID 字符 */
+const TTS_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
+/** API Key 进请求头:不能有空白、换行等控制字符 */
+const TTS_KEY_RE = /^[\x21-\x7e]{8,512}$/;
+
+function parseTtsId(value: unknown, label: string): string | null {
+  const text = String(value ?? "").trim();
+  if (!text) return null;
+  if (!TTS_ID_RE.test(text)) throw new AdminSettingsInputError(`${label}只能包含字母、数字、点、下划线和短横线`);
+  return text;
+}
+
+function parseTtsKey(value: unknown): string | null {
+  const text = String(value ?? "").trim();
+  if (!text) return null;
+  if (!TTS_KEY_RE.test(text)) throw new AdminSettingsInputError("API Key 格式不对(不能含空格或中文)");
+  return text;
+}
+
+/** 后台提交的音色库:顺序即玩家看到的顺序;样音地址不收前端的,由服务端从声音库缓存或原条目里查 */
+function parseVoiceLibrary(
+  value: unknown,
+  current: readonly LibraryVoice[],
+  previews: ReadonlyMap<string, { previewUrl: string | null }>,
+): LibraryVoice[] {
+  if (!Array.isArray(value)) throw new AdminSettingsInputError("音色库格式不对");
+  if (value.length > MAX_LIBRARY_VOICES) throw new AdminSettingsInputError(`音色库最多放 ${MAX_LIBRARY_VOICES} 个声音`);
+  const known = new Map(current.map((voice) => [voice.voiceId, voice.previewUrl]));
+  const seen = new Set<string>();
+  const out: LibraryVoice[] = [];
+  for (const item of value) {
+    const input = item && typeof item === "object" ? item as Record<string, unknown> : {};
+    const voiceId = parseTtsId(input.voiceId, "声音 ID");
+    if (!voiceId) throw new AdminSettingsInputError("音色库里有声音缺少声音 ID");
+    if (seen.has(voiceId)) continue;
+    seen.add(voiceId);
+    if (!isVoiceGender(input.gender)) throw new AdminSettingsInputError(`声音 ${voiceId} 要选男声或女声`);
+    out.push({
+      voiceId,
+      name: clipVoiceText(input.name, MAX_VOICE_NAME_CHARS) || voiceId,
+      gender: input.gender,
+      note: clipVoiceText(input.note, MAX_VOICE_NOTE_CHARS),
+      previewUrl: previews.get(voiceId)?.previewUrl ?? known.get(voiceId) ?? null,
+    });
+  }
+  return out;
+}
+
+/** 操作日志用:音色库变了什么(只写个数,不逐个列名字) */
+function describeLibraryChange(before: readonly LibraryVoice[], after: readonly LibraryVoice[]): string | null {
+  const old = new Map(before.map((voice) => [voice.voiceId, voice]));
+  const added = after.filter((voice) => !old.has(voice.voiceId)).length;
+  const kept = new Set(after.map((voice) => voice.voiceId));
+  const removed = before.filter((voice) => !kept.has(voice.voiceId)).length;
+  const edited = after.filter((voice) => {
+    const prev = old.get(voice.voiceId);
+    return prev && (prev.name !== voice.name || prev.gender !== voice.gender || prev.note !== voice.note);
+  }).length;
+  const reordered = !added && !removed && after.some((voice, i) => before[i]?.voiceId !== voice.voiceId);
+  const parts = [
+    added ? `新增 ${added}` : "",
+    removed ? `移除 ${removed}` : "",
+    edited ? `修改 ${edited}` : "",
+    reordered ? "调整顺序" : "",
+  ].filter(Boolean);
+  if (!parts.length) return null;
+  const male = after.filter((voice) => voice.gender === "male").length;
+  return `音色库 → 男声 ${male} 个、女声 ${after.length - male} 个(${parts.join("、")})`;
+}
+
+/**
+ * 保存示范朗读设置。API Key 留空 = 沿用原 Key,`clearApiKey` = 删掉后台 Key 回落 .env。
+ * 返回实际变动的项(给操作日志用,绝不含 Key 本身)。
+ */
+export async function patchTtsSettings(store: KVStore, input: Record<string, unknown>): Promise<string[]> {
+  const changes: string[] = [];
+  // 查样音地址要读存储,不能放进下面同步的读改写里
+  const previews = "voiceLibrary" in input ? await cachedVoiceInfo(store) : new Map();
+  await updateSettings(store, (current) => {
+    const patch: SettingsPatch = {};
+    if ("enabled" in input) {
+      const enabled = Boolean(input.enabled);
+      if (enabled !== (current.ttsEnabled !== false)) changes.push(enabled ? "开启" : "关闭");
+      patch.ttsEnabled = enabled;
+    }
+    if (input.clearApiKey === true) {
+      if (current.ttsApiKey) changes.push("清除后台 API Key");
+      patch.ttsApiKey = null;
+    } else {
+      const apiKey = parseTtsKey(input.apiKey);
+      if (apiKey) {
+        if (apiKey !== current.ttsApiKey) changes.push("更换 API Key");
+        patch.ttsApiKey = apiKey;
+      }
+    }
+    if ("voiceId" in input) {
+      patch.ttsVoiceId = parseTtsId(input.voiceId, "声音 ID");
+      if (patch.ttsVoiceId !== current.ttsVoiceId) changes.push(`声音 → ${patch.ttsVoiceId ?? "服务器默认"}`);
+    }
+    if ("model" in input) {
+      patch.ttsModel = parseTtsId(input.model, "模型 ID");
+      if (patch.ttsModel !== current.ttsModel) changes.push(`模型 → ${patch.ttsModel ?? "服务器默认"}`);
+    }
+    if ("voiceLibrary" in input) {
+      patch.ttsVoiceLibrary = parseVoiceLibrary(input.voiceLibrary, current.ttsVoiceLibrary, previews);
+      const change = describeLibraryChange(current.ttsVoiceLibrary, patch.ttsVoiceLibrary);
+      if (change) changes.push(change);
+    }
+    if ("candidates" in input) {
+      const candidates = parseAdminInteger(input.candidates, "每句合成遍数", 1);
+      if (candidates !== null && candidates > MAX_TTS_CANDIDATES) {
+        throw new AdminSettingsInputError(`每句合成遍数最多 ${MAX_TTS_CANDIDATES} 遍`);
+      }
+      patch.ttsCandidates = candidates;
+      if (candidates !== current.ttsCandidates) changes.push(`每句合成 → ${candidates === null ? "服务器默认" : `${candidates} 遍`}`);
+    }
+    if ("director" in input) {
+      const director = Boolean(input.director);
+      if (director !== current.ttsDirector) changes.push(`朗读导演 → ${director ? "开" : "关"}`);
+      patch.ttsDirector = director;
+    }
+    if ("dailyLimit" in input) {
+      patch.ttsDailyLimit = parseAdminInteger(input.dailyLimit, "每日示范朗读上限");
+      if (patch.ttsDailyLimit !== current.ttsDailyLimit) {
+        changes.push(`每日上限 → ${patch.ttsDailyLimit === null ? "服务器默认" : patch.ttsDailyLimit === 0 ? "不限" : patch.ttsDailyLimit}`);
+      }
+    }
+    return patch;
+  });
+  return changes;
+}
+
+export type TtsProbeResolution =
+  | { ok: true; config: AppConfig }
+  | { ok: false; message: string };
+
+/**
+ * 「列出声音」「试听」用的配置:表单里填了的(含未保存的新 Key)优先,其次后台已存,再次 .env。
+ * 试听不受总开关影响,方便先配好、听过再开。
+ */
+export async function resolveTtsProbeConfig(
+  store: KVStore,
+  base: AppConfig,
+  input: Record<string, unknown>,
+  { needVoice }: { needVoice: boolean },
+): Promise<TtsProbeResolution> {
+  const settings = await getSettings(store);
+  const config = resolveTtsConfig(base, { ...settings, ttsEnabled: true });
+  try {
+    config.breezeApiKey = parseTtsKey(input.apiKey) ?? config.breezeApiKey;
+    config.ttsVoiceId = parseTtsId(input.voiceId, "声音 ID") ?? config.ttsVoiceId;
+    config.ttsModel = parseTtsId(input.model, "模型 ID") ?? config.ttsModel;
+  } catch (error) {
+    if (error instanceof AdminSettingsInputError) return { ok: false, message: error.message };
+    throw error;
+  }
+  if (!config.breezeApiKey) return { ok: false, message: "还没有 API Key:请先填写 Breeze API Key" };
+  if (needVoice && !config.ttsVoiceId) config.ttsVoiceId = fallbackVoiceId(config);
+  if (needVoice && !config.ttsVoiceId) return { ok: false, message: "请先填写或选择一个声音" };
+  return { ok: true, config };
 }
 
 function providerProtocol(input: Record<string, unknown>): {
@@ -265,15 +466,16 @@ export async function resolveProviderProbeInput(
 ): Promise<ProbeInput> {
   const { provider, openaiFormat: requestedFormat } = providerProtocol(input);
   const formatWasExplicit = hasExplicitOpenAIFormat(input);
+  const baseUrlWasExplicit = input.explicitBaseUrl === true;
   let openaiFormat = requestedFormat;
   let baseUrl = String(input.baseUrl ?? "").trim();
   let apiKey = String(input.apiKey ?? "").trim();
   const id = String(input.id ?? "").trim();
-  if (id && (!apiKey || !baseUrl)) {
+  if (id && (!apiKey || (!baseUrl && !baseUrlWasExplicit) || !formatWasExplicit)) {
     const existing = (await getSettings(store)).providers.find((item) => item.id === id);
     if (existing) {
       if (!apiKey) apiKey = existing.apiKey;
-      if (!baseUrl) baseUrl = existing.baseUrl;
+      if (!baseUrl && !baseUrlWasExplicit) baseUrl = existing.baseUrl;
       if (!formatWasExplicit) openaiFormat = existing.openaiFormat;
     }
   }

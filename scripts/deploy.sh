@@ -4,8 +4,8 @@
 # 用法:scripts/deploy.sh [--with-deps] [--smoke-script <本号>] [--dry-run]
 #
 # 凭据(不写进仓库):
-#   PIA_SSH_PASS   服务器 root 密码；未设置时从 gitignored 的 CLAUDE.md 读取，绝不打印。
-#   PIA_SSH_HOST   默认 192.0.2.1;PIA_SSH_PORT 默认 22;PIA_SSH_USER 默认 root。
+#   PIA_SSH_HOST 指定目标服务器，PIA_SSH_PORT 默认 22，PIA_SSH_USER 默认 root。
+#   可以通过环境变量或本机 .env.deploy 配置，支持 SSH 密钥或 PIA_SSH_PASS。
 # 冒烟检查:health、首页/后台 CSP、HTTPS 首页、未登录 /api/me 返回 401,并用新代码只读加载一部剧本。
 # 绝不触碰 /opt/pia/.data(只读)。
 set -euo pipefail
@@ -22,10 +22,12 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 
-HOST="${PIA_SSH_HOST:-192.0.2.1}"; PORT="${PIA_SSH_PORT:-22}"; USER_="${PIA_SSH_USER:-root}"
-if [[ -z "${PIA_SSH_PASS:-}" && -f CLAUDE.md ]]; then
-  PIA_SSH_PASS="$(grep -o '密码:`[^`]*`' CLAUDE.md | head -1 | sed -E 's/密码:`([^`]*)`/\1/')"
+if [[ -f .env.deploy ]]; then
+  source ./.env.deploy
 fi
+HOST="${PIA_SSH_HOST:?请设置 PIA_SSH_HOST}"
+PORT="${PIA_SSH_PORT:-22}"
+USER_="${PIA_SSH_USER:-root}"
 SSH=(ssh -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -p "$PORT" "$USER_@$HOST")
 if [[ -n "${PIA_SSH_PASS:-}" ]]; then
   command -v sshpass >/dev/null || { echo "需要 sshpass(brew install sshpass)或配置 SSH 密钥" >&2; exit 2; }

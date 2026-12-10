@@ -1,19 +1,40 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import type { AppDeps, AppEnv } from "../http/context.ts";
 import { recordAction } from "../http/audit.ts";
-import { extractArticleId, PublicFetchError } from "../core/fetcher.ts";
-import { addToLibrary, removeFromLibrary } from "../core/library.ts";
-import { ScriptUnavailableError } from "../core/script-lifecycle.ts";
+import { createRateLimitChecker, modelRateLimiter, rateLimitedResponse } from "../http/rate-limit.ts";
+import { prepareBrowserArticle, extractArticleId, MAX_PUBLIC_FETCH_BYTES, PublicFetchError } from "../core/fetcher.ts";
+import { loadCover, parseCoverUrl, writeCover } from "../core/covers.ts";
+import {
+  addToLibrary,
+  libKey,
+  removeFromLibrary,
+  restoreToLibrary,
+  sanitizeReadingPos,
+  touchLibraryRead,
+  updateLibraryProgress,
+  type RestoreLibSnapshot,
+} from "../core/library.ts";
+import { loadTags, tagSummary } from "../core/tags.ts";
+import { captureScriptGeneration, ScriptUnavailableError, withCurrentScriptGeneration, withScriptLifecycle } from "../core/script-lifecycle.ts";
 import {
   ArticleNotFoundError,
-  fetchAndIngest,
+  ingestPublicArticle,
   listLibraryScripts,
   loadScript,
 } from "../core/script-service.ts";
 import { scriptView } from "../http/views.ts";
 import { clutterView } from "../core/clutter.ts";
-import { annotationConfigFingerprint } from "../core/annotator.ts";
-import { effectiveConfig } from "../core/settings.ts";
+import { getJson } from "../storage/types.ts";
+import type { ScriptDoc } from "../types.ts";
+
+/** 浏览器交来的详情:正文上限另留一点 JSON 外壳的余量 */
+export const BROWSER_DETAIL_BODY_LIMIT = MAX_PUBLIC_FETCH_BYTES + 64 * 1024;
+/** 每次都要解析一整本剧本;正常只在添加新本时用到 */
+export const BROWSER_DETAIL_RATE_LIMIT = { windowMs: 60_000, perUser: 20, perIp: 40 };
+
+const SHELF_BATCH_MAX = 500;
+const SHELF_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
 export function scriptRoutes(deps: AppDeps): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
@@ -21,61 +42,102 @@ export function scriptRoutes(deps: AppDeps): Hono<AppEnv> {
 
   // 列表只返回当前用户书架里的剧本;全局缓存池留给管理员后台审阅。
   app.get("/", async (c) => {
-    // 「已标注」徽章按当前标注配置判断，和打开剧本时能否命中缓存一致
-    const fingerprint = annotationConfigFingerprint(await effectiveConfig(store, deps.config));
-    return c.json(await listLibraryScripts(store, c.get("identity").slug, fingerprint));
+    return c.json(await listLibraryScripts(store, c.get("identity").slug));
   });
 
-  app.post("/", async (c) => {
-    const slug = c.get("identity").slug;
-    const body = await c.req.json().catch(() => ({}));
+  /**
+   * 添加剧本:先查共享缓存;没有(或要刷新)时服务器不自己去爱Pia戏抓,回 409 + code fetch_in_browser,
+   * 前端在玩家浏览器里取到详情(上游 JSON 的 data)后改调 /from-browser,由这里校验入库。
+   */
+  async function addScript(c: Context<AppEnv>, body: Record<string, unknown>, browserDetail?: unknown) {
+    const identity = c.get("identity");
+    const slug = identity.slug;
     const id = extractArticleId(String(body.url ?? ""));
     if (!id) return c.json({ error: "请输入剧本本号或 aipiaxi 详情页链接" }, 400);
 
-    if (!body.refresh) {
-      try {
+    const detail = browserDetail && typeof browserDetail === "object" ? browserDetail : null;
+    const photo = detail && "id" in detail && "photo" in detail ? parseCoverUrl(detail.photo) : undefined;
+    const generation = photo !== undefined ? await captureScriptGeneration(store, id) : null;
+    const finishLibraryAdd = async () => {
+      await addToLibrary(store, slug, id);
+      if (generation && photo !== undefined) {
+        await withCurrentScriptGeneration(store, generation, () => writeCover(store, id, photo));
+      }
+    };
+
+    try {
+      const readDetail = browserDetail === undefined ? undefined : prepareBrowserArticle(id, browserDetail);
+      if (!body.refresh) {
         const existing = await loadScript(store, id);
         if (existing) {
-          await addToLibrary(store, slug, id);
+          await finishLibraryAdd();
           await recordAction(store, c, "add-script", `${existing.title}(${id})·缓存`);
           return c.json({ ...scriptView(existing), fromCache: true });
         }
-      } catch (err) {
-        if (err instanceof ScriptUnavailableError) {
-          return c.json({ error: err.message }, 404);
-        }
-        throw err;
       }
-    }
+      // 旧版页面不认识这个 code,会把 error 显示出来
+      if (!readDetail) return c.json({ error: "请刷新页面后重新添加", code: "fetch_in_browser" }, 409);
 
-    try {
-      const doc = await fetchAndIngest(store, id, c.req.raw.signal);
-      await addToLibrary(store, slug, id);
-      await recordAction(store, c, "add-script", `${doc.title}(${id})`);
-      return c.json(scriptView(doc));
+      // refresh 对所有身份开放,但只能刷新公开抓取版本:非管理员遇到书签/上传等全文版本时原样保留,
+      // 只有管理员能用公开版本覆盖,见 ingestPublicArticle。
+      const { doc, written } = await ingestPublicArticle(store, id, async () => readDetail(), {
+        signal: c.req.raw.signal,
+        overwrite: identity.isAdmin === true,
+      });
+      await finishLibraryAdd();
+      await recordAction(store, c, "add-script", `${doc.title}(${id})${written ? "" : "·保留已有版本"}`);
+      return c.json(written ? scriptView(doc) : { ...scriptView(doc), fromCache: true, kept: true });
     } catch (err) {
       if (err instanceof ScriptUnavailableError) {
         return c.json({ error: err.message }, 404);
       }
-      if (err instanceof ArticleNotFoundError) {
-        return c.json({ error: err.message }, 502);
-      }
-      if (err instanceof PublicFetchError) {
-        return c.json({ error: err.message }, 502);
+      if (err instanceof ArticleNotFoundError || err instanceof PublicFetchError) {
+        return c.json({ error: err.message }, 422);
       }
       throw err;
     }
+  }
+
+  app.post("/", async (c) => {
+    const body: unknown = await c.req.json().catch(() => ({}));
+    return addScript(c, body && typeof body === "object" ? (body as Record<string, unknown>) : {});
   });
 
-  // 打开任意缓存剧本(支持链接/书签分享),并收入自己的书架。
+  // 前端在浏览器里取到的详情(上游 JSON 的 data)。正文常有几百 KB,单独放宽请求体上限;
+  // 全局鉴权已在前面跑过,未登录的请求读不到这里。
+  app.post(
+    "/from-browser",
+    modelRateLimiter("script-from-browser", BROWSER_DETAIL_RATE_LIMIT),
+    bodyLimit({
+      maxSize: BROWSER_DETAIL_BODY_LIMIT,
+      onError: (c) => c.json({ error: "剧本太长,请改用书签导入", code: "payload_too_large" }, 413),
+    }),
+    async (c) => {
+      const body: unknown = await c.req.json().catch(() => null);
+      if (!body || typeof body !== "object" || !("detail" in body)) return c.json({ error: "缺少剧本详情" }, 400);
+      return addScript(c, body as Record<string, unknown>, (body as { detail: unknown }).detail);
+    },
+  );
+
+  // 打开任意缓存剧本(支持链接/书签分享),收入自己的书架并刷新云端最近阅读时间,同时返回云端阅读进度。
   app.get("/:id", async (c) => {
     const id = c.req.param("id");
     try {
       const doc = await loadScript(store, id);
       if (!doc) return c.json({ error: "未找到该剧本" }, 404);
-      await addToLibrary(store, c.get("identity").slug, id);
-      // 制作信息只是显示层的折叠提示，单独字段返回，正文和段落编号不变
-      return c.json({ ...scriptView(doc), clutter: await clutterView(store, doc) });
+      // 制作信息只是显示层的折叠提示，单独字段返回，正文和段落编号不变；与入书架、标签并发执行省往返
+      const [libEntry, clutter, tagDoc] = await Promise.all([
+        touchLibraryRead(store, c.get("identity").slug, id),
+        clutterView(store, doc),
+        loadTags(store, id),
+      ]);
+      return c.json({
+        ...scriptView(doc),
+        clutter,
+        tags: tagSummary(tagDoc) ?? null,
+        lastReadAt: libEntry.lastReadAt ?? null,
+        readPos: libEntry.readPos ?? null,
+      });
     } catch (err) {
       if (err instanceof ScriptUnavailableError) {
         return c.json({ error: err.message }, 404);
@@ -84,12 +146,119 @@ export function scriptRoutes(deps: AppDeps): Hono<AppEnv> {
     }
   });
 
+  const checkCoverRate = createRateLimitChecker({ windowMs: 60_000, perUser: 120, exemptAdmins: false });
+  app.put("/:id/cover", async (c) => {
+    const wait = checkCoverRate(c);
+    if (wait) return rateLimitedResponse(c, "script-cover", wait);
+    const id = c.req.param("id");
+    if (!SHELF_ID_RE.test(id)) return c.json({ error: "无效的剧本编号" }, 400);
+    const body = await c.req.json().catch(() => null);
+    const url = parseCoverUrl(body?.url);
+    if (url === undefined) return c.json({ error: "无效的封面地址" }, 422);
+    const { slug, isAdmin } = c.get("identity");
+    return withScriptLifecycle(store, id, async () => {
+      if (!(await store.get(`script:${id}`))) return c.json({ error: "未找到该剧本" }, 404);
+      if (!isAdmin) {
+        if (!(await store.get(libKey(slug, id)))) return c.json({ error: "剧本不在书架中" }, 403);
+        const existing = await loadCover(store, id);
+        if (existing) return c.json({ ok: true, cover: existing.url, kept: true });
+      }
+      await writeCover(store, id, url);
+      return c.json({ ok: true, cover: url });
+    });
+  });
+
+  // 保存当前用户的云端阅读进度(段落索引 + 百分比)并刷新最近阅读时间。
+  app.put("/:id/progress", async (c) => {
+    const id = c.req.param("id");
+    if (!SHELF_ID_RE.test(id)) return c.json({ error: "无效的剧本编号" }, 400);
+    const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
+    const pos = sanitizeReadingPos(body);
+    if (!pos) return c.json({ error: "无效的阅读进度" }, 400);
+    const rawSession = body?.clientSession;
+    const rawSeq = body?.clientSeq;
+    const orderMeta =
+      typeof rawSession === "string" && /^[\w-]{1,64}$/.test(rawSession) &&
+      typeof rawSeq === "number" && Number.isSafeInteger(rawSeq) && rawSeq > 0
+        ? { session: rawSession, seq: rawSeq }
+        : undefined;
+    try {
+      const entry = await updateLibraryProgress(store, c.get("identity").slug, id, pos, orderMeta);
+      if (!entry) return c.json({ error: "剧本不在书架中" }, 404);
+      return c.json({
+        ok: true,
+        lastReadAt: entry.lastReadAt ?? null,
+        readPos: entry.readPos ?? null,
+      });
+    } catch (err) {
+      if (err instanceof ScriptUnavailableError) {
+        return c.json({ error: err.message }, 404);
+      }
+      throw err;
+    }
+  });
+
+  /** 批量操作的本号列表:去重、限量、不能带冒号(会串到别的命名空间) */
+  async function readShelfIds(c: Context<AppEnv>): Promise<string[] | null> {
+    const body = await c.req.json().catch(() => null) as { ids?: unknown } | null;
+    const ids = Array.isArray(body?.ids) ? [...new Set(body.ids)] : [];
+    if (!ids.length || ids.length > SHELF_BATCH_MAX) return null;
+    if (!ids.every((id) => typeof id === "string" && SHELF_ID_RE.test(id))) return null;
+    return ids as string[];
+  }
+
+  // 书架批量移出(管理模式):只删自己的书架索引,记一条日志。
+  app.post("/remove", async (c) => {
+    const ids = await readShelfIds(c);
+    if (!ids) return c.json({ error: `请选择 1–${SHELF_BATCH_MAX} 本剧本` }, 400);
+    const slug = c.get("identity").slug;
+    for (const id of ids) await removeFromLibrary(store, slug, id);
+    const first = await getJson<Pick<ScriptDoc, "title">>(store, `script:${ids[0]}`).catch(() => null);
+    const name = first?.title ? `${first.title}(${ids[0]})` : ids[0];
+    await recordAction(store, c, "delete-script", ids.length === 1 ? `${name}·移出书架` : `${name} 等 ${ids.length} 本·批量移出书架`);
+    return c.json({ ok: true, removed: ids });
+  });
+
+  // 撤销移出(单本或批量):放回书架并保留移出前的阅读进度与排序,已被彻底删除的跳过。
+  app.post("/restore", async (c) => {
+    const body = await c.req.json().catch(() => null) as { ids?: unknown; entries?: unknown } | null;
+    const snapshots = new Map<string, RestoreLibSnapshot>();
+    const rawEntries = Array.isArray(body?.entries) ? body.entries : [];
+    for (const raw of rawEntries) {
+      if (!raw || typeof raw !== "object") continue;
+      const item = raw as { id?: unknown; addedAt?: unknown; lastReadAt?: unknown; readPos?: unknown };
+      if (typeof item.id !== "string" || !SHELF_ID_RE.test(item.id)) continue;
+      const readPos = sanitizeReadingPos(item.readPos);
+      snapshots.set(item.id, {
+        ...(typeof item.addedAt === "string" ? { addedAt: item.addedAt } : {}),
+        ...(typeof item.lastReadAt === "string" ? { lastReadAt: item.lastReadAt } : {}),
+        ...(readPos ? { readPos } : {}),
+      });
+    }
+    const rawIds = Array.isArray(body?.ids) ? body.ids : [...snapshots.keys()];
+    const ids = [...new Set(rawIds)];
+    if (!ids.length || ids.length > SHELF_BATCH_MAX || !ids.every((id) => typeof id === "string" && SHELF_ID_RE.test(id))) {
+      return c.json({ error: `请选择 1–${SHELF_BATCH_MAX} 本剧本` }, 400);
+    }
+    const slug = c.get("identity").slug;
+    const restored: string[] = [];
+    for (const id of ids as string[]) {
+      try {
+        await restoreToLibrary(store, slug, id, snapshots.get(id));
+        restored.push(id);
+      } catch (err) {
+        if (!(err instanceof ScriptUnavailableError)) throw err;
+      }
+    }
+    return c.json({ ok: true, restored });
+  });
+
   // 从「我的书架」移除:只删个人索引,不动剧本本体与共享缓存(彻底删除在管理员后台)。
   app.delete("/:id", async (c) => {
     const id = c.req.param("id");
-    const doc = await loadScript(store, id);
+    const doc = await getJson<Pick<ScriptDoc, "title">>(store, `script:${id}`).catch(() => null);
     await removeFromLibrary(store, c.get("identity").slug, id);
-    await recordAction(store, c, "delete-script", doc ? `${doc.title}(${id})·移出书架` : `${id}·移出书架`);
+    await recordAction(store, c, "delete-script", doc?.title ? `${doc.title}(${id})·移出书架` : `${id}·移出书架`);
     return c.json({ ok: true });
   });
 

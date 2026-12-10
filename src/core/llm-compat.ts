@@ -21,6 +21,18 @@ function baseUrlHost(baseUrl: string): string | null {
   }
 }
 
+export function geminiAuthHeaders(url: string, apiKey: string): Record<string, string> {
+  const headers: Record<string, string> = { "x-goog-api-key": apiKey };
+  // Google treats Bearer as OAuth. Compatible gateways may require both headers.
+  if (baseUrlHost(url) !== "generativelanguage.googleapis.com") headers.authorization = `Bearer ${apiKey}`;
+  return headers;
+}
+
+// Gemini 没有 MAX 枚举，将后台的最高档映射到协议的 XHIGH。
+export function geminiThinkingLevel(effort: OpenAIReasoningEffort): string {
+  return effort === "max" ? "XHIGH" : effort.toUpperCase();
+}
+
 export function openAIUsesResponsesApi(baseUrl: string, format?: OpenAICompatFormat): boolean {
   if (format) return format === "responses";
   return baseUrlHost(baseUrl) === "sub2api.piaxi.fun";
@@ -74,19 +86,42 @@ export function isReasoningEffortCompatibilityError(err: unknown): boolean {
 
 // 进程内记住已拒绝 effort 的 (协议,端点,模型),后续请求直接不发,避免每组标注都先吃一次 400。
 const rejectedReasoningEffort = new Set<string>();
+const rejectedPromptCacheKey = new Set<string>();
 const MAX_REMEMBERED_REJECTIONS = 200;
 
 export function reasoningEffortRejectionKey(protocol: string, baseUrl: string, model: string): string {
   return `${protocol}|${baseUrl}|${model}`;
 }
 
-export function hasReasoningEffortRejection(key: string): boolean {
-  return rejectedReasoningEffort.has(key);
+/** 生成 <=64 ASCII 字符的稳定前缀缓存键,同一剧本同任务的所有分块共享同一键。 */
+export function promptCacheKey(task: string, contentHash: string): string {
+  const safeTask = task.replace(/[^a-z0-9_-]/gi, "").slice(0, 12) || "req";
+  const safeHash = contentHash.replace(/[^a-z0-9_-]/gi, "").slice(0, 32) || "default";
+  return `pia:${safeTask}:${safeHash}`;
+}
+
+export function isPromptCacheKeyCompatibilityError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  const status = (err as { status?: unknown } | null)?.status;
+  const badRequest = /LLM HTTP (400|422)/.test(msg) || status === 400 || status === 422;
+  return badRequest && /prompt_cache_key/i.test(msg);
+}
+
+export function isGeminiCachedContentError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  const status = (err as { status?: unknown } | null)?.status;
+  const clientError = /LLM HTTP (400|404)/.test(msg) || status === 400 || status === 404;
+  return clientError && /cached[_ ]?content/i.test(msg);
 }
 
 /** 仅供测试复位进程内记忆。 */
 export function resetReasoningEffortRejections(): void {
   rejectedReasoningEffort.clear();
+  rejectedPromptCacheKey.clear();
+}
+
+export function resetPromptCacheKeyRejections(): void {
+  rejectedPromptCacheKey.clear();
 }
 
 /**
@@ -96,15 +131,37 @@ export function resetReasoningEffortRejections(): void {
 export async function startWithReasoningEffortFallback<T>(
   key: string,
   start: (sendEffort: boolean) => Promise<T>,
+  isCompatibilityError = isReasoningEffortCompatibilityError,
 ): Promise<T> {
   if (rejectedReasoningEffort.has(key)) return start(false);
   try {
     return await start(true);
   } catch (err) {
-    if (!isReasoningEffortCompatibilityError(err)) throw err;
+    if (!isCompatibilityError(err)) throw err;
+    const result = await start(false);
     if (rejectedReasoningEffort.size >= MAX_REMEMBERED_REJECTIONS) rejectedReasoningEffort.clear();
     rejectedReasoningEffort.add(key);
-    return start(false);
+    return result;
+  }
+}
+
+/**
+ * 先带 prompt_cache_key 发起;若网关明确拒绝 prompt_cache_key(400/422),记住并去掉后重发一次。
+ */
+export async function startWithPromptCacheKeyFallback<T>(
+  key: string,
+  hasCacheKey: boolean,
+  start: (sendCacheKey: boolean) => Promise<T>,
+): Promise<T> {
+  if (!hasCacheKey || rejectedPromptCacheKey.has(key)) return start(false);
+  try {
+    return await start(true);
+  } catch (err) {
+    if (!isPromptCacheKeyCompatibilityError(err)) throw err;
+    const result = await start(false);
+    if (rejectedPromptCacheKey.size >= MAX_REMEMBERED_REJECTIONS) rejectedPromptCacheKey.clear();
+    rejectedPromptCacheKey.add(key);
+    return result;
   }
 }
 
@@ -137,8 +194,7 @@ export function llmReasoningFingerprint(config: AppConfig): string {
   const effort = config.openaiReasoningEffort;
   // Anthropic 未发送 effort 时服务端默认即 high,与旧 "adaptive" 结果等价。
   if (config.provider === "anthropic") return effort === "high" ? "adaptive" : `adaptive:effort-v2:${effort}`;
-  // Gemini 原生协议不发送 effort,指纹不随设置变化;固定沿用旧版默认值 high 以保留缓存。
-  if (config.openaiCompatFormat === "gemini") return "high";
+  if (config.openaiCompatFormat === "gemini") return `gemini-thinking-v1:${effort}`;
   if (previouslySentDeepSeekEffort(config.model)) {
     // 之前将 medium 改成 high；即使官方等价，也不能假设所有中转同样映射。
     if (effort === "medium") return "effort-v2:medium";
@@ -155,9 +211,14 @@ export function isResponsesFormatCompatibilityError(err: unknown): boolean {
   return /LLM HTTP (400|422)/.test(msg) && /(json_schema|json_object|text\.format|response_format)/i.test(msg);
 }
 
+export function isGeminiThinkingCompatibilityError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /LLM HTTP (400|422)/.test(msg) && /thinking[_ ]?(config|level)|thinking is not supported/i.test(msg);
+}
+
 export function isGeminiFormatCompatibilityError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
-  return /LLM HTTP (400|422)/.test(msg) && /(responseSchema|response_schema|responseMimeType|response_mime_type|generationConfig)/i.test(msg);
+  return /LLM HTTP (400|422)/.test(msg) && /(responseSchema|response_schema|responseMimeType|response_mime_type)/i.test(msg);
 }
 
 export function isOpenAIChatFormatCompatibilityError(err: unknown): boolean {

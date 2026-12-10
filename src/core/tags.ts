@@ -9,6 +9,7 @@ import { createLlmClient } from "./llm.ts";
 import { withLightReasoning } from "./llm-compat.ts";
 import type { LlmClient, LlmUsage } from "./llm-types.ts";
 import { ScopedSerialLock } from "./serial-lock.ts";
+import { withScriptLifecycle } from "./script-lifecycle.ts";
 
 /**
  * 剧本分类标签(时代 × 类型)。存在 `tags:{id}`,独立于 contentHash 与标注/分析缓存;
@@ -278,12 +279,21 @@ export async function generateTags(
   };
 }
 
-/** 写入 AI 标签;人工标签永不被 AI 覆盖。返回是否写入。 */
-export async function saveAiTags(store: KVStore, id: string, doc: TagDoc): Promise<boolean> {
-  return withTagLock(store, id, async () => {
-    const prev = await loadTags(store, id);
-    if (prev?.source === "manual") return false;
-    await putJson(store, tagKey(id), doc);
-    return true;
-  });
+export type AiTagSaveResult = "saved" | "manual" | "missing";
+
+/**
+ * 写入 AI 标签;人工标签永不被 AI 覆盖。
+ * 在剧本生命周期锁内复核剧本仍在:模型调用期间被彻底删除时不写,避免留下孤儿 tags:。
+ * (每日回填是独立进程,进程内锁管不到它,这里的复核把跨进程窗口缩到一次读写之间。)
+ */
+export async function saveAiTags(store: KVStore, id: string, doc: TagDoc): Promise<AiTagSaveResult> {
+  return withTagLock(store, id, () =>
+    withScriptLifecycle(store, id, async () => {
+      if ((await store.get(`script:${id}`)) === null) return "missing";
+      const prev = await loadTags(store, id);
+      if (prev?.source === "manual") return "manual";
+      await putJson(store, tagKey(id), doc);
+      return "saved";
+    })
+  );
 }

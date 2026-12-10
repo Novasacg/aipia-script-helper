@@ -1,50 +1,71 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { cors } from "hono/cors";
-import type { AppDeps } from "../http/context.ts";
+import type { AppDeps, AppEnv } from "../http/context.ts";
+import { modelRateLimiter, type RateLimitRule } from "../http/rate-limit.ts";
 import { logEvent } from "../core/audit.ts";
 import { clientIp } from "../http/audit.ts";
 import { extractArticleId } from "../core/fetcher.ts";
 import { addToLibrary } from "../core/library.ts";
 import { getSettings, isBookmarkletImportOn } from "../core/settings.ts";
 import { ArticleNotFoundError, ingestBookmarkletPage } from "../core/script-service.ts";
-import { authenticateBookmarklet } from "../core/users.ts";
+import { authenticateBookmarklet, type Identity } from "../core/users.ts";
 
-const ALLOWED_ORIGINS = new Set(["https://www.aipiaxi.com", "https://aipiaxi.com"]);
+const ALLOWED_ORIGINS = new Set(["https://www.aipiaxi.com", "https://aipiaxi.com", "https://m.aipiaxi.com"]);
 // 整页 HTML(含 SPA 框架)体积可观,长剧本 + 中文 UTF-8 易超旧的 5MB;放宽到 40MB(纯文本,内存可承受)
 const MAX_HTML_BYTES = 40 * 1024 * 1024;
+const MAX_BODY_BYTES = MAX_HTML_BYTES + 64 * 1024;
+/** 新版书签把凭据放在请求头:读请求体之前就能鉴权 */
+export const BOOKMARKLET_TOKEN_HEADER = "x-pia-bookmarklet-token";
+/** 未鉴权前按 IP 计数,挡住伪造 Origin 的脚本反复上传大包 */
+export const IMPORT_RATE_LIMIT: RateLimitRule = { windowMs: 60_000, perUser: 10, perIp: 10 };
+/** 旧版书签(凭据在 body)读完请求体才能鉴权:同一时刻只放行这么多个,未鉴权大包最多占这几份内存 */
+export const MAX_LEGACY_BODY_IMPORTS = 1;
+
+function invalidToken(c: Context) {
+  return c.json({
+    error: "书签已失效(可能已过期、被停用或已重新生成),请到 piaxi.fun 书架页「书签导入全文」重新生成，并替换书签栏里的旧书签",
+    code: "bookmarklet_token_invalid",
+  }, 401);
+}
 
 /**
  * 书签脚本导入:在已登录的 aipiaxi 剧本页上执行,POST 当前页面 HTML。
- * 鉴权用 body.token(书签脚本无法方便地带 Authorization 头),CORS 仅放行 aipiaxi。
+ * 鉴权用书签专属凭据(不是主会话),放在 x-pia-bookmarklet-token 请求头;CORS 仅放行 aipiaxi。
+ * 顺序要紧:限流 → Origin/开关/凭据 → bodyLimit → 读请求体。bodyLimit 遇到分块传输会先把整个请求体读进内存,
+ * 所以凭据必须在它之前校验。2026-10-24 前生成的旧书签只把凭据放在 body 里,过渡期仍可用,但全局限并发。
  */
-export function importRoutes(deps: AppDeps): Hono {
-  const app = new Hono();
+export function importRoutes(deps: AppDeps): Hono<AppEnv> {
+  const app = new Hono<AppEnv>();
   const { store, config } = deps;
+  let legacyBodyImports = 0;
 
   app.use(
     "*",
     cors({
       origin: (origin) => (ALLOWED_ORIGINS.has(origin) ? origin : ""),
       allowMethods: ["POST", "OPTIONS"],
-      allowHeaders: ["content-type"],
+      allowHeaders: ["content-type", BOOKMARKLET_TOKEN_HEADER],
     }),
   );
 
-  // content-length 可被分块传输绕过;bodyLimit 按实际读取字节截断。
   const importBodyLimit = bodyLimit({
-    maxSize: MAX_HTML_BYTES + 64 * 1024,
+    maxSize: MAX_BODY_BYTES,
     onError: (c) => c.json({ error: "页面过大,无法导入" }, 413),
   });
 
-  app.post("/", importBodyLimit, async (c) => {
+  const logFor = (c: Context) => {
     const origin = c.req.header("origin") ?? "-";
     const contentLength = Number(c.req.header("content-length") ?? 0);
-    const log = (msg: string) => console.log(`[import] origin=${origin} len=${contentLength} ${msg}`);
+    return (msg: string) => console.log(`[import] origin=${origin} len=${contentLength} ${msg}`);
+  };
 
-    if (!ALLOWED_ORIGINS.has(origin)) {
+  // 读请求体之前的全部检查:都只看请求头,伪造请求不会让服务端缓冲任何正文。
+  app.post("/", modelRateLimiter("import", IMPORT_RATE_LIMIT), async (c, next) => {
+    const log = logFor(c);
+    if (!ALLOWED_ORIGINS.has(c.req.header("origin") ?? "-")) {
       log("REJECT 403 origin 不在允许列表");
-      return c.json({ error: "仅允许从爱Pia戏官网导入" }, 403);
+      return c.json({ error: "仅允许从受支持的剧本站点（aipiaxi.com）导入" }, 403);
     }
 
     const settings = await getSettings(store);
@@ -53,10 +74,38 @@ export function importRoutes(deps: AppDeps): Hono {
       return c.json({ error: "书签导入已关闭,请使用本号查找或文件导入" }, 403);
     }
 
-    if (contentLength > MAX_HTML_BYTES + 64 * 1024) {
+    if (Number(c.req.header("content-length") ?? 0) > MAX_BODY_BYTES) {
       log("REJECT 413 content-length 超限");
       return c.json({ error: "页面过大,无法导入" }, 413);
     }
+
+    const headerToken = (c.req.header(BOOKMARKLET_TOKEN_HEADER) ?? "").trim();
+    if (headerToken) {
+      const identity = await authenticateBookmarklet(store, config, headerToken);
+      if (!identity) {
+        log("REJECT 401 请求头凭据无效");
+        return invalidToken(c);
+      }
+      c.set("identity", identity);
+      return next();
+    }
+
+    if (legacyBodyImports >= MAX_LEGACY_BODY_IMPORTS) {
+      log("REJECT 429 旧版书签并发已满");
+      return c.json({
+        error: "导入繁忙,请稍后重试;到 piaxi.fun 书架页「书签导入全文」重新生成书签可避免排队",
+        code: "bookmarklet_busy",
+      }, 429);
+    }
+    legacyBodyImports++;
+    try {
+      log("旧版书签(凭据在 body)");
+      await next();
+    } finally {
+      legacyBodyImports--;
+    }
+  }, importBodyLimit, async (c) => {
+    const log = logFor(c);
     const body = await c.req.json().catch(() => null);
     if (!body || typeof body.html !== "string" || !body.html) {
       log("REJECT 400 缺少 html");
@@ -66,13 +115,12 @@ export function importRoutes(deps: AppDeps): Hono {
       log(`REJECT 413 html.length=${body.html.length}`);
       return c.json({ error: "页面过大,无法导入" }, 413);
     }
-    const identity = await authenticateBookmarklet(store, config, String(body.token ?? ""));
+    // 请求头路径已在前一步鉴权;旧版书签只能在读完 body 后校验 body.token。
+    const identity = (c.get("identity") as Identity | undefined) ??
+      await authenticateBookmarklet(store, config, String(body.token ?? ""));
     if (!identity) {
       log(`REJECT 401 token=${body.token ? "有但无效" : "缺失"}`);
-      return c.json({
-        error: "书签已失效(可能已过期、被停用或已重新生成),请到 piaxi.fun 书架页「书签导入全文」重新生成，并替换书签栏里的旧书签",
-        code: "bookmarklet_token_invalid",
-      }, 401);
+      return invalidToken(c);
     }
     const sourceUrl = String(body.url ?? "");
     let sourceOrigin = "";

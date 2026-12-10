@@ -1,0 +1,68 @@
+.login-brand-mark { display: inline-flex; flex: none; width: 30px; height: 30px; }
+.login-brand-mark svg { width: 100%; height: 100%; }
+.login-rich { --mine-tint: 5%; --mine-ring: 10%; }
+:root[data-theme="dark"] .login-rich { --mine-tint: 10%; --mine-ring: 16%; }
+/* 访客登录页(只有首页有介绍):宽屏两栏，介绍在左、登录卡在右;窄屏单栏，登录卡在上 */
+.login-shell { width: min(100%, 980px); margin: auto; display: grid; gap: 28px; justify-items: center; }
+.login-rich .login-card { margin: 0; }
+.login-intro { width: min(100%, 460px); color: var(--ink-soft); font-size: 14px; line-height: 1.7; }
+.login-brand {
+  display: flex; align-items: center; gap: 9px; margin: 0 0 14px;
+  font: 600 17px/1 var(--font-serif); letter-spacing: 0.02em; color: var(--ink);
+}
+.login-intro h2 { margin: 0 0 8px; font: 600 24px/1.35 var(--font-serif); letter-spacing: 0.04em; color: var(--ink); }
+.login-tagline { margin: 0 0 18px; }
+.login-features { list-style: none; margin: 0 0 20px; padding: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.login-features li { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; line-height: 1.6; }
+.login-features strong { display: block; color: var(--ink); font-size: 14px; font-weight: 600; }
+.lf-icon {
+  flex: none; display: grid; place-items: center; width: 30px; height: 30px; border-radius: 999px;
+  background: var(--surface); color: var(--accent-ink); font: 600 13px/1 var(--font-serif);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.8), 0 0 0 1px var(--line), 0 3px 8px -5px rgba(70, 50, 25, 0.3);
+}
+:root[data-theme="dark"] .lf-icon {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 0 0 1px var(--line), 0 3px 8px -4px rgba(0, 0, 0, 0.6);
+}
+/* 装饰用的标注片段预览(aria-hidden),样式仿阅读器 */
+.login-preview {
+  position: relative; padding: 28px 18px 14px; border-radius: 20px; background: var(--surface);
+  box-shadow: 0 0 0 1px var(--line), 0 1px 2px rgba(60, 45, 30, .08), 0 4px 12px -6px rgba(60, 45, 30, .24); /* 和「我的角色」卡片同款柔影 */ font-family: var(--font-serif); font-size: 13.5px; line-height: 1.75;
+  pointer-events: none; user-select: none;
+}
+.lp-caption { position: absolute; top: 10px; right: 16px; margin: 0; font: 11px/1 var(--font); letter-spacing: 0.12em; color: var(--muted); }
+.lp-line { display: flex; gap: 0.75em; align-items: baseline; padding: 3px 0; }
+.lp-role { flex: none; min-width: 2em; font-weight: 600; }
+.lp-r0 { color: var(--role-0); }
+.lp-r1 { color: var(--role-1); }
+.lp-text { color: var(--ink-soft); }
+.lp-mine {
+  --role-c: var(--role-1); /* 示例周野=蓝灰,与阅读器同逻辑 */
+  margin: 6px -10px; padding: 6px 14px; border-radius: 28px;
+  background: color-mix(in srgb, var(--role-c) var(--mine-tint), var(--surface));
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--role-c) var(--mine-ring), transparent),
+    0 1px 2px rgba(90, 50, 20, 0.08),
+    0 4px 12px -6px rgba(90, 50, 20, 0.24);
+}
+:root[data-theme="dark"] .lp-mine {
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--role-c) var(--mine-ring), transparent),
+    0 1px 2px rgba(0, 0, 0, 0.35),
+    0 6px 14px -8px rgba(0, 0, 0, 0.7);
+}
+.lp-mine .lp-text { color: var(--ink); }
+.lp-ann { margin: 2px 0 8px calc(2em + 0.75em); padding-left: 10px; border-left: 2px solid var(--line-2); font: 12px/1.7 var(--font); color: var(--ink-soft); }
+.lp-ann > div { margin: 2px 0; }
+@media (min-width: 880px) {
+  .login-shell { grid-template-columns: minmax(0, 1fr) 360px; grid-template-areas: "intro card"; gap: 56px; align-items: center; }
+  .login-rich .login-card { grid-area: card; }
+  .login-intro { grid-area: intro; justify-self: start; }
+  .login-intro h2 { font-size: 28px; }
+}
+@media (max-width: 879px) {
+  #login-gate.login-rich { align-items: flex-start; padding-inline: 0; padding-bottom: 0; }
+  .login-rich .login-shell {
+    max-height: 100%; overflow-y: auto; padding: 4px 18px 28px; align-content: start;
+  }
+  .login-rich .login-intro { padding: 0 4px 8px; }
+}

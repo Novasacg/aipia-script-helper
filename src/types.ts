@@ -15,6 +15,13 @@ export type ParagraphType =
 
 export type ScriptSource = "public-fetch" | "cookie-fetch" | "bookmarklet" | "upload";
 
+/** 原文提示在正文中的 UTF-16 区间，[start, end)，仅用于排版。 */
+export interface InlineCue {
+  start: number;
+  end: number;
+  kind: "direction" | "sound" | "emphasis";
+}
+
 export interface Paragraph {
   id: string;
   index: number;
@@ -27,6 +34,7 @@ export interface Paragraph {
   src?: string;
   /** 干音行首的 BGM 时间点(如 `00:34`),从角色名前剥离出来单独展示 */
   cue?: string;
+  inlineCues?: InlineCue[];
 }
 
 export interface RoleInfo {
@@ -67,11 +75,28 @@ export interface ArticleRecord {
   fetchedAt: string;
 }
 
+/** 这句怎么接上一句有声台词:抢话紧咬着接 / 正常接 / 中间过了一拍 */
+export const ANNOTATION_ENTRIES = ["cut", "follow", "beat"] as const;
+export type AnnotationEntry = (typeof ANNOTATION_ENTRIES)[number];
+
+/** 声音要送多远:内心独白 / 耳语 / 近距离 / 正常对话 / 隔着距离喊 */
+export const ANNOTATION_DISTANCES = ["inner", "whisper", "close", "normal", "far"] as const;
+export type AnnotationDistance = (typeof ANNOTATION_DISTANCES)[number];
+
 /** 标注契约:英文键、中文值(沿用前一版后端的设计) */
 export interface AnnotationItem {
   performance: string;
   scene: string;
   subtext: string;
+  /** 只交给示范朗读语音模型的完整说戏(承接上下句情绪 + 处境 + 读法),阅读器不显示;v11 前的标注没有 */
+  voice?: string;
+  /** 停连稿:这句要念的字照抄,「/」停、「//」断、删掉的逗号顿号处连读;示范朗读据此改标点(v15 起) */
+  phrasing?: string;
+  /** 和上一句有声台词怎么接,示范朗读连读时据此定句间停多久(v15 起) */
+  entry?: AnnotationEntry;
+  /** 朗读信号(给示范朗读用):情绪强度 1–5;旧标注或模型漏给时没有 */
+  intensity?: number;
+  distance?: AnnotationDistance;
 }
 
 export interface AnnotationDoc {
@@ -95,6 +120,19 @@ export interface AnnotationDoc {
   skipped: string[];
   /** 是否全部标完;false=中途存的进度(可续标);旧缓存无此字段视为已完成 */
   complete?: boolean;
+  /** 实验:开着强度曲线标的才有,续标沿用这条(见 core/intensity-curve.ts) */
+  intensityCurve?: StoredIntensityCurve;
+}
+
+/** 整本强度曲线存档:key = 段落 index */
+export interface StoredIntensityCurve {
+  version: number;
+  points: Record<string, {
+    intensity: number;
+    planned: number;
+    turn: string;
+    prev?: { index: number; intensity: number };
+  }>;
 }
 
 /* ── 剧本分析:一次请求返回完整结果 ── */
@@ -107,48 +145,6 @@ export interface AnalysisUsage {
 export interface AnalysisCharacter {
   name: string;
   profile: string;
-}
-
-export type AiEvidenceKind =
-  | "context_break"
-  | "unearned_turn"
-  | "interaction_loop"
-  | "voice_convergence"
-  | "audio_medium_mismatch"
-  | "formulaic_progression"
-  | "generation_residue";
-
-export interface AiEvidenceRef {
-  index: number;
-  /** 服务端核对原文后填入，模型不能指定 DOM 定位目标。 */
-  paragraphId: string;
-  quote: string;
-}
-
-export interface AiEvidence {
-  kind: AiEvidenceKind;
-  explanation: string;
-  alternative: string;
-  /** 对文本现象的判断，不表示对 AI 创作来源的确信程度。 */
-  verdict: "unexplained" | "ambiguous";
-  refs: AiEvidenceRef[];
-}
-
-export interface AiAssessment {
-  version: 1 | 2;
-  status: "assessed" | "insufficient";
-  /** 仅描述已采纳证据的位置，不表示整本 AI 生成的比例。 */
-  scope: "local" | "distributed" | "undetermined";
-  evidence: AiEvidence[];
-  counterEvidence: Array<{
-    /** v2 必填；历史 v1 结果可能没有限定反证对象及边界。 */
-    kind?: AiEvidenceKind;
-    claim?: string;
-    limitation?: string;
-    explanation: string;
-    refs: AiEvidenceRef[];
-  }>;
-  limitations: string[];
 }
 
 export interface AnalysisDoc {
@@ -169,17 +165,56 @@ export interface AnalysisDoc {
   characters: AnalysisCharacter[];
   /** 可直接用于开本的演绎建议 */
   performanceTips: string[];
-  /** 剧本文本综合评分，与 AI 痕迹指数无关 */
-  overallScore: number;
-  scoreComment: string;
-  /** 未经来源校准的痕迹指数；证据不足时为 null，不是作者使用 AI 的概率。 */
-  aiProbability: number | null;
-  aiReason: string;
-  /** v2 分析新增；旧结果可以没有。 */
-  aiAssessment?: AiAssessment;
+}
+
+/* ── AI 率与剧本评分:独立按需查询,不阻塞普通剧本分析 ── */
+export interface ScriptReviewCue {
+  cue: string;
+  quote: string;
+}
+
+export interface ScriptScoreDimensions {
+  plot: number;
+  characters: number;
+  playability: number;
+  writing: number;
+}
+
+export interface ScriptScore {
+  overall: number;
+  dimensions: ScriptScoreDimensions;
+  highlights: string[];
+  drawbacks: string[];
+  comment: string;
+}
+
+export interface ScriptReviewDoc {
+  scriptId: string;
+  contentHash: string;
+  promptVersion: number;
+  pipelineVersion: number;
+  inputFingerprint?: string;
+  model: string;
+  configFingerprint: string;
+  generatedAt: string;
+  usage: AnalysisUsage;
+  truncated?: boolean;
+  /** 0–100 整数:主体文本由大模型生成的风格倾向估算(非创作来源确证) */
+  aiRate: number;
+  aiSummary: string;
+  aiCues: ScriptReviewCue[];
+  humanCues: ScriptReviewCue[];
+  score: ScriptScore;
+}
+
+/** 云端阅读进度:视口顶部正在读的段落索引 + 阅读进度百分比(0–100) */
+export interface ReadingPos {
+  i: number;
+  p: number;
 }
 
 export interface ScriptSummary {
+  cover?: string | null;
   id: string;
   title: string;
   source: ScriptSource;
@@ -191,4 +226,10 @@ export interface ScriptSummary {
   hasAnnotations: boolean;
   /** 分类标签;null = 尚未打标签,era:null = 判断不出时代 */
   tags: { era: string | null; subEra: string | null; genres: string[] } | null;
+  /** 加入当前用户书架的时间(ISO 8601);全局列表无此字段 */
+  addedAt?: string;
+  /** 当前用户最近打开/阅读该剧本的时间(ISO 8601);未读过或全局列表无此字段 */
+  lastReadAt?: string;
+  /** 当前用户的云端阅读进度;未记录或全局列表无此字段 */
+  readPos?: ReadingPos;
 }

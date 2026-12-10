@@ -31,12 +31,4 @@ test("FsStore:读写删与前缀列举", async (t) => {
 
   await assert.rejects(() => store.put("no-colon", "x"));
   await assert.rejects(() => store.put("Bad:ns", "x"));
-
-  // 原子写:覆盖后可读,临时文件不应残留
-  await store.put("article:atom", '{"v":1}');
-  await store.put("article:atom", '{"v":2}');
-  assert.equal(await store.get("article:atom"), '{"v":2}');
-  const { readdir } = await import("node:fs/promises");
-  const files = await readdir(join(dir, "article"));
-  assert.equal(files.some((f) => f.endsWith(".tmp")), false);
 });

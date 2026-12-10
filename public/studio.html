@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>有声剧制作台 - 走本记</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg?v=1">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png?v=1">
+<script>(function(){try{var t=localStorage.getItem('pia.theme')||'auto';var d=t==='dark'||(t==='auto'&&matchMedia('(prefers-color-scheme: dark)').matches);var m=document.querySelector('meta[name="color-scheme"]');if(m)m.content=t==='light'||t==='dark'?t:'light dark';document.documentElement.setAttribute('data-theme',d?'dark':'light');}catch(e){}})();</script>
+<link rel="stylesheet" href="/css/font-assets.css?v=2">
+<link rel="stylesheet" href="/css/base.css?v=7">
+<link rel="stylesheet" href="/css/studio.css?v=7">
+<link rel="modulepreload" href="/js/studio.js?v=17">
+<link rel="modulepreload" href="/js/http.js?v=1">
+<link rel="modulepreload" href="/js/session.js?v=2">
+<link rel="modulepreload" href="/js/theme.js?v=7">
+<link rel="modulepreload" href="/js/dialog.js?v=5">
+<link rel="modulepreload" href="/js/voice-picker.js?v=10">
+<link rel="modulepreload" href="/js/studio-dom.js?v=1">
+<link rel="modulepreload" href="/js/studio-canvas.js?v=2">
+</head>
+<body class="studio">
+<main>
+
+<section id="gate" hidden>
+  <div class="gate-card">
+    <h1>有声剧制作台</h1>
+    <p id="gate-msg" class="hint">制作台只给管理员用,请先在管理后台用管理员账号登录。</p>
+    <p><a href="/admin.html">去管理后台登录 →</a></p>
+  </div>
+</section>
+
+<!-- 工程列表 -->
+<section id="home" hidden>
+  <header class="home-head">
+    <div><h1>有声剧制作台</h1><p class="hint">一本剧本一个工程,管理员共用。逐句挑版本、微调,整本导出 MP3 和字幕。</p></div>
+    <div class="home-actions"><a class="back-link" href="/admin.html">← 管理后台</a><button id="home-theme-toggle" type="button" class="ghost"></button><button type="button" id="btn-new">新建工程</button></div>
+  </header>
+  <div id="project-list" class="project-list"></div>
+  <dialog class="studio-dialog" id="new-dialog" aria-labelledby="new-title">
+    <div class="dialog-head">
+      <h2 id="new-title">新建工程</h2>
+      <button type="button" class="dialog-close ghost" data-close aria-label="关闭">×</button>
+    </div>
+    <div class="dialog-body">
+      <p class="hint">从你书架上的剧本里挑。会带上这台设备的阅读页里给这本选过的角色声音和语速。说戏由 AI 朗读导演按场排,剧本不用先标注。</p>
+      <input id="new-filter" type="search" placeholder="按剧名筛选" aria-label="按剧名筛选">
+      <div id="candidate-list" class="candidate-list"></div>
+    </div>
+    <div class="dialog-foot">
+      <div class="dialog-actions"><button type="button" class="ghost" data-close>取消</button></div>
+    </div>
+  </dialog>
+</section>
+
+<!-- 画布 -->
+<section id="studio" hidden>
+  <header id="toolbar">
+    <a class="back-link" href="/studio.html" aria-label="返回工程列表" title="工程列表">←</a>
+    <h1 id="tb-title" class="tb-title"></h1>
+    <label class="tb-field">说戏<select id="tb-source"><option value="director">朗读导演</option><option value="annotation">标注</option></select></label>
+    <button type="button" id="tb-direct" class="ghost" title="朗读导演按场排好每句的说戏和停连,合成前就能逐句看、改;不花 Breeze 额度">AI 说戏</button>
+    <button type="button" id="tb-roles" class="ghost">角色声音</button>
+    <span class="tb-sep"></span>
+    <button type="button" id="tb-synth">全本合成</button>
+    <span id="tb-progress" role="progressbar" aria-label="全本合成进度" class="tb-progress" hidden><span class="bar"><span></span></span><span class="txt"></span></span>
+    <span id="tb-stats" class="tb-stats"></span>
+    <span class="tb-grow"></span>
+    <button type="button" id="tb-play" class="ghost" title="从选中的句子起,按导出时的停顿和音量连着播">从这句起连播</button>
+    <button type="button" id="tb-export">导出</button>
+    <span class="tb-sep"></span>
+    <button type="button" id="tb-zoom-out" class="ghost icon" aria-label="缩小">−</button>
+    <span id="tb-zoom" class="tb-zoom">100%</span>
+    <button type="button" id="tb-zoom-in" class="ghost icon" aria-label="放大">+</button>
+    <button id="studio-theme-toggle" type="button" class="ghost icon"></button>
+    <button type="button" id="tb-fit" class="ghost">适应屏幕</button>
+  </header>
+  <div id="notice" role="status" aria-live="polite" class="notice" hidden></div>
+  <div id="workspace">
+    <div id="viewport" role="region" tabindex="0" aria-label="画布。拖动空白处或按方向键平移，Shift 加速。双指捏合、Ctrl 加滚轮或加减键（+/-）缩放，按 0 适应屏幕。">
+      <div id="world">
+        <svg id="edges" aria-hidden="true"></svg>
+        <div id="layer"></div>
+      </div>
+      <div id="selbar" role="toolbar" aria-label="批量操作" class="selbar" hidden></div>
+    </div>
+    <section role="region" id="inspector" aria-label="检查器"><div class="insp-empty hint">点一句台词在这里微调;Shift 点选一段做整段操作。</div></section>
+  </div>
+
+  <dialog class="studio-dialog" id="roles-dialog" aria-labelledby="roles-title">
+    <div class="dialog-head">
+      <h2 id="roles-title">角色声音</h2>
+      <button type="button" class="dialog-close ghost" data-close aria-label="关闭">×</button>
+    </div>
+    <div class="dialog-body">
+      <p class="hint">每个角色的默认声音和语速;风格节点和逐句设置会盖过这里。</p>
+      <div id="roles-form" class="roles-form"></div>
+    </div>
+    <div class="dialog-foot">
+      <div class="dialog-actions"><button type="button" class="ghost" data-close>取消</button><button type="button" id="roles-save">保存</button></div>
+    </div>
+  </dialog>
+
+  <dialog class="studio-dialog" id="export-dialog" aria-labelledby="export-title" aria-describedby="export-summary">
+    <div class="dialog-head">
+      <h2 id="export-title">导出整本</h2>
+      <button type="button" class="dialog-close ghost" data-close aria-label="关闭">×</button>
+    </div>
+    <div class="dialog-body">
+      <p id="export-summary" class="hint"></p>
+      <label class="check"><input type="checkbox" id="confirm-breeze"> 我确认所用的 Breeze 账号是<strong>可商用的付费订阅</strong></label>
+      <label class="check"><input type="checkbox" id="confirm-author"> 我确认已取得<strong>剧本作者的商用授权</strong></label>
+      <p class="hint">两项都勾了才能导出;确认人和时间会写进导出记录和操作日志。</p>
+      <p id="export-error" class="error" role="alert"></p>
+    </div>
+    <div class="dialog-foot">
+      <div class="dialog-actions"><button type="button" class="ghost" data-close>取消</button><button type="button" id="export-go" disabled>导出</button></div>
+    </div>
+  </dialog>
+</section>
+
+</main>
+<div id="toast" role="status" aria-live="polite" hidden></div>
+<script type="module" src="/js/studio.js?v=17"></script>
+</body>
+</html>

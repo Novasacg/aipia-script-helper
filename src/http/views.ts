@@ -1,4 +1,3 @@
-import type { AiStyleCue, AiStyleDoc } from "../core/ai-style.ts";
 import type {
   AnalysisDoc,
   AnnotationDoc,
@@ -6,6 +5,9 @@ import type {
   Paragraph,
   RoleInfo,
   ScriptDoc,
+  ScriptReviewCue,
+  ScriptReviewDoc,
+  ScriptScore,
   ScriptSource,
 } from "../types.ts";
 
@@ -17,7 +19,7 @@ export interface ScriptView {
   maybeTruncated: boolean;
   roles: Array<Pick<RoleInfo, "name" | "colorIndex" | "lineCount" | "voiceEffect">>;
   paragraphs: Array<
-    Pick<Paragraph, "id" | "index" | "type" | "text" | "role" | "align" | "voiceEffect" | "src" | "cue">
+    Pick<Paragraph, "id" | "index" | "type" | "text" | "role" | "align" | "voiceEffect" | "src" | "cue" | "inlineCues">
   >;
 }
 
@@ -31,11 +33,16 @@ export interface AnalysisView {
   overview: string;
   characters: AnalysisDoc["characters"];
   performanceTips: string[];
-  overallScore: number;
-  scoreComment: string;
-  aiProbability: number | null;
-  aiReason: string;
-  aiAssessment?: AnalysisDoc["aiAssessment"];
+  truncated?: boolean;
+}
+
+export interface ScriptReviewView {
+  aiRate: number;
+  aiSummary: string;
+  aiCues: ScriptReviewCue[];
+  humanCues: ScriptReviewCue[];
+  score: ScriptScore;
+  generatedAt: string;
   truncated?: boolean;
 }
 
@@ -52,7 +59,7 @@ export function scriptView(doc: ScriptDoc): ScriptView {
       lineCount,
       ...(voiceEffect === undefined ? {} : { voiceEffect }),
     })),
-    paragraphs: doc.paragraphs.map(({ id, index, type, text, role, align, voiceEffect, src, cue }) => ({
+    paragraphs: doc.paragraphs.map(({ id, index, type, text, role, align, voiceEffect, src, cue, inlineCues }) => ({
       id,
       index,
       type,
@@ -62,6 +69,7 @@ export function scriptView(doc: ScriptDoc): ScriptView {
       ...(voiceEffect === undefined ? {} : { voiceEffect }),
       ...(src === undefined ? {} : { src }),
       ...(cue === undefined ? {} : { cue }),
+      ...(inlineCues ? { inlineCues } : {}),
     })),
   };
 }
@@ -74,51 +82,25 @@ export function annotationView(doc: AnnotationDoc): AnnotationView {
   };
 }
 
-export interface AiStyleView {
-  version: number;
-  score: number;
-  samples: number[];
-  aiCues: AiStyleCue[];
-  humanCues: AiStyleCue[];
-  generatedAt: string;
-}
-
-export function aiStyleView(doc: AiStyleDoc): AiStyleView {
-  return {
-    version: doc.version,
-    score: doc.score,
-    samples: doc.samples,
-    aiCues: doc.aiCues.map(({ cue, quote }) => ({ cue, quote })),
-    humanCues: doc.humanCues.map(({ cue, quote }) => ({ cue, quote })),
-    generatedAt: doc.generatedAt,
-  };
-}
-
+/** 只取要显示的三项:旧缓存里可能还带着已下线的综合评分和 AI 痕迹字段,不往外发 */
 export function analysisView(doc: AnalysisDoc): AnalysisView {
   return {
     overview: doc.overview,
     characters: doc.characters,
     performanceTips: doc.performanceTips,
-    overallScore: doc.overallScore,
-    scoreComment: doc.scoreComment,
-    aiProbability: doc.aiProbability,
-    aiReason: doc.aiReason,
-    ...(doc.aiAssessment ? { aiAssessment: {
-      version: doc.aiAssessment.version,
-      status: doc.aiAssessment.status,
-      scope: doc.aiAssessment.scope,
-      evidence: doc.aiAssessment.evidence.map(({ kind, explanation, alternative, verdict, refs }) => ({
-        kind, explanation, alternative, verdict,
-        refs: refs.map(({ index, paragraphId, quote }) => ({ index, paragraphId, quote })),
-      })),
-      counterEvidence: doc.aiAssessment.counterEvidence.map(({ kind, claim, limitation, explanation, refs }) => ({
-        ...(kind === undefined ? {} : { kind }),
-        ...(claim === undefined ? {} : { claim }),
-        ...(limitation === undefined ? {} : { limitation }),
-        explanation, refs: refs.map(({ index, paragraphId, quote }) => ({ index, paragraphId, quote })),
-      })),
-      limitations: doc.aiAssessment.limitations,
-    } } : {}),
+    ...(doc.truncated === undefined ? {} : { truncated: doc.truncated }),
+  };
+}
+
+/** 剥离模型名、缓存指纹与 token 用量,只向阅读器输出公开评估结果 */
+export function scriptReviewView(doc: ScriptReviewDoc): ScriptReviewView {
+  return {
+    aiRate: doc.aiRate,
+    aiSummary: doc.aiSummary,
+    aiCues: doc.aiCues,
+    humanCues: doc.humanCues,
+    score: doc.score,
+    generatedAt: doc.generatedAt,
     ...(doc.truncated === undefined ? {} : { truncated: doc.truncated }),
   };
 }

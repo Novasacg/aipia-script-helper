@@ -7,10 +7,15 @@ interface QuotaRecord {
   used: number;
 }
 
-/** 配额种类:标注 / 分析 / 文件导入 各自独立计数 */
-export type QuotaKind = "annotate" | "analyze" | "upload" | "tagsug";
+/** 配额种类:标注 / 分析 / 文件导入 / 标签建议 / 示范朗读 各自独立计数 */
+export type QuotaKind = "annotate" | "analyze" | "upload" | "tagsug" | "tts";
 
-export const todayStr = () => new Date().toISOString().slice(0, 10);
+/**
+ * 配额按北京时间(UTC+8,无夏令时)的自然日算,零点重置。
+ * 用固定偏移而不是进程时区:换部署平台或服务器时区不对也不受影响。
+ */
+const QUOTA_DAY_OFFSET_MS = 8 * 3600 * 1000;
+export const todayStr = (now: number = Date.now()) => new Date(now + QUOTA_DAY_OFFSET_MS).toISOString().slice(0, 10);
 
 const quotaKey = (userSlug: string, kind: QuotaKind, date: string) =>
   `quota:${userSlug}:${kind}:${date}`;
@@ -24,7 +29,7 @@ export interface QuotaResult {
   charged: boolean;
   used: number;
   limit: number;
-  /** 实际扣减/查询所用的日期键;退款必须带回同一天,避免跨 UTC 日界退到次日。 */
+  /** 实际扣减/查询所用的日期键;退款必须带回同一天,避免跨日界退到次日。 */
   day: string;
 }
 

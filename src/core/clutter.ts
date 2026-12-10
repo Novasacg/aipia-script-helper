@@ -6,6 +6,7 @@ import { sha256Hex } from "./hash.ts";
 import { createLlmClient } from "./llm.ts";
 import { withLightReasoning } from "./llm-compat.ts";
 import type { LlmClient, LlmUsage } from "./llm-types.ts";
+import { withScriptLifecycle } from "./script-lifecycle.ts";
 
 /**
  * 「制作信息」识别:剧本开头/结尾的编剧、后期、CV 名单、版权/授权声明、群号联系方式、广告、分隔线等非剧情内容。
@@ -31,7 +32,13 @@ export interface ClutterView { source: "ai" | "rules"; ranges: ClutterRange[] }
 
 export const clutterKey = (id: string) => `clutter:${id}`;
 export const loadClutter = (store: KVStore, id: string) => getJson<ClutterDoc>(store, clutterKey(id));
-export const saveClutter = (store: KVStore, id: string, doc: ClutterDoc) => putJson(store, clutterKey(id), doc);
+/** 返回是否写入;剧本已被彻底删除时不写,理由同 saveAiTags。 */
+export const saveClutter = (store: KVStore, id: string, doc: ClutterDoc): Promise<boolean> =>
+  withScriptLifecycle(store, id, async () => {
+    if ((await store.get(`script:${id}`)) === null) return false;
+    await putJson(store, clutterKey(id), doc);
+    return true;
+  });
 
 /* ── 输入窗口:开头 HEAD_LINES 段 + 结尾 TAIL_LINES 段(不重叠) ── */
 

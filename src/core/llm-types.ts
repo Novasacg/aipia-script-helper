@@ -20,6 +20,21 @@ export interface LlmResult {
   timing?: LlmTiming;
 }
 
+export interface LlmContextCacheRequest {
+  system: string;
+  jsonNote: string;
+  context: string;
+  ttlSeconds?: number;
+  signal?: AbortSignal;
+}
+
+export interface LlmContextCache {
+  /** 传给后续 LlmRequest.contextCacheName 的远端显式缓存资源名 */
+  name: string;
+  /** 本次作业结束或中断时尽力删除远端缓存,绝不抛错 */
+  release: () => Promise<void>;
+}
+
 export interface LlmRequest {
   system: string;
   /** 不支持原生 schema 的兼容路线会把它附加到 system 后约束 JSON 格式 */
@@ -29,6 +44,10 @@ export interface LlmRequest {
   /** 稳定前缀(整本剧本),利用 prompt cache */
   context: string;
   instruction: string;
+  /** 稳定前缀缓存路由键(<=64 ASCII 字符):OpenAI 路线作为 prompt_cache_key 提高多节点缓存命中 */
+  cacheKey?: string;
+  /** 可选:远端显式上下文缓存资源名(如 Gemini cachedContents/xxx),命中时不再重复发送 system 与 context */
+  contextCacheName?: string;
   /** 单次请求输出上限;未指定时走客户端默认值 */
   maxOutputTokens?: number;
   /** 只在兼容路线与目标模型都明确支持时传递;Claude / Anthropic / Responses 会忽略。 */
@@ -40,4 +59,6 @@ export interface LlmRequest {
 export interface LlmClient {
   /** onDelta:流式回调,每收到一段输出文本立即触发(思考内容不回调) */
   complete(req: LlmRequest, onDelta?: (text: string) => void): Promise<LlmResult>;
+  /** 可选:为多块复用同一前缀的作业预建远端显式缓存;不支持或失败时返回 null */
+  createContextCache?(req: LlmContextCacheRequest): Promise<LlmContextCache | null>;
 }

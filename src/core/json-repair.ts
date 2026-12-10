@@ -58,6 +58,11 @@ const KNOWN_KEYS = [
   "performance",
   "scene",
   "subtext",
+  "voice",
+  "phrasing",
+  "entry",
+  "intensity",
+  "distance",
 ];
 
 function stripMarkdownFence(text: string): string {

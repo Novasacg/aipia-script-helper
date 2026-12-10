@@ -2,7 +2,6 @@ import { activeLlmKey, type AppConfig } from "../config.ts";
 import type { KVStore } from "../storage/types.ts";
 import { getJson } from "../storage/types.ts";
 import type { ArticleRecord, ScriptDoc } from "../types.ts";
-import { fetchArticleDetail } from "./fetcher.ts";
 import { clutterIsCurrent, generateClutter, saveClutter } from "./clutter.ts";
 import { configForTask } from "./settings.ts";
 import { generateTags, knownUpstreamTags, loadTags, saveAiTags, tagInputFingerprint, TAG_PROMPT_VERSION } from "./tags.ts";
@@ -16,8 +15,6 @@ export interface AutoTaggerOptions {
   generate?: typeof generateTags;
   /** 测试注入假的制作信息识别 */
   generateClutter?: typeof generateClutter;
-  /** 新本没有上游 tag 时是否补抓(默认是;测试关掉避免联网) */
-  fetchUpstream?: boolean;
   log?: (message: string) => void;
 }
 
@@ -87,18 +84,16 @@ export class AutoTagger {
     const prev = await loadTags(store, id);
     if (prev?.source === "manual") return "manual";
     const article = await getJson<ArticleRecord>(store, `article:${id}`);
-    let upstreamTags = knownUpstreamTags(prev, article?.upstreamTags);
+    // 上游 tag 只用入库时浏览器一并取回、存在 article 里的;服务器不再去爱Pia戏补抓
+    const upstreamTags = knownUpstreamTags(prev, article?.upstreamTags);
     const fp = await tagInputFingerprint(doc, upstreamTags ?? []);
     if (prev && prev.tagPromptVersion === TAG_PROMPT_VERSION && prev.inputFingerprint === fp) return "up-to-date";
 
     const config = await configForTask(store, this.#opts.config, "tag");
     if (!activeLlmKey(config)) return "no-key";
-    const source = article?.source ?? doc.source;
-    if (!upstreamTags && this.#opts.fetchUpstream !== false && source !== "upload" && /^\d+$/.test(id)) {
-      upstreamTags = await fetchArticleDetail(id).then((d) => d.upstreamTags).catch(() => null);
-    }
     const tags = await (this.#opts.generate ?? generateTags)(doc, config, upstreamTags ?? []);
-    if (!(await saveAiTags(store, id, tags))) return "manual";
+    const saved = await saveAiTags(store, id, tags);
+    if (saved !== "saved") return saved;
     this.#log(`[auto-tag] ${id} era=${tags.era ?? "null"} genres=${tags.genres.join(",") || "-"} tokens=${tags.usage?.inputTokens ?? 0}+${tags.usage?.outputTokens ?? 0}`);
     return "tagged";
   }
@@ -111,7 +106,7 @@ export class AutoTagger {
     const config = await configForTask(store, this.#opts.config, "clutter");
     if (!activeLlmKey(config)) return "no-key";
     const result = await (this.#opts.generateClutter ?? generateClutter)(doc, config);
-    await saveClutter(store, id, result);
+    if (!(await saveClutter(store, id, result))) return "missing";
     this.#log(`[auto-clutter] ${id} 折叠区间=${result.ranges.map((r) => `${r.start}-${r.end}`).join(",") || "无"} tokens=${result.usage?.inputTokens ?? 0}+${result.usage?.outputTokens ?? 0}`);
     return "tagged";
   }

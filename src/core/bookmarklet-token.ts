@@ -2,6 +2,7 @@ import type { KVStore } from "../storage/types.ts";
 import { getJson, putJson } from "../storage/types.ts";
 import { sha256Hex } from "./hash.ts";
 import { SerialLock } from "./serial-lock.ts";
+import { legacySessionKey, sessionKey } from "./session-key.ts";
 
 /**
  * 书签导入凭据(v2):每个账号最多一个，独立于主会话，90 天有效。
@@ -132,7 +133,11 @@ export async function purgeLegacyBookmarkletSessions(store: KVStore): Promise<{ 
     const record = await getJson<{ slug?: string; parentToken?: string }>(store, key).catch(() => null);
     let slug = record?.slug;
     if (!slug && record?.parentToken?.startsWith("pia-s-")) {
-      slug = (await getJson<{ slug?: string }>(store, `session:${record.parentToken}`).catch(() => null))?.slug;
+      // 父会话可能已迁移为哈希键,也可能还是 v1 明文键
+      for (const key of [await sessionKey(record.parentToken), legacySessionKey(record.parentToken)]) {
+        slug = (await getJson<{ slug?: string }>(store, key).catch(() => null))?.slug;
+        if (slug) break;
+      }
     }
     if (slug && slug !== SHARED_SLUG && !flagged.has(slug)) {
       flagged.add(slug);

@@ -68,7 +68,7 @@ export async function runClutterBackfill(
   let ids = opts.ids.length ? opts.ids : (await store.list("script:")).map((k) => k.slice("script:".length));
   ids.sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
   if (Number.isFinite(opts.limit)) ids = ids.slice(0, opts.limit);
-  const stats = { total: ids.length, upToDate: 0, pending: 0, done: 0, withRanges: 0, foldedParagraphs: 0, failed: 0, skippedCap: 0, skippedBudget: 0, aborted: false };
+  const stats = { total: ids.length, upToDate: 0, pending: 0, done: 0, withRanges: 0, foldedParagraphs: 0, failed: 0, missing: 0, skippedCap: 0, skippedBudget: 0, aborted: false };
   const tokens = { input: 0, output: 0, cacheRead: 0 };
   const failures: string[] = [];
 
@@ -112,7 +112,10 @@ export async function runClutterBackfill(
         tokens.output += result.usage?.outputTokens ?? 0;
         tokens.cacheRead += result.usage?.cacheReadTokens ?? 0;
         consecutiveFailures = 0;
-        await saveClutter(store, doc.id, result);
+        if (!(await saveClutter(store, doc.id, result))) {
+          stats.missing++; // 生成期间剧本被彻底删除
+          continue;
+        }
         stats.done++;
         if (result.ranges.length) stats.withRanges++;
         for (const r of result.ranges) stats.foldedParagraphs += doc.paragraphs.filter((p) => p.index >= r.start && p.index <= r.end).length;

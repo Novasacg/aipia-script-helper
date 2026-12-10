@@ -1,9 +1,9 @@
 import { z } from "zod";
 import type { AppConfig, OpenAIReasoningEffort } from "../config.ts";
-import type { AnnotationDoc, AnnotationItem, ScriptDoc } from "../types.ts";
+import type { AnnotationDoc, AnnotationItem, ScriptDoc, StoredIntensityCurve } from "../types.ts";
 import { createLlmClient } from "./llm.ts";
-import { llmReasoningFingerprint, reasoningOutputBudget } from "./llm-compat.ts";
-import type { LlmClient, LlmUsage } from "./llm-types.ts";
+import { llmReasoningFingerprint, promptCacheKey, reasoningOutputBudget } from "./llm-compat.ts";
+import type { LlmClient, LlmContextCache, LlmUsage } from "./llm-types.ts";
 import {
   ANNOTATION_JSON_SCHEMA,
   ANNOTATION_REPAIR_NOTE,
@@ -11,6 +11,7 @@ import {
   buildHintNote,
   buildScriptContext,
   JSON_FORMAT_NOTE,
+  PHRASING_MAX_CHARS,
   PROMPT_VERSION,
   SYSTEM_PROMPT,
 } from "./prompt.ts";
@@ -18,6 +19,13 @@ import { parseJsonValue } from "./json-repair.ts";
 import { StreamArrayParser } from "./stream-json.ts";
 import { isRetryableLlmReadError } from "./llm-stream.ts";
 import { normalizeAnnotationItem } from "./annotation-output.ts";
+import {
+  CURVE_INSTRUCTION_NOTE,
+  curveTag,
+  type IntensityCurve,
+  planIntensityCurve,
+  storeCurve,
+} from "./intensity-curve.ts";
 
 const AnnotationOut = z.object({
   index: z.preprocess((value) => {
@@ -26,13 +34,21 @@ const AnnotationOut = z.object({
     return Number(value.trim().replace(/^#/u, ""));
   }, z.number().int().nonnegative()),
   performance: z.string(),
-  scene: z.string(),
-  subtext: z.string(),
+  scene: z.string().optional().default(""),
+  subtext: z.string().optional().default(""),
+  // 朗读信号由 normalizeAnnotationItem 校验,不合格只丢信号
+  voice: z.unknown().optional(),
+  phrasing: z.unknown().optional(),
+  entry: z.unknown().optional(),
+  intensity: z.unknown().optional(),
+  distance: z.unknown().optional(),
 });
 
 export type AnnotateEvent =
   | { type: "progress"; done: number; total: number; chunk?: number; chunks?: number }
   | { type: "item"; id: string; item: AnnotationItem; done: number; total: number }
+  /** 开着强度曲线时排好曲线后发一次,路由把它存进续标进度 */
+  | { type: "curve"; curve: StoredIntensityCurve }
   | { type: "done"; doc: AnnotationDoc; fromCache: boolean };
 
 const DEFAULT_STARTER_CHUNK_SIZE = 10;
@@ -160,6 +176,8 @@ async function requestChunk(
   signal?: AbortSignal,
   repair = false,
   effort: OpenAIReasoningEffort = "high",
+  curve?: IntensityCurve,
+  contextCacheName?: string,
 ): Promise<Set<number>> {
   const wanted = new Set(indices);
   const received = new Set<number>();
@@ -181,9 +199,16 @@ async function requestChunk(
       jsonNote: JSON_FORMAT_NOTE,
       schema: ANNOTATION_JSON_SCHEMA,
       context,
-      instruction: buildChunkInstruction(doc, indices) + buildHintNote(hint) + (repair ? ANNOTATION_REPAIR_NOTE : ""),
-      // 可见输出约 260 token/行(封顶 8k),再按思考强度追加 reasoning 余量,防止高强度时被截断。
-      maxOutputTokens: reasoningOutputBudget(Math.min(8_000, Math.max(1_600, indices.length * 260)), effort),
+      cacheKey: promptCacheKey("ann", doc.contentHash),
+      ...(contextCacheName ? { contextCacheName } : {}),
+      instruction: buildChunkInstruction(doc, indices, curve && ((index) => {
+        const point = curve.get(index);
+        return point ? curveTag(point) : "";
+      }))
+        + (curve ? CURVE_INSTRUCTION_NOTE : "") + buildHintNote(hint) + (repair ? ANNOTATION_REPAIR_NOTE : ""),
+      // 可见输出约 360 token/行(三项 + voice),phrasing 再把台词抄一遍(按字数加),封顶 10k;
+      // 再按思考强度追加 reasoning 余量,防止高强度时被截断。
+      maxOutputTokens: reasoningOutputBudget(Math.min(10_000, Math.max(1_600, indices.length * 360 + phrasingTokens(doc, indices))), effort),
       signal,
     },
     (delta) => parser.feed(delta),
@@ -196,6 +221,18 @@ async function requestChunk(
   usage.cacheReadTokens += result.usage.cacheReadTokens;
   usage.cacheWriteTokens += result.usage.cacheWriteTokens;
   return received;
+}
+
+/** phrasing 照抄台词的输出量:一个汉字约 1.5 token(含停连记号);四十字以上的长台词 voice 要写整段走向,再多约 200 token */
+function phrasingTokens(doc: ScriptDoc, indices: number[]): number {
+  const wanted = new Set(indices);
+  let tokens = 0;
+  for (const paragraph of doc.paragraphs) {
+    if (!wanted.has(paragraph.index)) continue;
+    const chars = [...paragraph.text].length;
+    tokens += Math.min(PHRASING_MAX_CHARS, chars) * 1.5 + (chars >= 40 ? 200 : 0);
+  }
+  return Math.ceil(tokens);
 }
 
 function annotationObjectsFromText(text: string): unknown[] {
@@ -227,6 +264,10 @@ export interface AnnotateOptions {
   existingItems?: Record<string, AnnotationItem>;
   client?: LlmClient;
   signal?: AbortSignal;
+  /** 实验:整本强度曲线,交给每个分组请求;续标时传开始时排的那条 */
+  curve?: IntensityCurve;
+  /** 没传 curve 时先排一条(后台开着强度曲线的新标注) */
+  planCurve?: boolean;
 }
 
 export async function* annotateScript(
@@ -234,7 +275,8 @@ export async function* annotateScript(
   config: AppConfig,
   options: AnnotateOptions = {},
 ): AsyncGenerator<AnnotateEvent> {
-  const { hint, existingItems, client: clientOverride, signal } = options;
+  const { hint, existingItems, client: clientOverride, signal, planCurve } = options;
+  let curve = options.curve;
   const client = clientOverride ?? createLlmClient(config);
   const indexToId = new Map(doc.paragraphs.map((p) => [p.index, p.id]));
   const items: Record<string, AnnotationItem> = { ...(existingItems ?? {}) };
@@ -251,7 +293,7 @@ export async function* annotateScript(
     const empty: LlmUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
     yield {
       type: "done",
-      doc: finalizeDoc(doc, config, items, skipped, empty),
+      doc: finalizeDoc(doc, config, items, skipped, empty, curve),
       fromCache: false,
     };
     return;
@@ -296,6 +338,9 @@ export async function* annotateScript(
   );
   const jobs = new Map<number, ChunkJob>();
   let nextChunkToStart = 0;
+  let contextCache: LlmContextCache | null = null;
+  // 冷启动预热闸门:显式缓存未建立时先单独跑完首块写稳 KV 前缀缓存,再放行并发预取,避免多块同时 miss。
+  let cacheWarmed = false;
 
   const startChunkJob = (chunk: number[]): ChunkJob => {
     const queue = new AsyncQueue<{ id: string; item: AnnotationItem }>();
@@ -333,7 +378,18 @@ export async function* annotateScript(
           ensureNotAborted();
           try {
             const received = await requestChunk(
-              client, doc, context, pending, usage, onItem, hint, workController.signal, attempt > 0, config.openaiReasoningEffort,
+              client,
+              doc,
+              context,
+              pending,
+              usage,
+              onItem,
+              hint,
+              workController.signal,
+              attempt > 0,
+              config.openaiReasoningEffort,
+              curve,
+              contextCache?.name,
             );
             // 若上次全部条目已到但缺少协议终态，重请求仍须确认完整输出，不能以空响应洗成成功。
             if (verificationError && pending.some((index) => !received.has(index))) throw verificationError;
@@ -361,15 +417,42 @@ export async function* annotateScript(
 
   const fillPrefetch = () => {
     ensureNotAborted();
-    while (nextChunkToStart < chunks.length && jobs.size < prefetchLimit) {
+    const limit = cacheWarmed ? prefetchLimit : 1;
+    while (nextChunkToStart < chunks.length && jobs.size < limit) {
       jobs.set(nextChunkToStart, startChunkJob(chunks[nextChunkToStart]));
       nextChunkToStart += 1;
     }
   };
 
-  // 后台最多同时生成 prefetchLimit 组;消费时仍按 chunkIndex 顺序,后组先完成也不会越序上屏。
+  // 首块预热写稳缓存后并发预取最多 prefetchLimit 组;消费仍按 chunkIndex 顺序,后组先完成也不会越序上屏。
   try {
     yield { type: "progress", done, total };
+    if (!curve && planCurve) {
+      try {
+        const planned = await planIntensityCurve(client, doc, context, usage, config.openaiReasoningEffort, workController.signal);
+        if (planned.planned > 0) curve = planned.curve;
+        else console.warn("[annotate] intensity curve empty, annotating without it", { scriptId: doc.id });
+      } catch (error) {
+        // 排曲线失败不拖垮标注:照常标,只是没有曲线
+        if (workController.signal.aborted) throw error;
+        console.warn("[annotate] intensity curve failed, annotating without it", { scriptId: doc.id }, error);
+      }
+      if (curve) yield { type: "curve", curve: storeCurve(curve) };
+    }
+    if (chunks.length >= 2 && client.createContextCache) {
+      try {
+        contextCache = await client.createContextCache({
+          system: SYSTEM_PROMPT,
+          jsonNote: JSON_FORMAT_NOTE,
+          context,
+          ttlSeconds: 600,
+          signal: workController.signal,
+        });
+        if (contextCache) cacheWarmed = true;
+      } catch (error) {
+        if (workController.signal.aborted) throw error;
+      }
+    }
     for (const [chunkIndex, chunk] of chunks.entries()) {
       ensureNotAborted();
       yield { type: "progress", done, total, chunk: chunkIndex + 1, chunks: chunks.length };
@@ -388,6 +471,7 @@ export async function* annotateScript(
       if (hasAuthoritativeError) throw authoritativeError;
       if (taskError) throw taskError; // 把块内的请求错误抛给上层(路由负责退配额)
       jobs.delete(chunkIndex);
+      if (!cacheWarmed) cacheWarmed = true;
       fillPrefetch();
 
       for (const index of chunk) {
@@ -418,6 +502,7 @@ export async function* annotateScript(
       }
       await Promise.allSettled([...jobs.values()].map((job) => job.task));
     }
+    if (contextCache) await contextCache.release();
   }
 
   if (Object.keys(items).length === 0) {
@@ -426,7 +511,7 @@ export async function* annotateScript(
 
   yield {
     type: "done",
-    doc: finalizeDoc(doc, config, items, skipped, usage),
+    doc: finalizeDoc(doc, config, items, skipped, usage, curve),
     fromCache: false,
   };
 }
@@ -438,6 +523,7 @@ function finalizeDoc(
   items: Record<string, AnnotationItem>,
   skipped: string[],
   usage: LlmUsage,
+  curve?: IntensityCurve,
 ): AnnotationDoc {
   return {
     scriptId: doc.id,
@@ -450,5 +536,6 @@ function finalizeDoc(
     items,
     skipped,
     complete: annotationComplete(skipped),
+    ...(curve ? { intensityCurve: storeCurve(curve) } : {}),
   };
 }

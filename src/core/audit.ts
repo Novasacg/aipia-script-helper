@@ -8,9 +8,16 @@ export type AuditAction =
   | "delete-script"
   | "annotate"
   | "analyze"
+  | "review"
   | "upload"
   | "import-bookmarklet"
-  | "edit-tags";
+  | "edit-tags"
+  /** 管理员建号、删号、停用/启用、授予/撤销管理员、重置密码、调整上限 */
+  | "manage-user"
+  /** 管理员改供应商/API Key/模型/任务分配/站点设置、跑维护工具;target 只写改了什么,绝不写密钥或密码 */
+  | "change-settings"
+  /** 有声剧制作台:建/删工程、全本合成、导出(导出写明已确认商用授权) */
+  | "studio";
 
 export interface AuditEvent {
   ts: string;
@@ -38,16 +45,22 @@ const isPrivate = (ip: string) =>
   ip.startsWith("fc") ||
   ip.startsWith("fd");
 
+const GEO_TIMEOUT_MS = 3000;
+/** 归属地服务连不上时这段时间内不再查:审计写在请求路径上,不能让每个操作都陪着等一次超时 */
+const GEO_BACKOFF_MS = 5 * 60 * 1000;
+let geoUnavailableUntil = 0;
+
 /** IP → 归属地;结果缓存到 geo:{ip},避免重复外部查询。失败返回"未知"。 */
 export async function lookupGeo(store: KVStore, ip: string): Promise<GeoInfo> {
   if (isPrivate(ip)) return { region: "本地/内网", regionKey: "local" };
   const cached = await getJson<GeoInfo>(store, `geo:${ip}`);
   if (cached) return cached;
   let geo: GeoInfo = { region: "未知", regionKey: "unknown" };
+  if (Date.now() < geoUnavailableUntil) return geo;
   try {
     const res = await fetch(
       `http://ip-api.com/json/${encodeURIComponent(ip)}?fields=status,country,regionName,city&lang=zh-CN`,
-      { signal: AbortSignal.timeout(6000) },
+      { signal: AbortSignal.timeout(GEO_TIMEOUT_MS) },
     );
     const d = (await res.json()) as {
       status?: string;
@@ -63,7 +76,8 @@ export async function lookupGeo(store: KVStore, ip: string): Promise<GeoInfo> {
       };
     }
   } catch {
-    return geo; // 查询失败不缓存,下次再试
+    geoUnavailableUntil = Date.now() + GEO_BACKOFF_MS;
+    return geo; // 查询失败不落缓存,过了退避时间再试
   }
   await putJson(store, `geo:${ip}`, geo);
   return geo;
@@ -106,12 +120,16 @@ export async function logEvent(
 export async function recentEvents(store: KVStore, limit = 200): Promise<AuditEvent[]> {
   const keys = await store.list("audit:"); // 已按键名(时间)升序
   const tail = keys.slice(Math.max(0, keys.length - limit));
-  const events: AuditEvent[] = [];
-  for (const k of tail) {
-    const e = await getJson<AuditEvent>(store, k);
-    if (e) events.push(e);
-  }
-  return events.reverse(); // 最新在前
+  const results: (AuditEvent | null)[] = new Array(tail.length).fill(null);
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < tail.length) {
+      const idx = cursor++;
+      results[idx] = await getJson<AuditEvent>(store, tail[idx]!);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(32, tail.length) }, worker));
+  return results.filter((e): e is AuditEvent => e !== null).reverse(); // 最新在前
 }
 
 /* ── 登录安全:按用户记录登录过的地区,2+ 即疑似账号共享 ── */
@@ -173,9 +191,9 @@ export interface SecurityRow {
 
 export async function securitySummary(store: KVStore): Promise<SecurityRow[]> {
   const keys = await store.list("seclogin:");
+  const recs = await Promise.all(keys.map((k) => getJson<LoginSecurity>(store, k)));
   const rows: SecurityRow[] = [];
-  for (const k of keys) {
-    const rec = await getJson<LoginSecurity>(store, k);
+  for (const rec of recs) {
     if (!rec) continue;
     const regions = Object.values(rec.regions)
       .map((r) => ({ region: r.region, lastIp: r.lastIp, lastAt: r.lastAt, count: r.count }))

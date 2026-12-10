@@ -1,13 +1,14 @@
+import { closeModal, openModal, wireModalDialog } from "./dialog.js?v=5";
+
 /**
  * 标签编辑弹窗:普通用户「标签纠错」(提交建议)与管理员「编辑标签」(直接保存)共用。
- * 返回 Promise:确定 → { era, subEra, genres, note };取消 → null。复用 .pia-modal 样式。
+ * 传入 onSubmit 时在弹窗内执行提交:提交期间禁用按钮,失败就地报错并保留已选草稿;
+ * 不传 onSubmit 时保持旧行为直接返回 { era, subEra, genres, note }。取消返回 null。
  */
 let seq = 0;
-
-export function openTagDialog({ vocab, title, current, mode = "suggest" }) {
+export function openTagDialog({ vocab, title, current, mode = "suggest", onSubmit = null }) {
   return new Promise((resolve) => {
     const id = `pia-tag-${++seq}`;
-    const trigger = document.activeElement;
     const max = vocab.maxGenres ?? 3;
     const dialog = document.createElement("dialog");
     dialog.className = "pia-modal-dialog tag-dialog";
@@ -31,11 +32,13 @@ export function openTagDialog({ vocab, title, current, mode = "suggest" }) {
           <button class="pia-btn-go" type="submit" data-go></button>
         </div>
       </form>`;
+    const submitBtn = dialog.querySelector("[data-go]");
+    const submitLabel = mode === "edit" ? "保存" : "提交建议";
     dialog.querySelector("h3").textContent = mode === "edit" ? "编辑标签" : "标签纠错";
     dialog.querySelector("[data-desc]").textContent = mode === "edit"
       ? `《${title}》:保存后立即生效,AI 不会再覆盖人工标签。`
       : `《${title}》:觉得分类不对?提交建议,管理员审核后生效。每本只保留你最新的一条建议。`;
-    dialog.querySelector("[data-go]").textContent = mode === "edit" ? "保存" : "提交建议";
+    submitBtn.textContent = submitLabel;
     dialog.querySelector("[data-max]").textContent = `(最多 ${max} 个)`;
     if (mode === "edit") dialog.querySelector("[data-note-wrap]").hidden = true;
 
@@ -90,24 +93,40 @@ export function openTagDialog({ vocab, title, current, mode = "suggest" }) {
     syncMax();
 
     const errorEl = dialog.querySelector("[data-error]");
-    let settled = false;
-    const finish = (value) => {
-      if (settled) return;
-      settled = true;
-      if (dialog.open) dialog.close();
-      dialog.remove();
-      if (trigger?.isConnected) trigger.focus?.({ preventScroll: true });
-      resolve(value);
+    const clearError = () => {
+      errorEl.hidden = true;
+      errorEl.textContent = "";
     };
-    dialog.addEventListener("cancel", (e) => {
-      e.preventDefault();
-      finish(null);
+    dialog.addEventListener("input", clearError);
+    dialog.addEventListener("change", clearError);
+
+    let result = null;
+    let submitting = false;
+    let closed = false;
+    const closeBtns = [...dialog.querySelectorAll("[data-close]")];
+    const setSubmitting = (busy) => {
+      submitting = busy;
+      submitBtn.disabled = busy;
+      submitBtn.textContent = busy ? (mode === "edit" ? "保存中…" : "提交中…") : submitLabel;
+      for (const b of closeBtns) b.disabled = busy;
+      dialog.setAttribute("closedby", busy ? "none" : "any");
+    };
+    wireModalDialog(dialog, {
+      onCancel() {
+        if (!submitting) closeModal(dialog);
+      },
+      onClose() {
+        closed = true;
+        dialog.remove();
+        resolve(result);
+      },
     });
-    dialog.addEventListener("click", (e) => {
-      if (e.target === dialog || e.target.closest?.("[data-close]")) finish(null);
-    });
-    dialog.querySelector("form").addEventListener("submit", (e) => {
+    for (const button of closeBtns) {
+      button.onclick = () => { if (!submitting) closeModal(dialog); };
+    }
+    dialog.querySelector("form").addEventListener("submit", async (e) => {
       e.preventDefault();
+      if (submitting) return;
       const genres = [...genreBox.querySelectorAll("input:checked")].map((b) => b.value);
       if (genres.length > max) {
         errorEl.textContent = `类型最多选 ${max} 个`;
@@ -116,11 +135,27 @@ export function openTagDialog({ vocab, title, current, mode = "suggest" }) {
       }
       const era = eraValue() || null;
       const subEra = dialog.querySelector(`input[name="${id}-sub"]:checked`)?.value || null;
-      finish({ era, subEra, genres, note: dialog.querySelector("[data-note]").value.trim() });
+      const value = { era, subEra, genres, note: dialog.querySelector("[data-note]").value.trim() };
+      if (!onSubmit) {
+        result = value;
+        closeModal(dialog);
+        return;
+      }
+      clearError();
+      setSubmitting(true);
+      try {
+        const submitted = await onSubmit(value);
+        if (closed) return;
+        result = submitted === undefined ? value : submitted;
+        closeModal(dialog);
+      } catch (err) {
+        if (closed) return;
+        setSubmitting(false);
+        errorEl.textContent = err?.message || "提交失败，请重试";
+        errorEl.hidden = false;
+      }
     });
 
-    document.body.append(dialog);
-    dialog.showModal();
-    (eraBox.querySelector("input:checked") ?? eraBox.querySelector("input"))?.focus();
+    openModal(dialog, { focusEl: eraBox.querySelector("input:checked") ?? eraBox.querySelector("input") });
   });
 }

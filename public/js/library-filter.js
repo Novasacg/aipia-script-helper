@@ -5,13 +5,18 @@
  * - 词表来自 /api/tags/vocabulary,前端不写死。
  */
 export const NONE = "none";
+const STATUS_OPTIONS = [
+  { key: "annotated", label: "已标注" },
+  { key: "unannotated", label: "未标注" },
+];
 const DIMS = [
   { key: "era", param: "era", label: "时代" },
   { key: "genre", param: "genre", label: "类型" },
+  { key: "status", param: "status", label: "状态" },
 ];
 
 let vocab = null;
-const selected = { era: new Set(), genre: new Set() };
+const selected = { era: new Set(), genre: new Set(), status: new Set() };
 
 export function setVocabulary(v) {
   vocab = v && Array.isArray(v.eras) && Array.isArray(v.genres) ? v : null;
@@ -19,11 +24,13 @@ export function setVocabulary(v) {
   // 词表到位后重新校验 URL 里的值,丢掉未知值(如词表改过的旧链接)
   const before = location.search;
   readFilterFromUrl();
-  if (new URLSearchParams(before).has("era") || new URLSearchParams(before).has("genre")) writeFilterToUrl();
+  const params = new URLSearchParams(before);
+  if (DIMS.some((d) => params.has(d.param))) writeFilterToUrl();
 }
 export const vocabulary = () => vocab;
 
 function options(dim) {
+  if (dim === "status") return STATUS_OPTIONS;
   if (!vocab) return [];
   return dim === "era" ? vocab.eras : vocab.genres;
 }
@@ -34,6 +41,7 @@ function labelOf(dim, key) {
 
 /** 一本剧本在某维度上的值(数组);空数组 = 未分类 */
 function valuesOf(item, dim) {
+  if (dim === "status") return [item?.hasAnnotations ? "annotated" : "unannotated"];
   const tags = item?.tags;
   if (!tags) return [];
   if (dim === "era") return tags.era ? [tags.era] : [];
@@ -49,10 +57,10 @@ function passesDim(item, dim) {
 }
 
 export function filterActive() {
-  return selected.era.size > 0 || selected.genre.size > 0;
+  return selected.era.size > 0 || selected.genre.size > 0 || selected.status.size > 0;
 }
 export function itemPasses(item) {
-  return passesDim(item, "era") && passesDim(item, "genre");
+  return passesDim(item, "era") && passesDim(item, "genre") && passesDim(item, "status");
 }
 
 /** 给书架行展示:「古风 · 虐恋 · 苦情」;fantasy-other 显示为细分名「架空奇幻」 */
@@ -67,11 +75,20 @@ export function tagText(tags) {
   return parts.join(" · ");
 }
 
+export function activeSelections() {
+  return DIMS.flatMap(({ key: dim }) => [...selected[dim]].map(key => ({ dim, key, label: labelOf(dim, key) })));
+}
+
+export function removeSelection(dim, key) {
+  selected[dim].delete(key);
+  writeFilterToUrl();
+}
+
 export function filterLabel() {
-  const names = [...[...selected.era].map((k) => labelOf("era", k)), ...[...selected.genre].map((k) => labelOf("genre", k))];
+  const names = activeSelections().map(selection => selection.label);
   return names.length > 3 ? `${names.length} 项筛选` : names.join(" · ");
 }
-export const selectedCount = () => selected.era.size + selected.genre.size;
+export const selectedCount = () => selected.era.size + selected.genre.size + selected.status.size;
 
 export function readFilterFromUrl() {
   const params = new URLSearchParams(location.search);
@@ -79,10 +96,10 @@ export function readFilterFromUrl() {
     selected[key].clear();
     const raw = params.get(param);
     if (!raw) continue;
-    const valid = new Set([NONE, ...options(key).map((o) => o.key)]);
+    const valid = new Set(key === "status" ? options(key).map((o) => o.key) : [NONE, ...options(key).map((o) => o.key)]);
     for (const v of raw.split(",")) {
       // 词表未加载时先原样保留,加载后再过滤掉未知值
-      if (v && (!vocab || valid.has(v))) selected[key].add(v);
+      if (v && (key === "status" ? valid.has(v) : !vocab || valid.has(v))) selected[key].add(v);
     }
   }
 }
@@ -100,6 +117,7 @@ function writeFilterToUrl() {
 export function clearFilter() {
   selected.era.clear();
   selected.genre.clear();
+  selected.status.clear();
   writeFilterToUrl();
 }
 
@@ -110,12 +128,9 @@ function toggle(dim, key) {
   writeFilterToUrl();
 }
 
-/** 分面计数:用搜索结果 + 另一维度的已选条件过滤,再数本维度每个值 */
-function facetCounts(items, dim) {
-  const other = dim === "era" ? "genre" : "era";
-  const pool = items.filter((item) => passesDim(item, other));
+function countsByValue(items, dim) {
   const counts = new Map();
-  for (const item of pool) {
+  for (const item of items) {
     const vals = valuesOf(item, dim);
     if (!vals.length) counts.set(NONE, (counts.get(NONE) ?? 0) + 1);
     for (const v of vals) counts.set(v, (counts.get(v) ?? 0) + 1);
@@ -127,7 +142,7 @@ function facetCounts(items, dim) {
  * 画筛选面板。items = 只经过搜索(不经筛选)的书架条目。
  * onChange 在点击后调用(由调用方重画列表);焦点会还给同一个 chip。
  */
-export function renderFilter(container, items, onChange) {
+export function renderFilter(container, items, onChange, { allItems = items } = {}) {
   if (!container) return;
   if (!vocab || !items) {
     container.hidden = true;
@@ -135,10 +150,13 @@ export function renderFilter(container, items, onChange) {
     return;
   }
   const active = document.activeElement;
-  const focusKey = active?.closest?.("[data-facet]") ? `${active.dataset.facet}:${active.dataset.value}` : null;
+  const focusFacet = active?.closest?.("[data-facet]") ? { dim: active.dataset.facet, value: active.dataset.value ?? "" } : null;
+  const offsets = [...container.querySelectorAll(".facet-chips")].map(chips => [chips.dataset.dim, chips.scrollLeft]);
   container.textContent = "";
   for (const { key: dim, label } of DIMS) {
-    const counts = facetCounts(items, dim);
+    const present = countsByValue(allItems, dim);
+    const pool = items.filter(item => DIMS.every(d => d.key === dim || passesDim(item, d.key)));
+    const counts = countsByValue(pool, dim);
     const row = document.createElement("div");
     row.className = "facet-row";
     row.setAttribute("role", "group");
@@ -150,12 +168,12 @@ export function renderFilter(container, items, onChange) {
     head.textContent = label;
     const chips = document.createElement("div");
     chips.className = "facet-chips";
-    const opts = [...options(dim).map((o) => o.key), NONE];
+    chips.dataset.dim = dim;
+    const opts = dim === "status" ? options(dim).map((o) => o.key) : [...options(dim).map((o) => o.key), NONE];
     for (const value of opts) {
       const n = counts.get(value) ?? 0;
       const pressed = selected[dim].has(value);
-      // 「未分类」没有任何条目且未选中时不显示,免得噪音
-      if (value === NONE && !n && !pressed) continue;
+      if (!present.has(value) && !pressed) continue;
       const b = document.createElement("button");
       b.type = "button";
       b.className = "facet-chip";
@@ -179,13 +197,14 @@ export function renderFilter(container, items, onChange) {
       };
       chips.append(b);
     }
+    if (!chips.childElementCount) continue;
     row.append(head, chips);
     container.append(row);
   }
   if (filterActive()) {
     const clear = document.createElement("button");
     clear.type = "button";
-    clear.className = "facet-clear";
+    clear.className = "chip-btn facet-clear";
     clear.textContent = "清除筛选";
     clear.dataset.facet = "clear";
     clear.dataset.value = "";
@@ -196,11 +215,15 @@ export function renderFilter(container, items, onChange) {
     container.append(clear);
   }
   container.hidden = false;
-  if (focusKey) {
-    const [dim, value] = focusKey.split(":");
+  for (const [dim, left] of offsets) {
+    const chips = container.querySelector(`.facet-chips[data-dim="${dim}"]`);
+    if (left && chips) chips.scrollLeft = left;
+  }
+  if (focusFacet) {
+    const { dim, value } = focusFacet;
     const target = dim === "clear"
       ? container.querySelector(".facet-clear") ?? container.querySelector(".facet-chip")
-      : container.querySelector(`[data-facet="${dim}"][data-value="${CSS.escape(value)}"]`);
-    target?.focus({ preventScroll: true });
+      : container.querySelector(`[data-facet="${CSS.escape(dim)}"][data-value="${CSS.escape(value)}"]`);
+    (target ?? container.querySelector(".facet-chip"))?.focus({ preventScroll: true });
   }
 }

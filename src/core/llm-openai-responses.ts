@@ -3,6 +3,7 @@ import {
   isResponsesFormatCompatibilityError,
   openAIResponsesOptions,
   reasoningEffortRejectionKey,
+  startWithPromptCacheKeyFallback,
   startWithReasoningEffortFallback,
 } from "./llm-compat.ts";
 import { startWithFormatFallback } from "./llm-format-fallback.ts";
@@ -34,10 +35,12 @@ function buildOpenAIResponsesBody(
   req: LlmRequest,
   formatMode: OpenAIResponsesFormatMode,
   sendEffort = true,
+  sendCacheKey = true,
 ): Record<string, unknown> {
   const body: Record<string, unknown> = {
     model: config.model,
     ...openAIResponsesOptions(config.openaiCompatBaseUrl, sendEffort ? config.openaiReasoningEffort : null),
+    ...(sendCacheKey && req.cacheKey ? { prompt_cache_key: req.cacheKey } : {}),
     max_output_tokens: req.maxOutputTokens ?? 16_000,
     store: false,
     stream: true,
@@ -69,19 +72,20 @@ async function startResponsesWithFormatFallback(
 ): Promise<Response> {
   const modes = ["json_schema", "json_object", "prompt"] as const;
   const effortKey = reasoningEffortRejectionKey("responses", config.openaiCompatBaseUrl, config.model);
-  return startWithReasoningEffortFallback(effortKey, (sendEffort) => startWithFormatFallback(modes, (mode) =>
-    startLlmStream({
-      url,
-      body: JSON.stringify(buildOpenAIResponsesBody(config, req, mode, sendEffort)),
-      headers: {
-        authorization: `Bearer ${config.openaiCompatApiKey}`,
-        "content-type": "application/json",
-      },
-      htmlErrorMessage:
-        "LLM 接口返回了网页而非数据,Base URL 可能填错(应指向 API 地址,通常以 /v1 结尾,如 https://api.xxx.com/v1)",
-      signal,
-    }),
-  isResponsesFormatCompatibilityError));
+  return startWithPromptCacheKeyFallback(effortKey, Boolean(req.cacheKey), (sendCacheKey) =>
+    startWithReasoningEffortFallback(effortKey, (sendEffort) => startWithFormatFallback(modes, (mode) =>
+      startLlmStream({
+        url,
+        body: JSON.stringify(buildOpenAIResponsesBody(config, req, mode, sendEffort, sendCacheKey)),
+        headers: {
+          authorization: `Bearer ${config.openaiCompatApiKey}`,
+          "content-type": "application/json",
+        },
+        htmlErrorMessage:
+          "LLM 接口返回了网页而非数据,Base URL 可能填错(应指向 API 地址,通常以 /v1 结尾,如 https://api.xxx.com/v1)",
+        signal,
+      }),
+    isResponsesFormatCompatibilityError)));
 }
 
 function readResponseUsage(usageJson: unknown): LlmUsage {

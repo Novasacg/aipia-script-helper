@@ -3,100 +3,117 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>管理后台 - 爱Pia戏剧本辅助</title>
-<script>(function(){try{var t=localStorage.getItem('pia.theme')||'auto';var d=t==='dark'||(t==='auto'&&matchMedia('(prefers-color-scheme: dark)').matches);document.documentElement.setAttribute('data-theme',d?'dark':'light');}catch(e){}})();</script>
-<link rel="stylesheet" href="/css/app.css?v=97">
-<link rel="stylesheet" href="/css/admin.css?v=27">
+<meta name="color-scheme" content="light dark">
+<title>管理后台 - 走本记</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg?v=1">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png?v=1">
+<script>(function(){try{var t=localStorage.getItem('pia.theme')||'auto';var d=t==='dark'||(t==='auto'&&matchMedia('(prefers-color-scheme: dark)').matches);var m=document.querySelector('meta[name="color-scheme"]');if(m)m.content=t==='light'||t==='dark'?t:'light dark';document.documentElement.setAttribute('data-theme',d?'dark':'light');}catch(e){}})();</script>
+<link rel="stylesheet" href="/css/base.css?v=7">
+<link rel="stylesheet" href="/css/admin.css?v=42">
+<link rel="modulepreload" href="/js/admin.js?v=80">
+<link rel="modulepreload" href="/js/admin-ui.js?v=4">
+<link rel="modulepreload" href="/js/admin-scripts.js?v=4">
+<link rel="modulepreload" href="/js/admin-users.js?v=4">
+<link rel="modulepreload" href="/js/admin-tts.js?v=5">
+<link rel="modulepreload" href="/js/theme.js?v=7">
+<link rel="modulepreload" href="/js/voice-picker.js?v=10">
+<link rel="modulepreload" href="/js/http.js?v=1">
+<link rel="modulepreload" href="/js/session.js?v=2">
+<link rel="modulepreload" href="/js/dialog.js?v=5">
 </head>
 <body class="admin">
 
-<dialog id="login-gate" aria-labelledby="admin-login-title" open>
-  <div class="login-card">
+<dialog id="login-gate" aria-labelledby="admin-login-title" hidden>
+  <form class="login-card">
     <h1 id="admin-login-title">管理后台</h1>
     <p class="hint">请用管理员账号登录</p>
-    <input id="login-username" type="text" placeholder="账号" autocomplete="username">
-    <input id="login-password" type="password" placeholder="密码" autocomplete="current-password">
-    <button id="login-submit">登 录</button>
-    <p id="login-error" class="login-error" role="alert"></p>
-  </div>
+    <input id="login-username" type="text" placeholder="账号" aria-label="账号" autocomplete="username">
+    <input id="login-password" type="password" placeholder="密码" aria-label="密码" autocomplete="current-password">
+    <button id="login-submit" type="submit">登 录</button>
+    <p id="login-error" class="login-error" role="status"></p>
+  </form>
+  <button id="login-theme-toggle" class="login-theme-btn" type="button"></button>
 </dialog>
 
+<div id="admin-workbench">
 <div id="panels" hidden>
   <aside id="admin-nav">
-    <div class="brand"><span class="admin-brand-mark" aria-hidden="true">戏</span><span class="admin-brand-copy"><strong>爱Pia戏</strong><span>管理后台</span></span></div>
+    <div class="brand"><span class="admin-brand-mark" aria-hidden="true"><svg viewBox="0 0 64 64" fill="none"><rect x="1" y="1" width="62" height="62" rx="16" fill="#2A2722" stroke="#474139" stroke-width="2"/><path d="M16 30.5V16H30.5" stroke="#FFFEFB" stroke-width="5.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M48 33.5V48H33.5" stroke="#D4693B" stroke-width="5.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M32 21.5C32.8 27.9 36.1 31.2 42.5 32C36.1 32.8 32.8 36.1 32 42.5C31.2 36.1 27.9 32.8 21.5 32C27.9 31.2 31.2 27.9 32 21.5Z" fill="#F6E2B3"/></svg></span><span class="admin-brand-copy"><strong>走本记</strong><span>管理后台</span></span></div>
     <nav aria-label="后台分区">
       <span class="nav-section-label">日常管理</span>
-<button class="nav-item active" data-tab="overview"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/></svg>工作台</button>
-<button class="nav-item" data-tab="scripts"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5.5c-2.8-1.8-5.9-2-9-.8v14c3.1-1.2 6.2-1 9 .8 2.8-1.8 5.9-2 9-.8v-14c-3.1-1.2-6.2-1-9 .8Zm0 0v14"/></svg>剧本管理</button>
-<button class="nav-item" data-tab="users"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 21v-2a6.5 6.5 0 0 1 13 0v2M16 4.8a3.5 3.5 0 0 1 0 6.5M21.5 21v-2a6.5 6.5 0 0 0-3.5-5.8"/></svg>用户管理<span class="dot" title="有疑似共享的账号"></span></button>
+<button type="button" class="nav-item active" data-tab="overview" aria-current="page"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/></svg>工作台</button>
+<button type="button" class="nav-item" data-tab="scripts"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5.5c-2.8-1.8-5.9-2-9-.8v14c3.1-1.2 6.2-1 9 .8 2.8-1.8 5.9-2 9-.8v-14c-3.1-1.2-6.2-1-9 .8Zm0 0v14"/></svg>剧本管理<span class="dot" title="有待审核的标签建议"><span class="visually-hidden">有待审核的标签建议</span></span></button>
+<button type="button" class="nav-item" data-tab="users"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 21v-2a6.5 6.5 0 0 1 13 0v2M16 4.8a3.5 3.5 0 0 1 0 6.5M21.5 21v-2a6.5 6.5 0 0 0-3.5-5.8"/></svg>用户管理<span class="dot" title="有疑似共享的账号"><span class="visually-hidden">有疑似共享的账号</span></span></button>
       <span class="nav-section-label">系统设置</span>
-<button class="nav-item" data-tab="presets"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="3"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/><rect x="10" y="10" width="4" height="4" rx=".5"/></svg>AI 模型</button>
-<button class="nav-item" data-tab="settings"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7h4m6 0h8M3 17h10m6 0h2"/><circle cx="10" cy="7" r="3"/><circle cx="16" cy="17" r="3"/></svg>站点设置</button>
-<button class="nav-item" data-tab="audit"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 8h6M9 12h6M9 16h4"/></svg>操作日志</button>
+<button type="button" class="nav-item" data-tab="presets"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="3"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/><rect x="10" y="10" width="4" height="4" rx=".5"/></svg>AI 模型</button>
+<button type="button" class="nav-item" data-tab="settings"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7h4m6 0h8M3 17h10m6 0h2"/><circle cx="10" cy="7" r="3"/><circle cx="16" cy="17" r="3"/></svg>站点设置</button>
+<button type="button" class="nav-item" data-tab="audit"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 8h6M9 12h6M9 16h4"/></svg>操作日志</button>
     </nav>
     <label class="admin-mobile-section" for="admin-section-select"><span>管理分区</span><select id="admin-section-select" aria-label="管理分区">
 <option value="overview">工作台</option><option value="scripts">剧本管理</option><option value="users">用户管理</option><option value="presets">AI 模型</option><option value="settings">站点设置</option><option value="audit">操作日志</option>
     </select></label>
-    <div class="nav-foot"><span id="admin-who"></span><a href="#" id="theme-toggle">跟随系统</a><a href="/">← 返回阅读器</a><a href="#" id="btn-admin-logout">退出登录</a></div>
+    <div class="nav-foot"><span id="admin-who"></span><button type="button" id="theme-toggle">跟随系统</button><a href="/studio.html">有声剧制作台 →</a><a href="/">← 返回阅读器</a><button type="button" id="btn-admin-logout">退出登录</button></div>
   </aside>
   <main id="admin-content"><div class="inner">
     <section class="tab-panel" data-tab="overview">
-<header class="page-heading"><div><h1 class="page-title" tabindex="-1">工作台</h1><p class="page-sub">今天谁在用、各项 AI 任务是否就绪。</p></div><div class="page-actions"><button class="ghost" data-go="users">管理用户</button><button class="ghost" data-go="presets">AI 模型</button></div></header>
+<header class="page-heading"><div><h1 class="page-title" tabindex="-1">工作台</h1><p class="page-sub">今天谁在用、各项 AI 任务是否就绪。</p></div><div class="page-actions"><button type="button" id="btn-refresh-overview" class="ghost" aria-label="刷新工作台">刷新</button><button type="button" class="ghost" data-go="users">管理用户</button><button type="button" class="ghost" data-go="presets">AI 模型</button></div></header>
       <div id="overview" class="stats-row"></div>
-      <div id="overview-health" class="overview-callout" hidden><div><strong id="overview-health-title"></strong><p id="overview-health-desc"></p></div><button class="ghost" data-go="presets/providers">去配置 →</button></div>
+      <div id="overview-health" class="overview-callout" hidden><div><strong id="overview-health-title"></strong><p id="overview-health-desc"></p></div><button type="button" class="ghost" data-go="presets/providers">去配置 →</button></div>
       <div class="overview-grid">
-        <div class="card"><div class="card-head"><h2>AI 任务</h2><button class="text-action" data-go="presets">调整 →</button></div><p class="hint">各任务当前使用的模型。「就绪」只表示已填密钥,连通性请在 AI 模型页测试。</p>
-          <div class="table-wrap"><table id="overview-models"><thead><tr><th>任务</th><th>模型</th><th>状态</th></tr></thead><tbody></tbody></table></div>
+        <div class="card"><div class="card-head"><h2 id="overview-models-title">AI 任务</h2><button type="button" class="text-action" data-go="presets">调整 →</button></div><p class="hint">各任务当前使用的模型。「就绪」只表示已填密钥,连通性请在 AI 模型页测试。</p>
+          <div class="table-wrap" tabindex="0" role="region" aria-label="AI 任务"><table id="overview-models" aria-labelledby="overview-models-title"><thead><tr><th scope="col">任务</th><th scope="col">模型</th><th scope="col">状态</th></tr></thead><tbody></tbody></table></div>
         </div>
-        <div class="card"><div class="card-head"><h2>今日用量</h2><span class="badge">已用 / 上限</span></div><p class="hint" id="overview-usage-summary">今天有使用记录的账号。</p>
-          <div class="table-wrap"><table id="usage-table"><thead><tr><th>用户</th><th>标注</th><th>分析</th><th>导入</th></tr></thead><tbody></tbody></table></div>
+        <div class="card"><div class="card-head"><h2 id="usage-table-title">今日用量</h2><span class="badge">已用 / 上限</span></div><p class="hint" id="overview-usage-summary">今天有使用记录的账号。</p>
+          <div class="table-wrap" tabindex="0" role="region" aria-label="今日用量"><table id="usage-table" aria-labelledby="usage-table-title"><thead><tr><th scope="col">用户</th><th scope="col">标注</th><th scope="col">分析</th><th scope="col">导入</th><th scope="col">朗读</th></tr></thead><tbody></tbody></table></div>
         </div>
       </div>
     </section>
     <section class="tab-panel" data-tab="scripts" hidden>
-<header class="page-heading"><div><h1 class="page-title" tabindex="-1">剧本管理</h1><p class="page-sub">全站共享的剧本缓存。用户移出书架不影响这里;在这里删除会从所有人书架移除。</p></div><div class="page-actions"><button id="btn-refresh-scripts" class="ghost" aria-label="刷新剧本列表">刷新列表</button></div></header>
-      <div class="card" id="tag-sug-card"><div class="card-head"><div><h2>标签建议 <span id="tag-sug-count" class="badge"></span></h2><p class="hint">用户提交的分类修正。采纳后写入人工标签,AI 回填不再覆盖。</p></div></div>
-        <div class="table-wrap"><table id="tag-sug-table"><thead><tr><th>剧本</th><th>提交人</th><th>当前标签</th><th>建议标签</th><th>备注</th><th>提交时间</th><th>操作</th></tr></thead><tbody></tbody></table></div>
+<header class="page-heading"><div><h1 class="page-title" tabindex="-1">剧本管理</h1><p class="page-sub">全站共享的剧本缓存。用户移出书架不影响这里;在这里删除会从所有人书架移除。</p></div><div class="page-actions"><button type="button" id="btn-refresh-scripts" class="ghost" aria-label="刷新剧本列表">刷新列表</button></div></header>
+      <div class="card" id="tag-sug-card"><div class="card-head"><div><h2 id="tag-sug-table-title">标签建议 <span id="tag-sug-count" class="badge"></span></h2><p class="hint">用户提交的分类修正。采纳后写入人工标签,AI 回填不再覆盖。</p></div></div>
+        <div class="table-wrap" tabindex="0" role="region" aria-label="标签建议"><table id="tag-sug-table" aria-labelledby="tag-sug-table-title"><thead><tr><th scope="col">剧本</th><th scope="col">提交人</th><th scope="col">当前标签</th><th scope="col">建议标签</th><th scope="col">备注</th><th scope="col">提交时间</th><th scope="col">操作</th></tr></thead><tbody></tbody></table></div>
       </div>
-      <div class="card"><div class="card-head"><h2>全部剧本 <span id="admin-script-count" class="badge"></span></h2></div>
-        <div class="filter-bar"><input id="script-search" type="search" placeholder="搜索剧本标题或本号" aria-label="搜索剧本"><select id="script-source" aria-label="按剧本来源筛选"><option value="">全部来源</option><option value="public-fetch">公开抓取</option><option value="cookie-fetch">Cookie 代抓</option><option value="bookmarklet">书签导入</option><option value="upload">文件导入</option></select><select id="script-era" aria-label="按时代筛选"><option value="">全部时代</option></select><select id="script-genre" aria-label="按类型筛选"><option value="">全部类型</option></select></div>
-        <div class="table-wrap"><table id="admin-script-table"><thead><tr><th>剧本</th><th>本号</th><th>台词</th><th>标注</th><th>标签</th><th>来源</th><th>导入时间</th><th>操作</th></tr></thead><tbody></tbody></table></div>
-        <p class="form-note">点击标题在新标签页打开阅读器。删除会同时清掉该剧本的标注与分析缓存,不可恢复。</p>
+      <div class="card" id="script-card"><div class="card-head"><h2 id="admin-script-table-title">全部剧本 <span id="admin-script-count" class="badge"></span></h2></div>
+        <div class="filter-bar"><input id="script-search" type="search" placeholder="搜索标题、本号或角色名" aria-label="搜索剧本"><select id="script-status" aria-label="按状态筛选"><option value="">全部状态</option><option value="orphan">没人收藏</option><option value="short">台词很少(≤5 句)</option><option value="truncated">可能不完整</option><option value="dup">疑似重复</option><option value="unannotated">未标注</option><option value="annotated">已标注</option><option value="analyzed">有分析</option></select><select id="script-source" aria-label="按剧本来源筛选"><option value="">全部来源</option><option value="public-fetch">公开抓取</option><option value="cookie-fetch">Cookie 代抓</option><option value="bookmarklet">书签导入</option><option value="upload">文件导入</option></select><select id="script-era" aria-label="按时代筛选"><option value="">全部时代</option></select><select id="script-genre" aria-label="按类型筛选"><option value="">全部类型</option></select><select id="script-sort" aria-label="排序"><option value="new">最新导入</option><option value="old">最早导入</option><option value="lines">台词最少</option><option value="readers">收藏最少</option><option value="title">按标题</option></select></div>
+        <div id="script-cleanup" class="cleanup-chips" hidden><span class="field-note">清理建议</span></div>
+        <div id="script-bulk-bar" class="bulk-bar" role="region" aria-label="批量操作" hidden><span id="script-bulk-count" aria-live="polite"></span><button id="btn-script-select-all" class="ghost mini" type="button"></button><button id="btn-script-select-none" class="ghost mini" type="button">取消选择</button><button id="btn-script-bulk-delete" class="danger mini" type="button">彻底删除所选</button></div>
+        <div class="table-wrap" tabindex="0" role="region" aria-label="全部剧本"><table id="admin-script-table" aria-labelledby="admin-script-table-title"><thead><tr><th scope="col"><label class="pick"><input id="script-pick-all" type="checkbox" aria-label="选中当前列出的全部剧本">剧本</label></th><th scope="col">台词</th><th scope="col">进度</th><th scope="col">书架</th><th scope="col">标签</th><th scope="col">来源</th><th scope="col">导入时间</th><th scope="col">操作</th></tr></thead><tbody></tbody></table></div>
+        <p class="form-note">勾选后可批量删除,按住 Shift 点选可连选一段。点击标题在新标签页打开阅读器。删除会清掉原文、标注、分析和朗读音频,并从所有人书架移除,不可恢复。</p>
       </div>
     </section>
     <section class="tab-panel" data-tab="users" hidden>
-<header class="page-heading"><div><h1 class="page-title" tabindex="-1">用户管理</h1><p class="page-sub">账号、每日配额与登录地区。</p></div><div class="page-actions"><button id="btn-new-user">＋ 添加用户</button></div></header>
-      <nav class="section-tabs" aria-label="用户管理分区"><button data-user-view="list" aria-current="page">用户列表</button><button data-user-view="security">登录地区<span class="dot" title="有疑似共享的账号"></span></button></nav>
-      <div class="user-view card" data-user-panel="list"><div class="card-head"><h2>用户列表 <span id="user-count" class="badge"></span></h2><span class="field-note">配额修改后自动保存</span></div>
+<header class="page-heading"><div><h1 class="page-title" tabindex="-1">用户管理</h1><p class="page-sub">账号、每日配额与登录地区。</p></div><div class="page-actions"><button type="button" id="btn-new-user">＋ 添加用户</button></div></header>
+      <nav class="section-tabs" aria-label="用户管理分区"><button type="button" data-user-view="list" aria-current="page">用户列表</button><button type="button" data-user-view="security">登录地区<span class="dot" title="有疑似共享的账号"><span class="visually-hidden">有疑似共享的账号</span></span></button></nav>
+      <div class="user-view card" data-user-panel="list"><div class="card-head"><h2 id="user-table-title">用户列表 <span id="user-count" class="badge"></span></h2><span class="field-note">配额修改后自动保存</span></div>
         <div class="filter-bar"><input id="user-search" type="search" placeholder="搜索账号" aria-label="搜索用户"><select id="user-status" aria-label="按账号状态筛选"><option value="">全部状态</option><option value="enabled">启用中</option><option value="disabled">已停用</option><option value="admin">管理员</option></select></div>
-        <div class="table-wrap"><table id="user-table"><thead><tr><th>账号</th><th>今日标注 / 上限</th><th>今日分析 / 上限</th><th>今日导入 / 上限</th><th>状态</th><th>操作</th></tr></thead><tbody></tbody></table></div>
+        <div class="table-wrap" tabindex="0" role="region" aria-label="用户列表"><table id="user-table" aria-labelledby="user-table-title"><thead><tr><th scope="col">账号</th><th scope="col">今日标注 / 上限</th><th scope="col">今日分析 / 上限</th><th scope="col">今日导入 / 上限</th><th scope="col">状态</th><th scope="col">操作</th></tr></thead><tbody></tbody></table></div>
         <p class="form-note">上限:留空 = 跟随站点默认;填「不限」或 0 = 不限次数。停用或重置密码后,该账号已登录的会话会立即失效。</p>
       </div>
       <div class="user-view card" data-user-panel="security" hidden>
-        <div class="card-head"><div><h2>登录地区</h2><p class="hint">同一账号短期内出现在多个地区时标为「疑似共享」。地区由 IP 推断,可能有误差。</p></div><button id="btn-refresh-sec" class="ghost" aria-label="刷新登录地区">刷新</button></div>
+        <div class="card-head"><div><h2 id="security-table-title">登录地区</h2><p class="hint">同一账号短期内出现在多个地区时标为「疑似共享」。地区由 IP 推断,可能有误差。</p></div><button type="button" id="btn-refresh-sec" class="ghost" aria-label="刷新登录地区">刷新</button></div>
         <div class="filter-bar">
           <input id="sec-search" type="search" placeholder="搜索账号" aria-label="搜索登录记录">
           <label class="hint"><input type="checkbox" id="sec-flagged-only"> 只看疑似共享</label>
-          <button id="sec-sort" class="ghost sort-btn">地区数 ↓</button>
+          <button type="button" id="sec-sort" class="ghost sort-btn">地区数 ↓</button>
         </div>
-        <div class="table-wrap">
-          <table id="security-table">
-            <thead><tr><th>账号</th><th>地区数</th><th>登录地区(最近在前)</th></tr></thead>
+        <div class="table-wrap" tabindex="0" role="region" aria-label="登录地区">
+          <table id="security-table" aria-labelledby="security-table-title">
+            <thead><tr><th scope="col">账号</th><th scope="col" aria-sort="descending">地区数</th><th scope="col">登录地区(最近在前)</th></tr></thead>
             <tbody></tbody>
           </table>
         </div>
       </div>
     </section>
     <section class="tab-panel" data-tab="presets" hidden>
-<header class="page-heading"><div><h1 class="page-title" tabindex="-1">AI 模型</h1><p class="page-sub">先接入供应商和模型,再分给各个任务;标注的分组与思考强度在「标注参数」。</p></div><div class="page-actions"></div></header>
-      <nav class="section-tabs" aria-label="AI 模型分区"><button id="ai-view-assignments" data-ai-view="assignments" aria-current="page">任务分配</button><button id="ai-view-providers" data-ai-view="providers">供应商与模型</button><button id="ai-view-tuning" data-ai-view="tuning">标注参数</button></nav>
+<header class="page-heading"><div><h1 class="page-title" tabindex="-1">AI 模型</h1><p class="page-sub">先接入供应商和模型,再分给各个任务;标注的分组与思考强度在「标注参数」,语音朗读在「示范朗读」。</p></div><div class="page-actions"></div></header>
+      <nav class="section-tabs" aria-label="AI 模型分区"><button type="button" id="ai-view-assignments" data-ai-view="assignments" aria-current="page">任务分配</button><button type="button" id="ai-view-providers" data-ai-view="providers">供应商与模型</button><button type="button" id="ai-view-tuning" data-ai-view="tuning">标注参数</button><button type="button" id="ai-view-tts" data-ai-view="tts">示范朗读</button></nav>
       <div class="ai-view" data-ai-panel="assignments">
-        <div class="config-intro"><div><strong>每个任务，都有合适的模型</strong><p>未单独指定的任务会使用默认模型。更改选择后自动保存。</p></div><button class="ghost" data-go="presets/providers">管理可用模型 →</button></div>
+        <div class="config-intro"><div><strong>每个任务，都有合适的模型</strong><p>未单独指定的任务会使用默认模型。更改选择后自动保存。</p></div><button type="button" class="ghost" data-go="presets/providers">管理可用模型 →</button></div>
         <div class="card default-model-card"><div><h2 id="default-preset-label">默认模型</h2><p class="hint">供所有「跟随默认」的任务使用。</p></div><select id="default-preset" aria-labelledby="default-preset-label"></select></div>
-        <div class="card"><div class="card-head"><h2>任务分配</h2><span class="badge">自动保存</span></div><div class="table-wrap"><table id="assign-table"><thead><tr><th>任务</th><th>使用的模型</th></tr></thead><tbody></tbody></table></div></div>
+        <div class="card"><div class="card-head"><h2 id="assign-table-title">任务分配</h2><span class="badge">自动保存</span></div><div class="table-wrap" tabindex="0" role="region" aria-label="任务分配"><table id="assign-table" aria-labelledby="assign-table-title"><thead><tr><th scope="col">任务</th><th scope="col">使用的模型</th></tr></thead><tbody></tbody></table></div></div>
       </div>
       <div class="ai-view" data-ai-panel="providers" hidden>
-        <div class="card"><div class="card-head"><div><h2>供应商与模型 <span id="provider-count" class="badge"></span></h2><p class="hint">同一供应商下的模型共用接口与密钥。「测试连接」只检查接口和密钥,「试调用」会真的向该模型发一次极小的请求。</p></div><button id="btn-new-provider">＋ 添加供应商</button></div><div id="provider-groups"></div></div>
+        <div class="card"><div class="card-head"><div><h2>供应商与模型 <span id="provider-count" class="badge"></span></h2><p class="hint">同一供应商下的模型共用接口与密钥。「测试连接」只检查接口和密钥,「试调用」会真的向该模型发一次极小的请求。</p></div><button type="button" id="btn-new-provider">＋ 添加供应商</button></div><div id="provider-groups"></div></div>
       </div>
       <div class="ai-view settings-stack" data-ai-panel="tuning" id="tuning-settings" hidden>
         <div class="card"><h2>标注分组</h2><p class="hint">标注时把台词分组发给模型:首组小一点,让第一批结果尽快出现;之后每组按「后续每组行数」,但不超过「单组上限」。台词总数不超过单组上限的剧本整本一次标完。留空使用服务器默认。</p>
@@ -109,9 +126,46 @@
         </div>
         <div class="card"><h2>并发与思考强度</h2><div class="grid2">
           <label>预取并发数<input id="s-prefetch" type="number" min="1" step="1" placeholder="如 3"></label>
-          <label>思考强度（Chat / Responses / Anthropic）<select id="s-reasoning"><option value="">使用服务器默认</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option></select></label>
-        </div><p class="hint">作用于标注与完整分析;上传审核、结构化和模型「试调用」固定用 low,只验证连通、省用量。所选值按协议发送,应用不自动换档;若供应商明确拒绝该参数,会自动去掉思考强度重发(使用供应商默认)。支持哪些档位、是否在服务端映射,由模型和供应商决定。Gemini 原生协议暂未接入此设置,使用供应商默认。更高强度会自动放宽输出上限,但会增加耗时和用量。</p></div>
-        <div class="save-bar"><span id="tuning-save-state" class="save-state" role="status">所有参数已保存</span><button id="btn-save-tuning">保存标注参数</button></div>
+          <label>思考强度<select id="s-reasoning"><option value="">使用服务器默认</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option></select></label>
+        </div><p class="hint">作用于标注与完整分析;上传审核、结构化和模型「试调用」固定用 low,只验证连通、省用量。若供应商明确拒绝该参数,会自动去掉思考强度重发(使用供应商默认)。支持哪些档位、是否在服务端映射,由模型和供应商决定。Gemini 原生协议使用 thinkingLevel，max 与 xhigh 均发送 XHIGH。更高强度会自动放宽输出上限,但会增加耗时和用量。</p></div>
+        <div class="card"><h2>强度曲线(实验)</h2>
+          <label class="setting-toggle" for="s-curve"><span><span class="setting-title">标注前先排整本强度曲线</span><span class="setting-desc">先通读整本,给每句排好情绪强度(多数在 2–3 档,全本只留几处高点),再让每句的朗读指导照着写「和刚才差不多 / 高一点 / 收回来一点」,示范朗读一句接一句更稳。只对之后的新标注和「重新标注」生效,已有标注不动;开着时每本的第一批标注要晚一分钟到一分半才出来,多花一次整本请求的用量。</span></span><input type="checkbox" id="s-curve"></label>
+        </div>
+        <div class="save-bar"><span id="tuning-save-state" class="save-state" role="status">所有参数已保存</span><button type="button" id="btn-save-tuning">保存标注参数</button></div>
+      </div>
+      <div class="ai-view settings-stack" data-ai-panel="tts" id="tts-settings" hidden>
+        <div class="card"><div class="card-head"><div><h2>示范朗读 · Breeze TTS 2 <span id="tts-active" class="badge"></span></h2><p class="hint">阅读器「演」标注旁的 ▶:按这句的表演指导和潜台词,用 BreezeBlue 的语音模型把台词读一遍。每句只合成一次,之后所有人重听都走缓存。</p></div></div>
+          <label class="setting-toggle" for="tts-enabled"><span><span class="setting-title">开启示范朗读</span><span class="setting-desc">需要 API Key,以及默认声音或音色库里至少一个声音。关掉后阅读器不再显示 ▶,已合成的音频保留。</span></span><input type="checkbox" id="tts-enabled"></label>
+          <div class="grid2">
+            <label>API Key<input id="tts-apikey" type="password" autocomplete="new-password" spellcheck="false"></label>
+            <label>模型<input id="tts-model" type="text" autocomplete="off" spellcheck="false"></label>
+          </div>
+          <div class="card-actions"><span id="tts-key-note" class="field-note"></span><button type="button" id="btn-tts-clear-key" class="ghost mini" hidden>清除后台 Key</button></div>
+        </div>
+        <div class="card"><h2>默认声音</h2><p class="hint">玩家没给角色挑声音时都用它;留空则用音色库里的第一个。点「列出声音库」后用「从声音库挑选」搜索、筛选、试听(自己在 Breeze Studio 设计或克隆后保存的声音排在前面),也可以直接粘贴 voice_id。列声音用的是上面填的 Key,未保存也可以。声音列表在服务器上缓存 7 天,在 Breeze 新保存了声音就点「刷新声音库」。</p>
+          <div class="grid2">
+            <label>声音 ID (voice_id)<input id="tts-voice" type="text" autocomplete="off" spellcheck="false"></label>
+            <div class="pick-field"><span>从声音库选择</span><button id="btn-tts-pick-voice" type="button" class="ghost" disabled>从声音库挑选…</button></div>
+          </div>
+          <p id="tts-voice-name" class="field-note"></p>
+          <div class="card-actions"><button type="button" id="btn-tts-voices" class="ghost">列出声音库</button><button type="button" id="btn-tts-preview" class="ghost">试听</button><span id="tts-probe-result" class="probe-result" role="status"></span></div>
+          <audio id="tts-preview-audio" controls preload="none" hidden></audio>
+          <p class="form-note">「试听」「试读中文」会真的合成一句样句(约 4 个额度),按表单当前填的 Key、模型和声音,不计配额;挑选窗口里的「样音」是声音库自带的,不花额度。</p>
+        </div>
+        <div class="card"><h2>预设音色库 <span id="tts-library-count" class="badge"></span></h2><p class="hint">玩家在阅读页「⋯ 更多 › 角色音色」里给每个角色从这里挑声音,按男声/女声分两组,顺序就是玩家看到的顺序;没挑的角色用默认声音。玩家的选择只记在他自己的设备上。名字和备注是给玩家看的,可以改成好懂的,备注如「少年 · 热血」。添加前先「列出声音库」;中文库里儿童声音少,挑选窗口的「语言」里也能选其他语言的儿童声音,读中文的效果点「试读中文」听一下。</p>
+          <div id="tts-library" class="voice-library"></div>
+          <div class="card-actions"><button id="btn-tts-library-add" type="button" class="ghost" disabled>＋ 从声音库添加…</button><span id="tts-library-status" class="probe-result" role="status"></span></div>
+        </div>
+        <div class="card"><h2>每句合成几遍</h2><p class="hint">语音模型每次读法都有随机性:同一句这遍尖、那遍沉,连读起来就忽快忽慢、情绪忽高忽低。每句合成两遍,缓存里留和这个声音平时最接近的那遍;第一遍边合成边播,点了不会变慢,连读时提前合成好的句子直接播挑好的那遍。额度按遍数花(2 遍 = 2 倍),每日上限仍按句计。留空 = 服务器默认。</p>
+          <div class="grid3"><label>每句合成<select id="tts-candidates"><option value="">服务器默认</option><option value="1">1 遍(最省)</option><option value="2">2 遍(推荐)</option><option value="3">3 遍(更稳,3 倍额度)</option></select></label></div>
+        </div>
+        <div class="card"><h2>朗读导演</h2>
+          <label class="setting-toggle" for="tts-director"><span><span class="setting-title">按场排读法</span><span class="setting-desc">示范朗读不再逐句照标注里的朗读指导读:先通读一场,分成几段,每段两人共用一档情绪强度(收着 / 露出来 / 当面冲突),再给每句写意图和情绪边界;强度换成语速、响度和句间停顿,一段之内不忽高忽低。每场第一次读要先等它排完(约一分钟),之后所有人走缓存;用「AI 模型」里「朗读导演」任务的模型(没单独分配就跟台词标注一样),每场多一次整本请求的用量。关掉 = 按标注里的朗读指导读。</span></span><input type="checkbox" id="tts-director"></label>
+        </div>
+        <div class="card"><h2>每日上限</h2><p class="hint">每人每天最多合成多少句新台词;命中缓存的不算,管理员不限。留空 = 服务器默认;填「不限」或 0 = 不限次数。费用参考:中文每字约 0.2 额度,Starter 套餐 $9 = 3 万额度。</p>
+          <div class="grid3"><label>示范朗读(句 / 人 / 天)<input id="tts-daily" class="limit-input" type="text" inputmode="numeric" autocomplete="off"></label></div>
+        </div>
+        <div class="save-bar"><span id="tts-save-state" class="save-state" role="status">示范朗读设置已保存</span><button type="button" id="btn-save-tts">保存示范朗读设置</button></div>
       </div>
     </section>
     <section class="tab-panel" data-tab="settings" hidden>
@@ -126,23 +180,23 @@
           <label class="setting-toggle" for="s-moderate"><span><span class="setting-title">上传内容审核</span><span class="setting-desc">使用 AI 检查上传内容，拦截违法违规内容。</span></span><input type="checkbox" id="s-moderate"></label>
           <label class="setting-toggle" for="s-bookmarklet-import"><span><span class="setting-title">书签导入</span><span class="setting-desc">允许用户通过浏览器书签导入剧本全文。</span></span><input type="checkbox" id="s-bookmarklet-import"></label>
         </div>
-        <div class="save-bar"><span id="global-save-state" class="save-state" role="status">所有设置已保存</span><button id="btn-save-global">保存站点设置</button></div>
+        <div class="save-bar"><span id="global-save-state" class="save-state" role="status">所有设置已保存</span><button type="button" id="btn-save-global">保存站点设置</button></div>
       </div>
-      <details class="card settings-advanced maintenance-tools"><summary><span>维护工具</span><span class="field-note">书架迁移</span></summary><div class="details-body"><h3>复制现有剧本给所有用户</h3><p class="hint">仅用于书架隔离上线后的历史数据迁移。把当前全站剧本加入每个用户书架，已在书架上的会跳过。</p><button id="btn-migrate-lib" class="ghost">复制现有剧本给所有用户</button></div></details>
+      <details class="card settings-advanced maintenance-tools"><summary><span>维护工具</span><span class="field-note">书架迁移</span></summary><div class="details-body"><h3>复制现有剧本给所有用户</h3><p class="hint">仅用于书架隔离上线后的历史数据迁移。把当前全站剧本加入每个用户书架，已在书架上的会跳过。</p><button type="button" id="btn-migrate-lib" class="ghost">复制现有剧本给所有用户</button></div></details>
     </section>
 <section class="tab-panel" data-tab="audit" hidden>
         <header class="page-heading"><div><h1 class="page-title" tabindex="-1">操作日志</h1><p class="page-sub">按账号、操作或对象查找最近 200 条活动。</p></div><div class="page-actions"></div></header>
         <div class="card">
-          <div class="card-head"><h2>最近活动 <span id="audit-count" class="badge"></span></h2><button id="btn-refresh-audit" class="ghost" aria-label="刷新操作日志">刷新</button></div>
+          <div class="card-head"><h2 id="audit-table-title">最近活动 <span id="audit-count" class="badge"></span></h2><button type="button" id="btn-refresh-audit" class="ghost" aria-label="刷新操作日志">刷新</button></div>
           <div class="filter-bar">
-            <input id="audit-search" type="search" placeholder="搜索账号 / 对象" aria-label="搜索日志">
+            <input id="audit-search" type="search" placeholder="搜索账号 / 对象 / 地区 / IP" aria-label="搜索日志">
             <select id="audit-action" aria-label="按动作筛选日志"><option value="">全部动作</option></select>
             <select id="audit-user" aria-label="按账号筛选日志"><option value="">全部账号</option></select>
-            <button id="audit-sort" class="ghost sort-btn">时间 ↓</button>
+            <button type="button" id="audit-sort" class="ghost sort-btn">时间 ↓</button>
           </div>
-          <div class="table-wrap">
-            <table id="audit-table">
-              <thead><tr><th>时间</th><th>账号</th><th>动作</th><th>对象</th><th>地区</th><th>IP</th></tr></thead>
+          <div class="table-wrap" tabindex="0" role="region" aria-label="最近活动">
+            <table id="audit-table" aria-labelledby="audit-table-title">
+              <thead><tr><th scope="col" aria-sort="descending">时间</th><th scope="col">账号</th><th scope="col">动作</th><th scope="col">对象</th><th scope="col">地区</th><th scope="col">IP</th></tr></thead>
               <tbody></tbody>
             </table>
           </div>
@@ -151,7 +205,7 @@
   </div></main>
 </div>
 <dialog id="provider-dialog" class="admin-dialog" aria-labelledby="provider-form-title">
-  <div class="dialog-head"><h2 id="provider-form-title">添加供应商</h2><button class="dialog-close ghost" data-close-dialog aria-label="关闭">×</button></div>
+  <div class="dialog-head"><h2 id="provider-form-title">添加供应商</h2><button type="button" class="dialog-close ghost" data-close-dialog aria-label="关闭">×</button></div>
   <div class="dialog-body"><p class="form-note">填写连接信息后保存，再为供应商添加模型。</p><details class="quickfill-disclosure"><summary>使用常用供应商模板</summary><div class="quickfill" id="provider-quickfill"></div></details>
 <div class="grid2">
             <label>供应商名称 <input id="vendor-name" type="text" placeholder="如 DeepSeek"></label>
@@ -169,21 +223,27 @@
           <p class="hint" id="vendor-hint">OpenAI 类协议的 接口地址 (Base URL) 通常以 /v1 结尾;Antigravity/Gemini 通常以 /antigravity/v1beta 结尾;编辑供应商时 API Key 留空表示沿用原 Key。</p>
           <input type="hidden" id="vendor-id">
     <p id="provider-test-result" class="probe-result" role="status"></p>
-  </div><div class="dialog-foot"><p class="dialog-status" role="alert" hidden></p><button id="btn-delete-provider" class="ghost danger-action dialog-foot-start" hidden>删除供应商</button><button id="btn-test-provider" class="ghost">测试连接</button><button id="btn-clear-provider" class="ghost">清空</button><button class="ghost" data-close-dialog>取消</button><button id="btn-save-provider">保存供应商</button></div>
+  </div><div class="dialog-foot"><p class="dialog-status" role="alert" hidden></p><button type="button" id="btn-delete-provider" class="ghost danger-action dialog-foot-start" hidden>删除供应商</button><button type="button" id="btn-test-provider" class="ghost">测试连接</button><button type="button" id="btn-clear-provider" class="ghost">清空</button><button type="button" class="ghost" data-close-dialog>取消</button><button type="button" id="btn-save-provider">保存供应商</button></div>
 </dialog>
 <dialog id="user-dialog" class="admin-dialog" aria-labelledby="user-dialog-title">
-  <div class="dialog-head"><h2 id="user-dialog-title">添加用户</h2><button class="dialog-close ghost" data-close-dialog aria-label="关闭">×</button></div>
+  <div class="dialog-head"><h2 id="user-dialog-title">添加用户</h2><button type="button" class="dialog-close ghost" data-close-dialog aria-label="关闭">×</button></div>
   <div class="dialog-body"><div class="grid2">
     <label>账号<input id="new-user-name" type="text" placeholder="如 xiaoyu" autocomplete="off"></label>
-    <label>初始密码<span class="password-field"><input id="new-user-pass" type="text" placeholder="至少 6 位" autocomplete="off"><button id="btn-gen-pass" class="ghost" aria-label="生成随机密码">随机</button></span></label>
+    <div class="password-control"><label for="new-user-pass">初始密码</label><span class="password-field"><input id="new-user-pass" type="text" placeholder="至少 6 位" autocomplete="off"><button type="button" id="btn-gen-pass" class="ghost" aria-label="生成随机密码">随机</button></span></div>
   </div><h3>每日配额</h3><p class="hint">留空 = 跟随站点默认;填「不限」或 0 = 不限次数。</p><div class="grid3">
     <label>台词标注<input id="new-user-limit" class="limit-input" type="text" inputmode="numeric" autocomplete="off" placeholder="默认"></label>
     <label>剧本分析<input id="new-user-analysis-limit" class="limit-input" type="text" inputmode="numeric" autocomplete="off" placeholder="默认"></label>
     <label>文件导入<input id="new-user-upload-limit" class="limit-input" type="text" inputmode="numeric" autocomplete="off" placeholder="默认"></label>
   </div><label class="setting-toggle" for="new-user-admin"><span><span class="setting-title">管理员权限</span><span class="setting-desc">允许访问本后台并修改站点设置。</span></span><input type="checkbox" id="new-user-admin"></label></div>
-  <div class="dialog-foot"><p class="dialog-status" role="alert" hidden></p><button class="ghost" data-close-dialog>取消</button><button id="btn-add-user">创建用户</button></div>
+  <div class="dialog-foot"><p class="dialog-status" role="alert" hidden></p><button type="button" class="ghost" data-close-dialog>取消</button><button type="button" id="btn-add-user">创建用户</button></div>
+</dialog>
+<dialog id="script-delete-dialog" class="admin-dialog" role="alertdialog" aria-labelledby="script-delete-title" aria-describedby="script-delete-impact">
+  <div class="dialog-head"><h2 id="script-delete-title">彻底删除剧本</h2><button type="button" class="dialog-close ghost" data-close-dialog aria-label="关闭">×</button></div>
+  <div class="dialog-body"><p id="script-delete-impact" class="form-note"></p><ul id="script-delete-list" class="delete-list"></ul></div>
+  <div class="dialog-foot"><p class="dialog-status" role="alert" hidden></p><button type="button" id="btn-script-delete-cancel" class="ghost" data-close-dialog>取消</button><button type="button" id="btn-script-delete-confirm" class="danger"></button></div>
 </dialog>
 <p id="admin-status" class="status" role="status" aria-live="polite" hidden></p>
-<script type="module" src="/js/admin.js?v=52"></script>
+</div>
+<script type="module" src="/js/admin.js?v=80"></script>
 </body>
 </html>

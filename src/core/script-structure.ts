@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { AppConfig } from "../config.ts";
+import { parseJsonObject } from "./json-repair.ts";
 import { createLlmClient } from "./llm.ts";
 import { withLightReasoning } from "./llm-compat.ts";
 import type { LlmClient } from "./llm-types.ts";
@@ -53,7 +54,7 @@ const esc = (s: string) =>
 function collectParas(rawJson: string, roleOrder: string[]): Para[] {
   let parsed: z.infer<typeof StructureOut>;
   try {
-    parsed = StructureOut.parse(JSON.parse(rawJson));
+    parsed = StructureOut.parse(parseJsonObject(rawJson));
   } catch {
     throw new ScriptStructureError("AI 整理输出格式不合规,请重试");
   }

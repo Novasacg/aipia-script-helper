@@ -126,5 +126,12 @@ export function governLlmClient(client: LlmClient, limit?: number): LlmClient {
     complete(req, onDelta) {
       return processGovernor.run(req.signal, () => client.complete(req, onDelta));
     },
+    ...(client.createContextCache
+      ? {
+          createContextCache(req) {
+            return client.createContextCache!(req);
+          },
+        }
+      : {}),
   };
 }

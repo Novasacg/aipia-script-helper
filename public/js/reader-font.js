@@ -15,14 +15,37 @@ const BOLD_KEY = "pia.readerBold";
 
 const clamp = (n) => Math.min(MAX, Math.max(MIN, n));
 
+let memFontSize = null;
+let memBold = null;
+
+function readStorage(key) {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeStorage(key, value) {
+  try {
+    localStorage.setItem(key, String(value));
+  } catch {
+    /* 隐私模式/受限环境退回内存记忆 */
+  }
+}
+
 export const getReaderFontSize = () => {
-  const v = parseInt(localStorage.getItem(KEY), 10);
+  if (memFontSize !== null) return clamp(memFontSize);
+  const v = parseInt(readStorage(KEY), 10);
   return Number.isFinite(v) ? clamp(v) : defaultFontSize();
 };
 
 const applyFontSize = (fs) => document.documentElement.style.setProperty("--reader-fs", fs + "px");
 
-export const getReaderBold = () => localStorage.getItem(BOLD_KEY) === "1";
+export const getReaderBold = () => {
+  if (memBold !== null) return memBold;
+  return readStorage(BOLD_KEY) === "1";
+};
 
 const applyBold = (on) => document.body.classList.toggle("reader-bold", on);
 
@@ -40,7 +63,9 @@ export function initReaderFontSize(decBtn, incBtn, label) {
     incBtn.disabled = fs >= MAX;
   };
   const set = (fs) => {
-    localStorage.setItem(KEY, clamp(fs));
+    const clamped = clamp(fs);
+    memFontSize = clamped;
+    writeStorage(KEY, clamped);
     render();
   };
   render();
@@ -60,7 +85,9 @@ export function initReaderBold(btn) {
   };
   render();
   btn.onclick = () => {
-    localStorage.setItem(BOLD_KEY, getReaderBold() ? "0" : "1");
+    const next = !getReaderBold();
+    memBold = next;
+    writeStorage(BOLD_KEY, next ? "1" : "0");
     render();
   };
 }

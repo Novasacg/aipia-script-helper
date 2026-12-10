@@ -1,5 +1,7 @@
 import { sha256Hex } from "./hash.ts";
-import { buildAnalysisContext } from "./analyzer.ts";
+import { ANALYSIS_PIPELINE_VERSION, buildAnalysisContext } from "./analyzer.ts";
+import { type CacheEntry, listScriptEntries, newestFirst, pipelineVersionOf, pruneOtherEntries } from "./latest-cache.ts";
+import { PARSER_VERSION } from "./parser.ts";
 import { ANALYSIS_PROMPT_VERSION, buildAnalysisInstruction } from "./prompt.ts";
 import { getJson, putJson, type KVStore } from "../storage/types.ts";
 import type { AnalysisDoc, ScriptDoc } from "../types.ts";
@@ -11,11 +13,18 @@ export interface AnalysisCacheIdentity {
   scriptId: string;
   contentHash: string;
   promptVersion: number;
-  configFingerprint: string;
+  /** 分析流水线版本(文档里存在 configFingerprint 末尾的 `|pipeline:N`) */
+  pipelineVersion: number;
+  /**
+   * null:正式缓存(an:),任何模型生成的都算,换模型后旧分析照常可读,重新分析时覆盖。
+   * 评估缓存(eval-an:)填具体指纹,只认同一模型。
+   */
+  configFingerprint: string | null;
   inputFingerprint: string;
   truncated: boolean;
   key: string;
-  legacyKey: string;
+  /** 同一模型的 v1 键(评估缓存用);正式缓存的旧代键靠扫描 */
+  legacyKey: string | null;
 }
 
 /** v2 生成键：完整内容、提示词、模型流水线与实际输入共同参与 SHA-256。 */
@@ -49,17 +58,18 @@ export async function legacyVersionedAnalysisCacheKey(
   return `${ns}:${id}:${contentHash.slice(0, 8)}:${identity.slice(0, 12)}`;
 }
 
+async function analysisInputFingerprint(doc: ScriptDoc): Promise<string> {
+  return sha256Hex(JSON.stringify([buildAnalysisContext(doc), buildAnalysisInstruction(doc)]));
+}
+
+/** 按模型区分的身份:评估脚本比较不同模型时用(eval-an:),正式缓存用 analysisCacheIdentity。 */
 export async function versionedAnalysisCacheIdentity(
   namespace: string,
   doc: ScriptDoc,
   configFingerprint: string,
 ): Promise<AnalysisCacheIdentity> {
-  const context = buildAnalysisContext(doc);
-  const inputFingerprint = await sha256Hex(JSON.stringify([
-    context,
-    buildAnalysisInstruction(doc),
-  ]));
-  const legacyInputFingerprint = await sha256Hex(context);
+  const inputFingerprint = await analysisInputFingerprint(doc);
+  const legacyInputFingerprint = await sha256Hex(buildAnalysisContext(doc));
   const currentArgs = [
     namespace,
     doc.id,
@@ -80,6 +90,7 @@ export async function versionedAnalysisCacheIdentity(
     scriptId: doc.id,
     contentHash: doc.contentHash,
     promptVersion: ANALYSIS_PROMPT_VERSION,
+    pipelineVersion: ANALYSIS_PIPELINE_VERSION,
     configFingerprint,
     inputFingerprint,
     truncated: doc.maybeTruncated,
@@ -88,30 +99,62 @@ export async function versionedAnalysisCacheIdentity(
   };
 }
 
-export async function analysisCacheIdentity(
-  doc: ScriptDoc,
-  configFingerprint: string,
-): Promise<AnalysisCacheIdentity> {
-  return versionedAnalysisCacheIdentity(ANALYSIS_NAMESPACE, doc, configFingerprint);
+/** 正式缓存身份:不含模型,v3 键;内容、提示词、流水线版本或实际输入变了才失效。 */
+export async function analysisCacheIdentity(doc: ScriptDoc): Promise<AnalysisCacheIdentity> {
+  const inputFingerprint = await analysisInputFingerprint(doc);
+  const digest = await sha256Hex(JSON.stringify([
+    doc.contentHash,
+    ANALYSIS_PROMPT_VERSION,
+    ANALYSIS_PIPELINE_VERSION,
+    inputFingerprint,
+  ]));
+  return {
+    scriptId: doc.id,
+    contentHash: doc.contentHash,
+    promptVersion: ANALYSIS_PROMPT_VERSION,
+    pipelineVersion: ANALYSIS_PIPELINE_VERSION,
+    configFingerprint: null,
+    inputFingerprint,
+    truncated: doc.maybeTruncated,
+    key: `${ANALYSIS_NAMESPACE}:${doc.id}:v3:${digest}`,
+    legacyKey: null,
+  };
 }
 
-export async function analysisCacheKey(doc: ScriptDoc, configFingerprint: string): Promise<string> {
-  return (await analysisCacheIdentity(doc, configFingerprint)).key;
+function sameGenerator(cachedFingerprint: string | undefined, expected: AnalysisCacheIdentity): boolean {
+  return expected.configFingerprint === null
+    ? pipelineVersionOf(cachedFingerprint) === expected.pipelineVersion
+    : cachedFingerprint === expected.configFingerprint;
+}
+
+/**
+ * 上一代正式分析(提示词 8 / 流水线 7,还带综合评分和 AI 痕迹)照常可用:现在还显示的简介、人物小传、演绎建议
+ * 是按同一套要求写的,不必为了去掉那两项让每本都重新分析一遍。它们的输入指纹按旧指令算,对不上,只核对正文哈希。
+ * 重新分析后会被新结果换掉。
+ */
+const CARRIED_OVER = { promptVersion: 8, pipelineVersion: 7 } as const;
+
+function isCarriedOver(cached: AnalysisDoc, expected: AnalysisCacheIdentity): boolean {
+  return expected.configFingerprint === null &&
+    cached.promptVersion === CARRIED_OVER.promptVersion &&
+    pipelineVersionOf(cached.configFingerprint) === CARRIED_OVER.pipelineVersion;
 }
 
 export function isAnalysisCacheValid(
   cached: AnalysisDoc | null | undefined,
   expected: AnalysisCacheIdentity,
 ): cached is AnalysisDoc & { inputFingerprint: string } {
-  return Boolean(
-    cached &&
-      cached.scriptId === expected.scriptId &&
-      cached.contentHash === expected.contentHash &&
-      cached.promptVersion === expected.promptVersion &&
-      cached.configFingerprint === expected.configFingerprint &&
-      cached.inputFingerprint === expected.inputFingerprint &&
-      (cached.truncated ?? false) === expected.truncated,
-  );
+  if (
+    !cached ||
+    cached.scriptId !== expected.scriptId ||
+    cached.contentHash !== expected.contentHash ||
+    (cached.truncated ?? false) !== expected.truncated ||
+    typeof cached.inputFingerprint !== "string"
+  ) return false;
+  if (isCarriedOver(cached, expected)) return true;
+  return cached.promptVersion === expected.promptVersion &&
+    sameGenerator(cached.configFingerprint, expected) &&
+    cached.inputFingerprint === expected.inputFingerprint;
 }
 
 function isLegacyAnalysisCacheValid(
@@ -123,34 +166,56 @@ function isLegacyAnalysisCacheValid(
       cached.scriptId === expected.scriptId &&
       cached.contentHash === expected.contentHash &&
       cached.promptVersion === expected.promptVersion &&
-      cached.configFingerprint === expected.configFingerprint &&
+      sameGenerator(cached.configFingerprint, expected) &&
       (cached.truncated ?? false) === expected.truncated &&
       (cached.inputFingerprint === undefined || cached.inputFingerprint === expected.inputFingerprint),
   );
 }
 
-/** 精确读取 v2；命中同一身份的 v1 时补齐输入指纹并复制，保留原件用于回滚。 */
+/** 同一剧本名下按旧规则(按模型分开)存的各份里,挑当前仍可用、最新的一份 */
+async function bestLegacyAnalysis(
+  store: KVStore,
+  expected: AnalysisCacheIdentity,
+): Promise<CacheEntry<AnalysisDoc> | null> {
+  const ns = expected.key.slice(0, expected.key.indexOf(":"));
+  const valid = (await listScriptEntries<AnalysisDoc>(store, ns, expected.scriptId))
+    .filter((entry) => entry.key !== expected.key && isAnalysisCacheValid(entry.doc, expected))
+    .sort(newestFirst);
+  return valid[0] ?? null;
+}
+
+/**
+ * 精确读取当前键。正式缓存未命中时从旧代键(任意模型)里挑可用的一份;评估缓存回退同一模型的 v1 键。
+ * 命中旧键时补齐输入指纹并 best-effort 复制到当前键。sourceKey 是实际读到的键。
+ */
 export async function loadAnalysisCacheState(
   store: KVStore,
   expected: AnalysisCacheIdentity,
-  options: { migrate?: boolean } = {},
-): Promise<{ doc: AnalysisDoc | null; scriptCurrent: boolean }> {
+  options: { migrate?: boolean; currentOnly?: boolean } = {},
+): Promise<{ doc: AnalysisDoc | null; scriptCurrent: boolean; sourceKey: string | null }> {
   return withScriptLifecycle(store, expected.scriptId, async () => {
     if (!(await isCurrentScript(store, expected.scriptId, expected.contentHash))) {
-      return { doc: null, scriptCurrent: false };
+      return { doc: null, scriptCurrent: false, sourceKey: null };
     }
     const current = await getJson<AnalysisDoc>(store, expected.key);
-    if (isAnalysisCacheValid(current, expected)) return { doc: current, scriptCurrent: true };
+    if (isAnalysisCacheValid(current, expected)) return { doc: current, scriptCurrent: true, sourceKey: expected.key };
 
-    const legacy = await getJson<AnalysisDoc>(store, expected.legacyKey);
-    if (!isLegacyAnalysisCacheValid(legacy, expected)) return { doc: null, scriptCurrent: true };
+    if (options.currentOnly) return { doc: null, scriptCurrent: true, sourceKey: null };
+    let found: CacheEntry<AnalysisDoc> | null = null;
+    if (expected.legacyKey !== null) {
+      const legacy = await getJson<AnalysisDoc>(store, expected.legacyKey);
+      if (isLegacyAnalysisCacheValid(legacy, expected)) found = { key: expected.legacyKey, doc: legacy };
+    } else {
+      found = await bestLegacyAnalysis(store, expected);
+    }
+    if (!found) return { doc: null, scriptCurrent: true, sourceKey: null };
     const migrated: AnalysisDoc & { inputFingerprint: string } = {
-      ...legacy,
+      ...found.doc,
       inputFingerprint: expected.inputFingerprint,
     };
     // 迁移是 best-effort：新键暂时不可写时，仍应返回已校验的旧缓存。
     if (options.migrate !== false) await putJson(store, expected.key, migrated).catch(() => {});
-    return { doc: migrated, scriptCurrent: true };
+    return { doc: migrated, scriptCurrent: true, sourceKey: found.key };
   });
 }
 
@@ -172,7 +237,7 @@ export async function persistAnalysisCache(
     result.scriptId !== expected.scriptId ||
     result.contentHash !== expected.contentHash ||
     result.promptVersion !== expected.promptVersion ||
-    result.configFingerprint !== expected.configFingerprint ||
+    !sameGenerator(result.configFingerprint, expected) ||
     (result.truncated ?? false) !== expected.truncated
   ) {
     throw new Error("分析结果与缓存身份不匹配");
@@ -184,16 +249,45 @@ export async function persistAnalysisCache(
       inputFingerprint: expected.inputFingerprint,
     };
     await putJson(store, expected.key, persisted);
+    // 正式缓存每本只留最新一份(旧模型、旧提示词的删掉);评估缓存按模型、按轮次并存,不动。
+    if (expected.configFingerprint === null) {
+      await pruneOtherEntries(store, ANALYSIS_NAMESPACE, expected.scriptId, expected.key);
+    }
     return persisted;
   });
 }
 
-/** v1/v2 并存或多模型缓存并存时，后台仍按“已分析剧本数”去重。 */
+/**
+ * 启动清理(幂等):当前可用的最新一份放到 v3 键,同一剧本名下其他的删掉;一份可用的都没有
+ * (提示词升级后还没重新分析)时只留最新一份。剧本本体不在、或还没按新解析器重解析的不动。
+ * 返回删了几份。
+ */
+export async function consolidateAnalyses(store: KVStore, id: string): Promise<number> {
+  return withScriptLifecycle(store, id, async () => {
+    const script = await getJson<ScriptDoc>(store, `script:${id}`);
+    if (script?.id !== id || script.parserVersion !== PARSER_VERSION) return 0;
+    const entries = await listScriptEntries<AnalysisDoc>(store, ANALYSIS_NAMESPACE, id);
+    if (entries.length === 0) return 0;
+    const expected = await analysisCacheIdentity(script);
+    const best = entries.filter((entry) => isAnalysisCacheValid(entry.doc, expected)).sort(newestFirst)[0];
+    if (!best) return pruneOtherEntries(store, ANALYSIS_NAMESPACE, id, entries.slice().sort(newestFirst)[0].key);
+    if (best.key !== expected.key) await putJson(store, expected.key, best.doc);
+    return pruneOtherEntries(store, ANALYSIS_NAMESPACE, id, expected.key);
+  });
+}
+
+/** v1/v2/v3 并存或多模型缓存并存时，后台按键前缀提取 scriptId 去重，避免全量读盘。 */
 export async function countAnalyzedScripts(store: KVStore): Promise<number> {
   const scriptIds = new Set<string>();
-  for (const key of await store.list(`${ANALYSIS_NAMESPACE}:`)) {
-    const doc = await getJson<AnalysisDoc>(store, key);
-    if (doc?.scriptId) scriptIds.add(doc.scriptId);
+  const prefix = `${ANALYSIS_NAMESPACE}:`;
+  for (const key of await store.list(prefix)) {
+    const sep = key.indexOf(":", prefix.length);
+    if (sep > prefix.length) {
+      scriptIds.add(key.slice(prefix.length, sep));
+    } else {
+      const doc = await getJson<AnalysisDoc>(store, key);
+      if (doc?.scriptId) scriptIds.add(doc.scriptId);
+    }
   }
   return scriptIds.size;
 }

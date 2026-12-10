@@ -1,9 +1,24 @@
 import { parse, HTMLElement, TextNode } from "node-html-parser";
-import type { Paragraph, ParagraphType, RoleInfo, ScriptDoc, ScriptSource } from "../types.ts";
+import type { InlineCue, Paragraph, ParagraphType, RoleInfo, ScriptDoc, ScriptSource } from "../types.ts";
 import { extractAipiaxiState } from "./aipiaxi-state.ts";
 import { sha256Hex } from "./hash.ts";
 
-export const PARSER_VERSION = 11;
+export function paragraphContentHash(paragraphs: Paragraph[]): Promise<string> {
+  return sha256Hex(
+    JSON.stringify(
+      paragraphs.map((p) => [
+        p.id,
+        p.type,
+        p.role ?? "",
+        p.text,
+        ...(p.voiceEffect ? ["ve"] : []),
+        ...(p.cue ? [`cue:${p.cue}`] : []),
+      ]),
+    ),
+  );
+}
+
+export const PARSER_VERSION = 13;
 
 export interface PageParts {
   title: string;
@@ -71,13 +86,16 @@ function stripRolePrefix(text: string, role: string): string {
 /** 去掉台词末尾常见的 `-CV/配音社团` 署名,避免当成正文参与分析 */
 function stripTrailingCastCredit(text: string): string {
   const t = text.trim();
-  const m = t.match(/^([\s\S]*?[。！？?!…」”）)])\s*[-—]\s*([\p{Script=Han}A-Za-z0-9·・•._\s（）()]{1,28})$/u);
+  const explicitCredit = /(?:配音|广播剧社|高校配音联盟|工作室|社团|剧社|CV|staff|STAFF)/i;
+  // 括号结尾 `）— ...` 仅在明确含 CV/社团关键词时才剥离,免误伤 `（停顿）—我也去` 这类台词
+  const m = t.match(/^([\s\S]*?[。！？?!…」”)])\s*[-—]\s*([\p{Script=Han}A-Za-z0-9·・•._\s（）()]{1,28})$/u);
   if (!m) return t;
   const credit = m[2].trim();
   if (/[。！？?!…，,；;、：“”"「」]/.test(credit)) return t;
-  if (/(?:配音|广播剧社|高校配音联盟|工作室|社团|剧社|CV|staff|STAFF)/i.test(credit) || credit.length <= 12) {
-    return m[1].trim();
-  }
+  if (explicitCredit.test(credit)) return m[1].trim();
+  if (/[)）]$/.test(m[1])) return t;
+  if (/^[我你他她它咱这那别不要快走啊呀呢吧吗哦嗯]/.test(credit)) return t;
+  if (credit.length <= 12) return m[1].trim();
   return t;
 }
 
@@ -124,7 +142,7 @@ function parseRoleLine(text: string, spoken = false): RoleLine | null {
   // 单独的「？」「？？」是作者有意写的神秘说话人,不在此列
   if (/[，,。！!~～…、]/.test(role)) return null;
   // `[音效-八戒:小僧我本是~]`、`【BGM:…】` 是音效说明
-  if (close && NON_DIALOGUE_PREFIX_RE.test(role)) return null;
+  if (close && isNonDialoguePrefix(role)) return null;
   let speech = m[2];
   // 去掉与开头配对的收尾括号(其后可能还跟着 `——CV某某` 署名)
   if (close) speech = speech.replace(new RegExp(`\\${close}(?=\\s*(?:[-—].*)?$)`), "");
@@ -139,8 +157,15 @@ const SECTION_PREFIX_RE = new RegExp(
 );
 // 注意:不含「旁白」。pia 戏里「旁白/N」是需要真人朗读的正式角色(常有独立配色),
 // 作者显式写「旁白:台词」时应识别成可选角色(新编辑器的 label=旁白 本就已按角色处理,这里保持一致)。
-const NON_DIALOGUE_PREFIX_RE =
-  /(?:全员|全体|众人|合|合读|齐读|报幕|播报|快讯|插播|作者|编剧|导演|策划|后期|美工|监制|出品|制作|剧本|简介|剧情|主题|题目|标题|声明|禁商|禁止商用|开本提醒|提醒|提示|注意|备注|注明|注|BGM|BG|音乐|音效|歌名|歌曲|歌词|唱词|CV|CAST|STAFF|SC|ED|宣传|翻唱|场控|剧务|填词|修音|分流|画师|字幕|片源|主唱|歌手)/iu;
+// 拆开精确匹配与子串匹配:短词「合/注/ED/SC/BG/CV」不能按子串拒掉「百合/沈合/Ed/Fred/Scarlett」等真名。
+const NON_DIALOGUE_EXACT_RE =
+  /^(?:全员|全体|众人|合|合读|齐读|报幕|播报|快讯|插播|注|备注|注明|BGM|BG|CV|CAST|STAFF|SC|ED|作者|编剧|导演|策划|后期|美工|监制|出品|制作|画师|字幕|片源|主唱|歌手|宣传|翻唱|场控|剧务|填词|修音|分流)$/iu;
+const NON_DIALOGUE_SUBSTR_RE =
+  /(?:全员|全体|众人|合读|齐读|报幕|播报|快讯|插播|作者|编剧|导演|策划|后期|美工|监制|出品|制作|剧本|简介|剧情|主题|题目|标题|声明|禁商|禁止商用|开本提醒|提醒|提示|注意|备注|注明|BGM|音乐|音效|歌名|歌曲|歌词|唱词|CAST|STAFF|宣传|翻唱|场控|剧务|填词|修音|分流|画师|字幕|片源|主唱|歌手|\b(?:CV|SC|ED|BG)\b)/iu;
+const isNonDialoguePrefix = (role: string): boolean => {
+  const c = compactRole(role);
+  return NON_DIALOGUE_EXACT_RE.test(c) || NON_DIALOGUE_SUBSTR_RE.test(role);
+};
 /** 作者附注、人物设定里的 `标签:内容`(如「关于背景:」「性格:」),不是可演的角色 */
 const META_LABEL_RE =
   /^(?:关于.{0,12}|最后的.{0,6}|后记|前言|序言?|写在.{0,10}|作者的话|作者有话说|碎碎念|角色分配|人物(?:介绍|简介|设定|关系|小传|问题|转变|矛盾|弧光|分析)|角色(?:介绍|简介|设定|小传|分析)|性格(?:特点)?|核心痛点|行动逻辑|故事背景|时代背景|背景|时间线|世界观|设定|龙套|主角|配角|鸣谢|特别鸣谢|彩蛋|地点|时间|场景|场地|画面|环境|镜头|天气)$/u;
@@ -155,6 +180,10 @@ const ROLE_DIRECTION_NOTE_RE =
   /[声音气息调语说念唱笑哭叹喘颤哑]|[，,]|压低|轻|低|停|顿|沉默|呼吸|急|慢|快|冷|淡|闭|望|看|决定|犹豫|内心|心声|画外|OS|VO/iu;
 const CAST_HEADING_RE =
   /^(?:(?:主要|出场)?(?:人物|角色)(?:角色|介绍|简介|设定|小传|表|列表|关系|一览)?|主角|配角|龙套|人设|人物卡|CAST)$/iu;
+const DUAL_GENDER_COUNT_RE =
+  /(?:^|[「《【\s(（·\-_/+])([一二两三四五六七八九十\d])\s*男\s*([一二两三四五六七八九十\d])\s*女(?:$|[」》】\s)）·\-_/+])/u;
+const DUAL_GENDER_REV_RE =
+  /(?:^|[「《【\s(（·\-_/+])([一二两三四五六七八九十\d])\s*女\s*([一二两三四五六七八九十\d])\s*男(?:$|[」》】\s)）·\-_/+])/u;
 const PLAYER_COUNT_RE = /(?:^|[「《【\s(（])(?:([一二两三四五六七八九十\d])\s*(?:普|男|女|人)|([单双三四五六七八九十])\s*普)(?:$|[」》】\s)）])/u;
 const PLAYER_COUNT: Record<string, number> = {
   单: 1,
@@ -208,21 +237,34 @@ function splitRoleNote(role: string): { base: string; note: string } | null {
 function isLikelyPlainRoleName(role: string): boolean {
   const compact = compactRole(role);
   if (!compact || compact.length > 20) return false;
-  if (NON_DIALOGUE_PREFIX_RE.test(compact) || isSectionPrefix(compact) || isMetaLabel(compact)) return false;
+  if (isNonDialoguePrefix(role) || isSectionPrefix(compact) || isMetaLabel(compact)) return false;
   // 纯数字:1–2 位多是列表序号、hh:mm 时间戳一律拒;但 ≥3 位常是编号型角色名
   // (如仿生人「19003」),放行成候选,由第二遍 resolvePlainRoleCandidates 按"重复+说话线索"证据裁定。
   if (/^[0-9]{1,2}$/.test(compact) || /^[0-9]{1,2}[:：][0-9]{2}$/.test(compact)) return false;
   if (/[，。！？；、“”‘’《》<>〈〉【】[\]{}]/.test(role)) return false;
-  if (/[说问答道曰想叹笑喊哭念唱]$/.test(compact) && compact.length > 1) return false;
+  // 过滤「他轻声说:」「众人喊:」这类叙述动词短语,但放行「林念/顾念/沈笑」等常见两字姓名
+  if (/[说问答道曰想叹笑喊哭念唱]$/.test(compact) && (compact.length >= 3 || /^[我你他她它咱谁]/.test(compact))) {
+    return false;
+  }
   return ROLE_NAME_RE.test(role);
 }
 
-function expectedPlayableRoleCount(meta: ParseMeta): number | null {
-  const m = `${meta.title} ${meta.description}`.match(PLAYER_COUNT_RE);
-  const raw = m?.[1] ?? m?.[2];
+function parseCountToken(raw: string | undefined): number | null {
   if (!raw) return null;
   const n = /^\d$/.test(raw) ? Number(raw) : PLAYER_COUNT[raw];
   return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function expectedPlayableRoleCount(meta: ParseMeta): number | null {
+  const text = `${meta.title} ${meta.description}`;
+  const dual = text.match(DUAL_GENDER_COUNT_RE) ?? text.match(DUAL_GENDER_REV_RE);
+  if (dual) {
+    const a = parseCountToken(dual[1]);
+    const b = parseCountToken(dual[2]);
+    if (a && b) return a + b;
+  }
+  const m = text.match(PLAYER_COUNT_RE);
+  return parseCountToken(m?.[1] ?? m?.[2]);
 }
 
 function hasSpokenCue(text: string): boolean {
@@ -441,6 +483,65 @@ function toCast(raw: RawPara, role: string, text: string): RawPara {
     : { ...rest, type: "cast", role, text };
 }
 
+const INLINE_CUE_SELECTOR = '.xj-tips, [type="xj-tips"], .xj-sound-effect, .xj-emphasize';
+
+/** 原始节点和最终正文都忽略空白来对齐，区间仍指向未经改写的正文。
+ * 连普通文字一起遍历，避免同一个词既是动作又是台词时标错位置。 */
+function inlineCues(el: HTMLElement, para: RawPara): InlineCue[] {
+  if ((para.type !== "dialogue" && para.type !== "narration") || !el.querySelector(INLINE_CUE_SELECTOR)) return [];
+  const marks: InlineCue[] = [];
+  let source = "";
+  function visit(node: HTMLElement | TextNode) {
+    if (node instanceof TextNode) {
+      source += node.text.replace(/\s/g, "");
+      return;
+    }
+    const cls = node.classList;
+    const kind = cls.contains("xj-tips") || node.getAttribute("type") === "xj-tips" ? "direction"
+      : cls.contains("xj-sound-effect") ? "sound" : cls.contains("xj-emphasize") ? "emphasis" : null;
+    if (kind) {
+      const start = source.length;
+      source += node.text.replace(/\s/g, "");
+      if (source.length > start) marks.push({ start, end: source.length, kind });
+    } else {
+      for (const child of node.childNodes) {
+        if (child instanceof HTMLElement || child instanceof TextNode) visit(child);
+      }
+    }
+  }
+  visit(el);
+  const offsets: number[] = [];
+  let body = "";
+  for (const match of para.text.matchAll(/\S/g)) {
+    offsets.push(match.index);
+    body += match[0];
+  }
+  if (!body) return [];
+
+  // 去掉角色前缀、时间码和末尾署名后，正文通常是源文本的连续子串。
+  // 名字附带的读法有时由解析器移到正文开头，这段合成文字不占原文区间。
+  const role = (el.getAttribute("label") || para.role || "").replace(/\s/g, "");
+  const timed = splitTimecode(source).rest;
+  const prefix = role && (timed.startsWith(role + "：") || timed.startsWith(role + ":"))
+    ? source.length - timed.length + role.length + 1 : 0;
+  let start = source.indexOf(body, prefix);
+  let shift = 0;
+  if (start < 0 && para.type === "dialogue") {
+    shift = body.match(/^（[^（）]+）/)?.[0].length ?? 0;
+    start = source.indexOf(body.slice(shift), prefix);
+  }
+  if (start < 0 || shift === body.length) return [];
+  const result: InlineCue[] = [];
+  for (const mark of marks) {
+    const from = mark.start - start + shift;
+    const to = mark.end - start + shift;
+    if (from >= shift && to <= offsets.length) {
+      result.push({ start: offsets[from], end: offsets[to - 1] + 1, kind: mark.kind });
+    }
+  }
+  return result;
+}
+
 const INLINE_TAG_RE = /^(?:BR|SPAN|STRONG|B|I|EM|U|FONT|SMALL|BIG)$/;
 
 /**
@@ -484,10 +585,14 @@ export async function parseArticle(
   const roleSet = new Set(knownRoles);
 
   const rawCandidates: RawPara[] = [];
+  const sourceElements: HTMLElement[] = [];
   for (const child of article.childNodes) {
     if (!(child instanceof HTMLElement)) continue;
     const para = classify(child, roleSet);
-    if (para) rawCandidates.push(para);
+    if (para) {
+      rawCandidates.push(para);
+      sourceElements.push(child);
+    }
   }
   const raws = markCastSections(mergeRoleVariants(demoteMetaLabels(resolvePlainRoleCandidates(rawCandidates))));
 
@@ -498,7 +603,16 @@ export async function parseArticle(
     while (seen.has(id)) id = `${id}-x`;
     seen.add(id);
     const { dataId: _dataId, ...rest } = raw;
-    return { id, index, ...rest };
+    const cues = inlineCues(sourceElements[index], raw);
+    // 旧式干音会直接在台词里写动作。只补常用的明确提示，保留注音及普通括注。
+    if (raw.type === "dialogue") {
+      for (const match of raw.text.matchAll(/[（(](?:气音|抽烟|打量|电话音|混响|轻笑|笑|苦笑|冷笑|点头|摇头|低声|叹气|深呼吸|停顿|顿)[）)]/g)) {
+        const start = match.index, end = start + match[0].length;
+        if (!cues.some(cue => start < cue.end && end > cue.start)) cues.push({ start, end, kind: "direction" });
+      }
+      cues.sort((a, b) => a.start - b.start);
+    }
+    return { id, index, ...rest, ...(cues.length ? { inlineCues: cues } : {}) };
   });
 
   // 角色表:按首次出现顺序分配 colorIndex
@@ -538,6 +652,10 @@ export async function parseArticle(
         .slice(0, playableCount)
         .map((r) => r.name),
     );
+    // 双普等描述的是演员人数，同一演员可以分饰多个有正式角色名的角色。
+    for (const r of roles) {
+      if (r.roleId || roleSet.has(r.name)) playable.add(r.name);
+    }
     for (const r of roles) {
       if (!playable.has(r.name)) r.voiceEffect = true;
     }
@@ -551,18 +669,7 @@ export async function parseArticle(
     if ((voiceCount.get(r.name) ?? 0) === r.lineCount) r.voiceEffect = true;
   }
 
-  const contentHash = await sha256Hex(
-    JSON.stringify(
-      paragraphs.map((p) => [
-        p.id,
-        p.type,
-        p.role ?? "",
-        p.text,
-        ...(p.voiceEffect ? ["ve"] : []),
-        ...(p.cue ? [`cue:${p.cue}`] : []),
-      ]),
-    ),
-  );
+  const contentHash = await paragraphContentHash(paragraphs);
 
   // 截断启发式:无登录样本下的保守判断 —— 公开抓取且正文很短时提示可能不完整。
   // UI 只显示提示徽章并引导书签导入,不做硬性判定。

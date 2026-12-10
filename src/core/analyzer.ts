@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { AppConfig } from "../config.ts";
 import type { AnalysisDoc, ScriptDoc } from "../types.ts";
 import { createLlmClient } from "./llm.ts";
-import { llmReasoningFingerprint, reasoningOutputBudget } from "./llm-compat.ts";
+import { llmReasoningFingerprint, promptCacheKey, reasoningOutputBudget } from "./llm-compat.ts";
 import type { LlmClient, LlmRequest, LlmResult, LlmUsage } from "./llm-types.ts";
 import { isRetryableLlmReadError, throwIfAborted } from "./llm-stream.ts";
 import {
@@ -15,7 +15,6 @@ import {
   buildAnalysisInstruction,
 } from "./prompt.ts";
 import { parseJsonObject } from "./json-repair.ts";
-import { AiEvidenceError, AiReviewOut, assessAiTraces } from "./ai-assessment.ts";
 
 export const AnalysisOut = z.object({
   overview: z.string().trim().min(1),
@@ -24,15 +23,12 @@ export const AnalysisOut = z.object({
     profile: z.string().trim().min(1),
   })).max(12),
   performanceTips: z.array(z.string().trim().min(1)).min(1).max(3),
-  overallScore: z.number().int().min(0).max(100),
-  scoreComment: z.string().trim().min(1),
-  aiAssessment: AiReviewOut,
 });
 
 export type AnalysisOutput = z.infer<typeof AnalysisOut>;
 
-/** 7 = 限定反证与分档，短词对比候选须给出有引用的可听性核查。 */
-export const ANALYSIS_PIPELINE_VERSION = 7;
+/** 8 = 只出简介、人物小传、演绎建议;综合评分与 AI 痕迹审查已去掉。 */
+export const ANALYSIS_PIPELINE_VERSION = 8;
 
 export function analysisConfigFingerprint(config: AppConfig): string {
   const baseUrl = config.provider === "openai" ? config.openaiCompatBaseUrl : config.anthropicBaseUrl;
@@ -81,23 +77,22 @@ export async function analyzeScript(
     jsonNote: ANALYSIS_JSON_NOTE,
     schema: ANALYSIS_JSON_SCHEMA,
     context: buildAnalysisContext(doc),
+    cacheKey: promptCacheKey("ana", doc.contentHash),
     instruction: buildAnalysisInstruction(doc),
-    // 思考型兼容模型把 reasoning 也计入此上限；长本 12k 可能在 JSON 前耗尽。
-    // high 及以下保持原 24k;xhigh/max 按思考强度追加余量(只加不减)。
+    // 思考型兼容模型把 reasoning 也计入此上限;这只是上限,正文短了不会多花,留足余量给思考。
+    // high 及以下保持 24k;xhigh/max 按思考强度追加余量(只加不减)。
     maxOutputTokens: Math.max(24_000, reasoningOutputBudget(16_000, config.openaiReasoningEffort)),
     signal,
   };
   const usage: LlmUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
   let parsed: AnalysisOutput | undefined;
-  let assessment: ReturnType<typeof assessAiTraces> | undefined;
-  let repairNote = "";
   let outputError = new Error("分析输出格式不合规,请重试");
   // 正常仍是一次完整分析；暂时断流或无效输出最多补一次，不放宽 schema 或伪造缺失字段。
   for (let attempt = 0; attempt < 2; attempt++) {
     throwIfAborted(signal);
     let result: LlmResult;
     try {
-      result = await client.complete(repairNote ? { ...request, instruction: request.instruction + repairNote } : request);
+      result = await client.complete(request);
     } catch (error) {
       throwIfAborted(signal);
       if (attempt === 0 && isRetryableLlmReadError(error)) continue;
@@ -112,21 +107,14 @@ export async function analyzeScript(
       outputError = new Error("分析输出被截断,请重试");
     } else {
       try {
-        const candidate = parseAnalysisOutput(result.text);
-        assessment = assessAiTraces(doc, candidate.aiAssessment);
-        parsed = candidate;
+        parsed = parseAnalysisOutput(result.text);
         break;
       } catch (error) {
         // 只记录字段位置和校验类型，不把完整剧本或模型原文写入日志。
-        const reason = error instanceof AiEvidenceError ? error.message : error instanceof z.ZodError
+        const reason = error instanceof z.ZodError
           ? error.issues.map((issue) => `${issue.path.join(".") || "root"}:${issue.code}`).join(", ")
           : "invalid_json";
         outputError = new Error(`分析输出格式不合规,请重试(${reason})`);
-        if (error instanceof AiEvidenceError) {
-          repairNote = error.message.endsWith(":missing_review")
-            ? "\n上一版漏掉可听性预检候选,请对指令所列每个#编号在audio_medium_mismatch的evidence或counterEvidence中引用原文并说明实际听觉判断;候选不等于缺陷,能听清就给具体反证。"
-            : "\n上一版原文证据校验未通过,请重新核对每条refs的编号和连续原文,不得改写或拼接。缺少可核对依据时删除该观察,不编造引用。";
-        }
       }
     }
     console.warn("[analysis] invalid output", {
@@ -134,7 +122,7 @@ export async function analyzeScript(
       textLength: result.text?.length ?? 0, reason: outputError.message,
     });
   }
-  if (!parsed || !assessment) throw outputError;
+  if (!parsed) throw outputError;
 
   return {
     scriptId: doc.id,
@@ -148,8 +136,5 @@ export async function analyzeScript(
     overview: clamp(parsed.overview, 420),
     characters: normalizeCharacters(doc, parsed.characters),
     performanceTips: parsed.performanceTips.map((tip) => clamp(tip, 180)).filter(Boolean).slice(0, 3),
-    overallScore: parsed.overallScore,
-    scoreComment: clamp(parsed.scoreComment, 220),
-    ...assessment,
   };
 }

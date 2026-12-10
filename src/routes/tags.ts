@@ -98,12 +98,13 @@ export function adminTagRoutes(deps: AppDeps): Hono<AppEnv> {
     app.post(`/tag-suggestions/:scriptId/:sugId/${decision}`, async (c) => {
       const scriptId = c.req.param("scriptId");
       const doc = await loadScript(store, scriptId);
-      if (!doc) return c.json({ error: "剧本已删除", code: "script_deleted" }, 404);
+      // 剧本已删时无法采纳，但允许驳回/忽略以清理遗留待审建议
+      if (!doc && decision === "accept") return c.json({ error: "剧本已删除", code: "script_deleted" }, 404);
       const force = c.req.query("force") === "1";
       try {
         const result = await reviewSuggestion(store, scriptId, c.req.param("sugId"), decision, c.get("identity").name, force);
         if (!result) return c.json({ error: "建议不存在" }, 404);
-        if (decision === "accept") void recordAction(store, c, "edit-tags", `${doc.title}(${scriptId})·采纳标签建议`);
+        if (decision === "accept" && doc) void recordAction(store, c, "edit-tags", `${doc.title}(${scriptId})·采纳标签建议`);
         return c.json({ ok: true, status: result.suggestion.status, tags: result.tags });
       } catch (error) {
         if (error instanceof TagsChangedError) {
