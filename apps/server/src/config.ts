@@ -19,6 +19,7 @@ export interface AppConfig {
   openaiCompatApiKey: string;
   /** OpenAI 兼容调用格式:Chat Completions / Responses / Gemini API */
   openaiCompatFormat: OpenAICompatFormat;
+  codexUltrafast?: boolean;
   model: string;
   /** 共享口令;空字符串 = 关闭共享口令登录 */
   accessToken: string;

@@ -31,6 +31,7 @@ export interface LlmPreset {
   name: string;
   providerId: string;
   model: string;
+  codexUltrafast?: boolean;
 }
 
 export interface ResolvedLlmPreset extends LlmPreset {
@@ -239,6 +240,10 @@ function sanitizeProvider(raw: Partial<LlmProviderConfig>): LlmProviderConfig | 
   };
 }
 
+export function canUseCodexUltrafast(provider: Pick<LlmProviderConfig, "provider" | "openaiFormat"> | undefined, model: string): boolean {
+  return provider?.provider === "openai" && provider.openaiFormat !== "gemini" && /(?:^|[/:_-])(?:gpt|codex)(?:$|[/:_.-])/i.test(model);
+}
+
 function sanitizePreset(raw: Partial<LlmPreset>): LlmPreset | null {
   const id = String(raw.id ?? "").trim();
   const providerId = String(raw.providerId ?? "").trim();
@@ -249,6 +254,7 @@ function sanitizePreset(raw: Partial<LlmPreset>): LlmPreset | null {
     name: String(raw.name ?? "").trim() || model,
     providerId,
     model,
+    codexUltrafast: raw.codexUltrafast === true,
   };
 }
 
@@ -473,6 +479,7 @@ export function resolveTtsConfig(base: AppConfig, s: AdminSettings): AppConfig {
 /** 把一个模型条目映射到 AppConfig(provider/model/baseUrl/key) */
 export function presetToConfig(base: AppConfig, p: ResolvedLlmPreset): AppConfig {
   const merged: AppConfig = { ...base, provider: p.provider, model: p.model };
+  merged.codexUltrafast = p.codexUltrafast === true && canUseCodexUltrafast(p, p.model);
   if (p.provider === "openai") {
     merged.openaiCompatBaseUrl = normalizeOpenAICompatBaseUrl(p.baseUrl, p.openaiFormat);
     merged.openaiCompatApiKey = p.apiKey;

@@ -2,6 +2,7 @@ import type { AppConfig } from "../config.ts";
 import {
   isResponsesFormatCompatibilityError,
   openAIResponsesOptions,
+  reportedServiceTier,
   reasoningEffortRejectionKey,
   startWithPromptCacheKeyFallback,
   startWithReasoningEffortFallback,
@@ -39,7 +40,7 @@ function buildOpenAIResponsesBody(
 ): Record<string, unknown> {
   const body: Record<string, unknown> = {
     model: config.model,
-    ...openAIResponsesOptions(config.openaiCompatBaseUrl, sendEffort ? config.openaiReasoningEffort : null),
+    ...openAIResponsesOptions(config.openaiCompatBaseUrl, sendEffort ? config.openaiReasoningEffort : null, config.codexUltrafast),
     ...(sendCacheKey && req.cacheKey ? { prompt_cache_key: req.cacheKey } : {}),
     max_output_tokens: req.maxOutputTokens ?? 16_000,
     store: false,
@@ -239,9 +240,10 @@ async function readOpenAIResponsesStream(
   if (!terminalType) throw new LlmStreamInterruptedError("大模型 Responses 流意外中断:未收到终态事件");
   if (terminalType === "response.failed") throw new Error("大模型 Responses 请求失败");
   const status = openAIResponsesStatus(finalResponse);
+  const serviceTier = reportedServiceTier((finalResponse as { service_tier?: unknown } | null)?.service_tier);
   if (terminalType === "response.completed") {
     if (status && status !== "completed") throw new Error(`大模型 Responses 终态不一致:${status}`);
-    return { text: fullText, truncated: false, usage };
+    return { text: fullText, truncated: false, usage, serviceTier };
   }
   if (status && status !== "incomplete") throw new Error(`大模型 Responses 终态不一致:${status}`);
   const incompleteReason = openAIResponsesIncompleteReason(finalResponse);
@@ -249,5 +251,5 @@ async function readOpenAIResponsesStream(
     throw new Error(`大模型 Responses 非正常不完整:${incompleteReason || "unknown"}`);
   }
   const truncated = true;
-  return { text: truncated ? null : fullText, truncated, usage };
+  return { text: truncated ? null : fullText, truncated, usage, serviceTier };
 }

@@ -10,6 +10,7 @@ import type { KVStore } from "../storage/types.ts";
 import type { ProbeInput } from "./llm-probe.ts";
 import {
   applyGlobalSettings,
+  canUseCodexUltrafast,
   getSettings,
   LLM_TASKS,
   presetToConfig,
@@ -64,6 +65,7 @@ export async function getAdminSettingsView(store: KVStore, config: AppConfig) {
         name: preset.name,
         providerId: preset.providerId,
         model: preset.model,
+        codexUltrafast: preset.codexUltrafast === true && canUseCodexUltrafast(provider, preset.model),
         providerName: provider?.name ?? "供应商已删除",
         provider: provider?.provider ?? null,
         openaiFormat: provider?.openaiFormat ?? "chat",
@@ -428,12 +430,21 @@ export async function upsertAdminPreset(store: KVStore, input: Record<string, un
   if (!providerId) throw new AdminSettingsInputError("请选择供应商");
   if (!model) throw new AdminSettingsInputError("请填写模型 ID");
   await updateSettings(store, (settings) => {
-    if (!settings.providers.some((provider) => provider.id === providerId)) {
+    const provider = settings.providers.find((item) => item.id === providerId);
+    if (!provider) {
       throw new AdminSettingsInputError("供应商不存在或已删除");
     }
-    const preset: LlmPreset = { id, name, providerId, model };
     const presets = [...settings.presets];
     const index = presets.findIndex((item) => item.id === id);
+    const eligible = canUseCodexUltrafast(provider, model);
+    if ("codexUltrafast" in input && typeof input.codexUltrafast !== "boolean") {
+      throw new AdminSettingsInputError("Ultrafast 开关须为布尔值");
+    }
+    if (input.codexUltrafast === true && !eligible) {
+      throw new AdminSettingsInputError("Ultrafast 适用于使用 Chat 或 Responses 协议的 GPT / Codex 模型");
+    }
+    const codexUltrafast = eligible && (input.codexUltrafast ?? presets[index]?.codexUltrafast) === true;
+    const preset: LlmPreset = { id, name, providerId, model, codexUltrafast };
     if (index >= 0) presets[index] = preset;
     else presets.push(preset);
     return { presets };

@@ -713,6 +713,12 @@ async function mountWorkbench(root, me, signal, warning) {
 
     const tags = document.createElement("div");
     tags.className = "vmodel-tags";
+    if (m.codexUltrafast) {
+      const tier = document.createElement("span");
+      tier.className = "vmodel-id";
+      tier.textContent = "Ultrafast";
+      tags.append(tier);
+    }
     if (m.id === s.defaultPreset) {
       const star = document.createElement("span");
       star.className = "default-star";
@@ -791,6 +797,19 @@ async function mountWorkbench(root, me, signal, warning) {
     nameInput.setAttribute("aria-label", `${provider.name}的模型显示名称`);
     fields.append(idInput, nameInput);
 
+    const tierField = document.createElement("div");
+    const tierLabel = document.createElement("label");
+    tierLabel.className = "switch-line";
+    const ultrafast = document.createElement("input");
+    ultrafast.type = "checkbox";
+    tierLabel.append(ultrafast, "请求 Ultrafast 超高速档（按中转定价）");
+    tierField.append(tierLabel);
+    function updateTierVisibility() {
+      tierField.hidden = provider.provider !== "openai" || provider.openaiFormat === "gemini" ||
+        !/(?:^|[/:_-])(?:gpt|codex)(?:$|[/:_.-])/i.test(idInput.value.trim());
+    }
+    idInput.addEventListener("input", updateTierVisibility);
+
     const actions = document.createElement("div");
     actions.className = "vmodel-form-actions";
     const btnSave = document.createElement("button");
@@ -863,7 +882,7 @@ async function mountWorkbench(root, me, signal, warning) {
       try {
         await mutate("/api/admin/presets", {
           method: "POST",
-          body: { id: editingId || undefined, providerId: provider.id, model, name },
+          body: { id: editingId || undefined, providerId: provider.id, model, name, codexUltrafast: !tierField.hidden && ultrafast.checked },
         });
         showStatus("模型已保存");
         refreshPanel("settings", { includeGlobal: false });
@@ -890,7 +909,7 @@ async function mountWorkbench(root, me, signal, warning) {
       }
     });
 
-    el.append(heading, fields, actions);
+    el.append(heading, fields, tierField, actions);
 
     function open(preset, trigger = null) {
       editingId = preset?.id ?? "";
@@ -898,6 +917,8 @@ async function mountWorkbench(root, me, signal, warning) {
       openTrigger = trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
       btnDelete.hidden = !preset;
       idInput.value = preset?.model ?? "";
+      ultrafast.checked = preset?.codexUltrafast === true;
+      updateTierVisibility();
       nameInput.value = preset && preset.name !== preset.model ? preset.name : "";
       heading.textContent = preset ? `编辑模型 · ${provider.name}` : `给「${provider.name}」添加模型`;
       status.textContent = "";

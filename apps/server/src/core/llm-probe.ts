@@ -203,9 +203,12 @@ export async function probeModel(config: AppConfig, options: ModelProbeOptions =
       totalMs === undefined
         ? ""
         : `;首字 ${formatMs(firstDeltaMs)},总耗时 ${formatMs(totalMs)}`;
+    const tier = config.codexUltrafast
+      ? `；已请求 ultrafast，${result.serviceTier ? `中转返回 ${result.serviceTier}` : "中转未报告服务档位"}`
+      : "";
     return result.truncated
-      ? { ok: true, message: `模型可用(输出被截断,但连接正常${timing})`, firstDeltaMs, totalMs }
-      : { ok: true, message: `模型可用,连接正常${timing}`, firstDeltaMs, totalMs };
+      ? { ok: true, message: `模型可用(输出被截断,但连接正常${timing}${tier})`, firstDeltaMs, totalMs }
+      : { ok: true, message: `模型可用,连接正常${timing}${tier}`, firstDeltaMs, totalMs };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     return { ok: false, message: msg.slice(0, 240) };

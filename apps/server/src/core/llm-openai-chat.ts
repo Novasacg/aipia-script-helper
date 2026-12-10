@@ -4,6 +4,7 @@ import {
   isMimoModel,
   isOpenAIChatFormatCompatibilityError,
   openAIProviderOptions,
+  reportedServiceTier,
   openAIReasoningOptions,
   openAIResponseFormatOptions,
   reasoningEffortRejectionKey,
@@ -45,7 +46,7 @@ function buildOpenAIChatBody(
 ): Record<string, unknown> {
   return {
     model: config.model,
-    ...openAIProviderOptions(config.openaiCompatBaseUrl, sendEffort ? config.openaiReasoningEffort : null),
+    ...openAIProviderOptions(config.openaiCompatBaseUrl, sendEffort ? config.openaiReasoningEffort : null, config.codexUltrafast),
     ...openAIReasoningOptions(config.model),
     ...(sendCacheKey && req.cacheKey ? { prompt_cache_key: req.cacheKey } : {}),
     max_tokens: req.maxOutputTokens ?? 16_000,
@@ -92,6 +93,7 @@ function consumeOpenAIChatSsePayload(
     fullText: string;
     reasoningText: string;
     finishReason: string;
+    serviceTier?: string;
     usage: LlmUsage;
   },
   onDelta?: (text: string) => void,
@@ -105,6 +107,7 @@ function consumeOpenAIChatSsePayload(
     throw new Error("大模型 Chat 返回了损坏的流式帧");
   }
   if (json?.error) throw new Error("大模型 Chat 返回错误");
+  state.serviceTier = reportedServiceTier(json.service_tier) ?? state.serviceTier;
   const choice = json.choices?.[0];
   const delta = choice?.delta?.content;
   if (typeof delta === "string" && delta) {
@@ -145,6 +148,7 @@ async function readOpenAIChatStream(
     fullText: "",
     reasoningText: "",
     finishReason: "",
+    serviceTier: undefined as string | undefined,
     usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 } satisfies LlmUsage,
   };
 
@@ -163,5 +167,6 @@ async function readOpenAIChatStream(
     text: truncated ? null : selectOpenAIChatOutput(state.fullText, state.reasoningText),
     truncated,
     usage: state.usage,
+    serviceTier: state.serviceTier,
   };
 }

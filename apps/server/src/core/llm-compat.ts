@@ -51,14 +51,24 @@ export function openAIResponseFormatOptions(model: string): Record<string, unkno
   return { response_format: { type: "json_object" } };
 }
 
+export function reportedServiceTier(value: unknown): string | undefined {
+  return typeof value === "string" && /^[a-z][a-z0-9_-]{0,31}$/i.test(value) ? value : undefined;
+}
+
+function serviceTierOptions(baseUrl: string, codexUltrafast: boolean): Record<string, string> {
+  if (codexUltrafast) return { service_tier: "ultrafast" };
+  return baseUrlHost(baseUrl) === "sub2api.piaxi.fun" ? { service_tier: "fast" } : {};
+}
+
 export function openAIProviderOptions(
   baseUrl: string,
   reasoningEffort: OpenAIReasoningEffort | null = "high",
+  codexUltrafast = false,
 ): Record<string, unknown> {
   // 按接口协议原样传递；是否支持由模型/供应商决定，不猜型号或静默降档。
   // null = 该供应商已明确拒绝 effort 参数，本次不发送(见 startWithReasoningEffortFallback)。
   return {
-    ...(baseUrlHost(baseUrl) === "sub2api.piaxi.fun" ? { service_tier: "fast" } : {}),
+    ...serviceTierOptions(baseUrl, codexUltrafast),
     ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
   };
 }
@@ -66,9 +76,10 @@ export function openAIProviderOptions(
 export function openAIResponsesOptions(
   baseUrl: string,
   reasoningEffort: OpenAIReasoningEffort | null = "high",
+  codexUltrafast = false,
 ): Record<string, unknown> {
   return {
-    ...(baseUrlHost(baseUrl) === "sub2api.piaxi.fun" ? { service_tier: "fast" } : {}),
+    ...serviceTierOptions(baseUrl, codexUltrafast),
     ...(reasoningEffort ? { reasoning: { effort: reasoningEffort } } : {}),
   };
 }

@@ -18,6 +18,8 @@ export interface LlmResult {
   truncated: boolean;
   usage: LlmUsage;
   timing?: LlmTiming;
+  /** 上游响应声明的服务档位。 */
+  serviceTier?: string;
 }
 
 export interface LlmContextCacheRequest {
