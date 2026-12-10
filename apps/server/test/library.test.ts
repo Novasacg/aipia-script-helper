@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test, type TestContext } from "node:test";
+import { test, type TestContext } from "vite-plus/test";
 import {
   addToLibrary,
   copyAllScriptsToAllUsers,
@@ -18,7 +18,7 @@ const ids = (xs: { id: string }[]) => xs.map((x) => x.id).sort();
 
 async function libraryFixture(t: TestContext, scriptIds: string[]) {
   const dir = await mkdtemp(join(tmpdir(), "pia-lib-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.onTestFinished(() => rm(dir, { recursive: true, force: true }));
   const store = new FsStore(dir);
   for (const name of ["alice", "bob"]) {
     const user = await createUser(store, { name, password: "test-only", dailyLimit: null, isAdmin: false });

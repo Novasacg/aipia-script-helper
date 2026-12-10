@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test } from "vite-plus/test";
 import { loadConfig } from "../src/config.ts";
 import { modelsEndpoint } from "../src/core/llm-probe.ts";
 import { openAIProviderOptions, openAIResponsesOptions, openAIUsesResponsesApi } from "../src/core/llm-compat.ts";

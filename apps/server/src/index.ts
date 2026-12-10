@@ -20,7 +20,7 @@ const config = loadConfig(process.env);
 // 字体 CDN:分片先从 CDN 取、失败回落本机 /fonts/;CSP font-src 同步放行它(见 http/font-assets.ts)
 const fontCdn = parseFontAssetBase(process.env.FONT_ASSET_BASE);
 if (process.env.FONT_ASSET_BASE?.trim() && !fontCdn) console.warn("⚠ FONT_ASSET_BASE 不是合法的 https 地址,字体继续走本机 /fonts/");
-const notoSerifScCss = readFileSync(new URL("../public/css/fonts-noto-serif-sc.css", import.meta.url), "utf8");
+const notoSerifScCss = readFileSync("public/css/fonts-noto-serif-sc.css", "utf8");
 const fontAssetsCss = fontCdn ? rewriteFontCss(notoSerifScCss, fontCdn.base) : notoSerifScCss;
 const fontAssetsEtag = `W/"${(await sha256Hex(fontAssetsCss)).slice(0, 16)}"`;
 const csp = buildCsp({ fontOrigins: fontCdn ? [fontCdn.origin] : [] });
@@ -57,7 +57,7 @@ const app = createApp({
 // 静态资源放在 API 路由之后注册,/api/* 不会落到这里。
 // HTML 永远 no-store(防旧页面);字体文件名/字体 CSS 带版本或内容稳定,允许长期缓存。
 // 其他 js/css 暂保留短缓存 5 分钟,避免忘记 bump ?v 时旧前端卡太久。
-// CSP 定义见 http/csp.ts(内联脚本 hash 由 test/csp.test.ts 按页面内容校验)。
+// 内联脚本的 CSP 哈希在 http/csp.ts 中维护。
 app.use("*", async (c, next) => {
   await next();
   const path = c.req.path;

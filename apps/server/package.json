@@ -1,0 +1,34 @@
+{
+  "name": "@aipia-script-helper/server",
+  "version": "0.1.0",
+  "private": true,
+  "files": [
+    "src",
+    "dist"
+  ],
+  "type": "module",
+  "imports": {
+    "#src/*": "./src/*"
+  },
+  "scripts": {
+    "dev": "cd ../.. && node --watch --env-file-if-exists=.env apps/server/src/index.ts",
+    "build": "vp pack",
+    "start": "cd ../.. && node --env-file-if-exists=.env apps/server/dist/index.mjs"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "0.104.1",
+    "@breezystack/lamejs": "1.2.7",
+    "@hono/node-server": "catalog:",
+    "hono": "catalog:",
+    "mammoth": "1.13.0",
+    "node-html-parser": "7.1.0",
+    "pdf-parse": "2.4.5",
+    "zod": "catalog:"
+  },
+  "devDependencies": {
+    "@aipia-script-helper/config": "workspace:*",
+    "@types/node": "catalog:",
+    "typescript": "catalog:",
+    "vite-plus": "catalog:"
+  }
+}

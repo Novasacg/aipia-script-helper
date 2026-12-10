@@ -1,102 +1,62 @@
 #!/usr/bin/env bash
-# 部署到生产(piaxi.fun):备份 → tar 上传 src/public(可选依赖文件) → 重启 → 冒烟检查，失败自动回滚。
-#
-# 用法:scripts/deploy.sh [--with-deps] [--smoke-script <本号>] [--dry-run]
-#
-# 凭据(不写进仓库):
-#   PIA_SSH_HOST 指定目标服务器，PIA_SSH_PORT 默认 22，PIA_SSH_USER 默认 root。
-#   可以通过环境变量或本机 .env.deploy 配置，支持 SSH 密钥或 PIA_SSH_PASS。
-# 冒烟检查:health、首页/后台 CSP、HTTPS 首页、未登录 /api/me 返回 401,并用新代码只读加载一部剧本。
-# 绝不触碰 /opt/pia/.data(只读)。
+# 用法：scripts/deploy.sh [--with-deps] [--smoke-script 本号] [--dry-run]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-WITH_DEPS=0; SMOKE_ID=""; DRY=0
-while [[ $# -gt 0 ]]; do
+smoke_id=""
+dry=0
+while (($#)); do
   case "$1" in
-    --with-deps) WITH_DEPS=1 ;;
-    --smoke-script) SMOKE_ID="$2"; shift ;;
-    --dry-run) DRY=1 ;;
-    *) echo "未知参数:$1" >&2; exit 2 ;;
+    --with-deps) : ;; # 每次均在暂存目录安装冻结依赖
+    --smoke-script)
+      [[ ${2:-} =~ ^[a-zA-Z0-9_-]+$ ]] || { echo "请提供有效的本号" >&2; exit 2; }
+      smoke_id=$2; shift ;;
+    --dry-run) dry=1 ;;
+    *) echo "未知参数 $1" >&2; exit 2 ;;
   esac
   shift
 done
 
-if [[ -f .env.deploy ]]; then
-  source ./.env.deploy
+pnpm run typecheck
+pnpm test
+if [[ $dry == 0 && -n "$(git status --porcelain)" ]]; then
+  echo "工作区有未提交改动，请先确认待发布版本" >&2; exit 1
 fi
-HOST="${PIA_SSH_HOST:?请设置 PIA_SSH_HOST}"
-PORT="${PIA_SSH_PORT:-22}"
-USER_="${PIA_SSH_USER:-root}"
-SSH=(ssh -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -p "$PORT" "$USER_@$HOST")
+
+pnpm run build
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+revision=$(git rev-parse HEAD)
+printf '%s\n' "$revision" > "$stage/RELEASE"
+archive="$stage/server.tgz"
+# 只发布工作区的项目文件和本次构建。数据、密钥及本机原生依赖留在各自环境。
+COPYFILE_DISABLE=1 tar czf "$archive" --exclude=node_modules --exclude='.DS_Store' --exclude='._*' \
+  --exclude='*.bak*' --exclude='*.log' --exclude='.env' --exclude='.env.local' \
+  apps/server/{package.json,tsconfig.json,vite.config.ts,src,dist,test} packages/config \
+  public scripts/{deploy.sh,deploy-activate.sh,eval-ai-prob.ts} test/ui \
+  package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.json vite.config.ts playwright.config.ts \
+  vibestart.jsonc README.md AGENTS.md .gitignore .env.example -C "$stage" RELEASE
+tar tzf "$archive" > "$stage/files"
+for file in apps/server/dist/index.mjs apps/server/src/cli/backfill-tags.ts public/index.html pnpm-lock.yaml RELEASE; do
+  grep -Fxq "$file" "$stage/files" || { echo "发布包缺少 $file" >&2; exit 1; }
+done
+if grep -Ev '^\.env\.example$' "$stage/files" | grep -E '(^|/)(node_modules|package-lock\.json|server-node\.ts|\.data|\.env(\..*)?)($|/)' >&2; then
+  echo "发布包含有非运行文件" >&2; exit 1
+fi
+if [[ $dry == 1 ]]; then
+  echo "本地预演通过，发布包共 $(wc -l < "$stage/files") 个条目"
+  exit 0
+fi
+
+[[ ! -f .env.deploy ]] || source ./.env.deploy
+ssh_flags=(-o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -p "${PIA_SSH_PORT:-22}" "${PIA_SSH_USER:-root}@${PIA_SSH_HOST:?请设置 PIA_SSH_HOST}")
+ssh_cmd=(ssh)
 if [[ -n "${PIA_SSH_PASS:-}" ]]; then
-  command -v sshpass >/dev/null || { echo "需要 sshpass(brew install sshpass)或配置 SSH 密钥" >&2; exit 2; }
-  export SSHPASS="$PIA_SSH_PASS"; SSH=(sshpass -e "${SSH[@]}")
+  export SSHPASS="$PIA_SSH_PASS"
+  ssh_cmd=(sshpass -e ssh)
 fi
-remote() { "${SSH[@]}" "$@"; }
-
-TS="$(date +%Y%m%d-%H%M%S)"
-BACKUP="/opt/pia/backup-$TS"
-FILES=(src public)
-[[ $WITH_DEPS == 1 ]] && FILES+=(package.json package-lock.json)
-
-echo "== 本地检查"
-npm run typecheck >/dev/null
-npm test >/dev/null 2>&1 || { echo "单测失败，中止部署" >&2; exit 1; }
-[[ -z "$(git status --porcelain -- src public package.json package-lock.json)" ]] || { echo "src/public 有未提交改动，中止" >&2; exit 1; }
-echo "提交 $(git rev-parse --short HEAD)"
-[[ $DRY == 1 ]] && { echo "(dry-run)将备份到 $BACKUP 并上传:${FILES[*]}"; exit 0; }
-
-echo "== 备份 → $BACKUP"
-remote "set -e; mkdir -p '$BACKUP'; cd /opt/pia; cp -a src public package.json package-lock.json '$BACKUP'/"
-
-echo "== 上传"
-COPYFILE_DISABLE=1 tar czf - --no-mac-metadata --no-xattrs --exclude='._*' --exclude='.DS_Store' --exclude='*.bak' "${FILES[@]}" \
-  | remote "set -e; cd /opt/pia; mkdir -p .deploy-$TS; tar xzf - -C .deploy-$TS; \
-      find .deploy-$TS -name '._*' -delete; \
-      rm -rf src public; mv .deploy-$TS/src src; mv .deploy-$TS/public public; \
-      if [ -f .deploy-$TS/package.json ]; then cp .deploy-$TS/package.json .deploy-$TS/package-lock.json .; fi; \
-      rm -rf .deploy-$TS; chown -R ubuntu:ubuntu src public package.json package-lock.json"
-if [[ $WITH_DEPS == 1 ]]; then
-  remote "cd /opt/pia && sudo -u ubuntu npm ci --omit=dev --no-audit --no-fund >/dev/null"
-fi
-
-echo "== 重启并冒烟检查"
-smoke() {
-  remote "SID='$SMOKE_ID' bash -s" <<'SMOKE_EOF'
-set -e
-cd /opt/pia
-systemctl restart pia
-P=$(sed -n 's/^PORT=//p' .env); P=${P:-4173}
-for i in $(seq 1 30); do curl -sf -o /dev/null "http://127.0.0.1:$P/api/health" && break; sleep 1; done
-fail() { echo "冒烟失败:$1"; exit 1; }
-curl -sf -o /dev/null "http://127.0.0.1:$P/api/health" || fail health
-curl -sfI "http://127.0.0.1:$P/" | grep -qi '^content-security-policy:' || fail "首页/CSP"
-curl -sfI "http://127.0.0.1:$P/admin.html" | grep -qi '^content-security-policy:' || fail "admin CSP"
-# 未登录访问 /api/me 应返回 401 JSON(路由与鉴权中间件正常)
-curl -s "http://127.0.0.1:$P/api/me" | grep -q '"error"' || fail "/api/me 未返回 JSON"
-code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$P/api/me"); [ "$code" = 401 ] || fail "/api/me 未登录应 401,实际 $code"
-code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$P/js/main.js"); [ "$code" = 200 ] || fail "main.js $code"
-# 打开剧本：服务器上没有可用于冒烟的登录令牌，用新代码以只读存储加载一部剧本(写入即报错)
-[ -n "$SID" ] || SID=$(ls .data/script | grep -v '^\._' | head -1 | sed 's/\.json$//')
-sudo -u ubuntu SID="$SID" node --input-type=module -e '
-const { FsStore } = await import("/opt/pia/src/storage/fs-store.ts");
-const { loadScript } = await import("/opt/pia/src/core/script-loader.ts");
-const fs = new FsStore("/opt/pia/.data");
-const ro = { get: (k) => fs.get(k), list: (p) => fs.list(p), put: () => { throw new Error("只读冒烟不应写入"); }, delete: () => { throw new Error("只读冒烟不应删除"); } };
-const doc = await loadScript(ro, process.env.SID);
-if (!doc || !doc.paragraphs?.length) { console.error("剧本加载失败"); process.exit(1); }
-console.log("剧本", doc.id, "段落", doc.paragraphs.length);
-' || fail "打开剧本 $SID"
-code=$(curl -s -o /dev/null -w '%{http_code}' --resolve piaxi.fun:443:127.0.0.1 https://piaxi.fun/); [ "$code" = 200 ] || fail "HTTPS 首页 $code"
-systemctl is-active --quiet pia || fail "服务未运行"
-echo "冒烟通过(剧本 $SID)"
-SMOKE_EOF
-}
-if ! smoke; then
-  echo "== 冒烟失败，回滚到 $BACKUP" >&2
-  remote "set -e; cd /opt/pia; rm -rf src public; cp -a '$BACKUP'/src '$BACKUP'/public .; cp '$BACKUP'/package.json '$BACKUP'/package-lock.json .; chown -R ubuntu:ubuntu src public package.json package-lock.json; systemctl restart pia; sleep 3; systemctl is-active pia"
-  remote "journalctl -u pia -n 40 --no-pager" || true
-  exit 1
-fi
-echo "== 完成，备份目录:$BACKUP"
+remote() { "${ssh_cmd[@]}" "${ssh_flags[@]}" "$@"; }
+manager=$(node -p 'require("./package.json").packageManager')
+release=$(date +%Y%m%d-%H%M%S)-$$
+remote "cd /opt/pia && mkdir .deploy-$release && tar xzf - -C .deploy-$release" < "$archive"
+remote "cd /opt/pia && flock -n .deploy.lock bash -s -- $release '$smoke_id' $manager" < scripts/deploy-activate.sh

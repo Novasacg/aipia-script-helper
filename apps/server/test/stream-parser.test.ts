@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test } from "vite-plus/test";
 import { StreamArrayParser } from "../src/core/stream-json.ts";
 
 const collect = () => {

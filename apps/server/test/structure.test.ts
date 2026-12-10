@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test } from "vite-plus/test";
 import { splitChunks } from "../src/core/script-structure.ts";
 
 test("splitChunks:短行密集文本按行数也切分(避免单块段落过多致输出膨胀)", () => {

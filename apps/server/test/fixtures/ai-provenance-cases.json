@@ -1,0 +1,24 @@
+[
+  {
+    "id": "demo-known-ai",
+    "title": "合成校准样例1",
+    "label": "known-ai",
+    "note": "示例数据；运行评估时请使用自己有权使用的本地样本。",
+    "expectedMin": 60
+  },
+  {
+    "id": "demo-known-mixed",
+    "title": "合成校准样例2",
+    "label": "known-mixed",
+    "note": "示例数据；运行评估时请使用自己有权使用的本地样本。",
+    "expectedMin": 41,
+    "expectedMax": 60
+  },
+  {
+    "id": "demo-verified-human",
+    "title": "合成校准样例3",
+    "label": "verified-human",
+    "note": "示例数据；运行评估时请使用自己有权使用的本地样本。",
+    "expectedMax": 40
+  }
+]

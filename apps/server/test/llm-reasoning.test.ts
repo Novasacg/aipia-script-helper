@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test } from "vite-plus/test";
 import { openAIReasoningOptions } from "../src/core/llm-compat.ts";
 
 test("DeepSeek 系列使用模型专属思考开关", () => {

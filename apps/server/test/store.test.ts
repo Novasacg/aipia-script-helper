@@ -2,12 +2,12 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test } from "vite-plus/test";
 import { FsStore } from "../src/storage/fs-store.ts";
 
 test("FsStore:读写删与前缀列举", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "pia-store-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.onTestFinished(() => rm(dir, { recursive: true, force: true }));
   const store = new FsStore(dir);
 
   assert.equal(await store.get("article:1"), null);

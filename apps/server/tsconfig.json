@@ -1,0 +1,18 @@
+{
+  "extends": "@aipia-script-helper/config/typescript/node.json",
+  "include": [
+    "src",
+    "test",
+    "vite.config.ts",
+    "../../scripts/*.ts",
+    "../../test/ui/**/*.ts",
+    "../../playwright.config.ts"
+  ],
+  "compilerOptions": {
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "noUncheckedIndexedAccess": false,
+    "noUnusedLocals": false,
+    "noUnusedParameters": false
+  }
+}

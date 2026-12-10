@@ -8,7 +8,7 @@ import { HttpError } from "./http.js?v=1";
 
 /**
  * 有声剧制作台(只给管理员)。一本剧本一个工程,画布 = 场次框(句子卡片)+ 风格节点 + 成品节点 + 连线。
- * 场次框和句子从剧本自动生成,画布只存摆放位置、用户加的节点和连线(服务端见 src/core/studio.ts)。
+ * 场次框和句子从剧本自动生成,画布只存摆放位置、用户加的节点和连线(服务端见 apps/server/src/core/studio.ts)。
  * 音频一律带登录头取回再用 Blob 地址播放,不新增免登录的音频路由。
  */
 const $ = (id) => document.getElementById(id);

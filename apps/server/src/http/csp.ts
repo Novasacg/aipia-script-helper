@@ -1,10 +1,10 @@
 /**
- * 页面 CSP。script 只允许本源 + 两页内联主题防闪 IIFE(sha256 hash);style 放行 inline(admin.html 有内联样式);
+ * 页面 CSP。script 只允许本源 + 声明了 SHA-256 哈希的内联启动脚本;style 放行 inline(admin.html 有内联样式);
  * font 默认只放行本源;配了字体 CDN(FONT_ASSET_BASE,见 http/font-assets.ts)时由入口传入它的 origin。
  * img 只放行本源、data: 与剧本插图实际用到的图床(2026-10-19 扫描线上 script/article:static.aipiaxi.com 为主,
  * 个别老本引用 img.baidu.com);新增图源时在 IMG_HOSTS 补充。frame-ancestors none 防点击劫持。
  *
- * 改了 index.html / admin.html / studio.html 里的内联脚本必须同步 THEME_IIFE_HASH;test/csp.test.ts 会按页面实际内容校验。
+ * 修改 public/ 页面里的内联主题脚本或首页启动脚本时，同步更新对应的哈希。
  */
 export const IMG_HOSTS = ["https://static.aipiaxi.com", "https://img.baidu.com"];
 export const AIPIAXI_API_ORIGIN = "https://api.aipiaxi.com";

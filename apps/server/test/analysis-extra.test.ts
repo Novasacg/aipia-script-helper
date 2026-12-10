@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test } from "vite-plus/test";
 import { loadConfig } from "../src/config.ts";
 import { analysisConfigFingerprint, buildAnalysisContext } from "../src/core/analyzer.ts";
 import { analysisRoleNames, buildAnalysisInstruction } from "../src/core/prompt.ts";
