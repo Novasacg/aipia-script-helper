@@ -3,6 +3,7 @@ import { modelRateLimiter } from "../http/rate-limit.ts";
 import type { AppDeps, AppEnv } from "../http/context.ts";
 import { activeLlmKey } from "../config.ts";
 import { analyzeScript } from "../core/analyzer.ts";
+import type { AnalysisDraft } from "../core/analysis-preview.ts";
 import {
   analysisCacheIdentity,
   loadAnalysisCacheState,
@@ -22,6 +23,7 @@ import {
 } from "../core/script-review.ts";
 import { configForTask } from "../core/settings.ts";
 import { analysisView, scriptReviewView } from "../http/views.ts";
+import { streamAnalysis, type AnalysisResult } from "../http/analysis-stream.ts";
 import type { AnalysisDoc, ScriptReviewDoc } from "../types.ts";
 
 class AnalysisQuotaError extends Error {
@@ -38,7 +40,7 @@ export function analysisRoutes(deps: AppDeps): Hono<AppEnv> {
   const { store, config } = deps;
   const limiter = modelRateLimiter("analysis");
   const reviewLimiter = modelRateLimiter("review");
-  const inflight = new Map<string, AnalysisFlight<AnalysisDoc>>();
+  const inflight = new Map<string, AnalysisFlight<AnalysisDoc, AnalysisDraft>>();
   const reviewInflight = new Map<string, AnalysisFlight<ScriptReviewDoc>>();
 
   app.get("/:id", async (c) => {
@@ -75,7 +77,7 @@ export function analysisRoutes(deps: AppDeps): Hono<AppEnv> {
       }
     }
 
-    const generate = async (sharedSignal: AbortSignal): Promise<AnalysisDoc> => {
+    const generate = async (sharedSignal: AbortSignal, publish: (draft: AnalysisDraft) => void): Promise<AnalysisDoc> => {
       let quotaDay = "";
       let charged = false;
       if (!identity.isAdmin) {
@@ -94,7 +96,7 @@ export function analysisRoutes(deps: AppDeps): Hono<AppEnv> {
         const result = await persistAnalysisCache(
           store,
           cacheIdentity,
-          await analyzeScript(doc, llmConfig, undefined, sharedSignal),
+          await analyzeScript(doc, llmConfig, undefined, sharedSignal, publish),
         );
         // 审计是 best-effort，且同一共享生成只记录一次；不延长请求关键路径。
         void recordAction(store, c, "analyze", `${doc.title}(${doc.id})`);
@@ -111,28 +113,32 @@ export function analysisRoutes(deps: AppDeps): Hono<AppEnv> {
       }
     };
 
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const result = await runAnalysisSingleFlight(inflight, key, generate, c.req.raw.signal);
-        return c.json(analysisView(result));
-      } catch (error) {
-        if (error instanceof AnalysisQuotaError) {
-          // 并发窗口下若蹭到了其他用户因配额耗尽而失败的共享 flight,由自己重新发起一次
-          if (error.slug !== identity.slug && attempt === 0) continue;
-          return c.json({ error: error.message }, 429);
+    const run = async (signal: AbortSignal, preview?: (draft: AnalysisDraft) => void): Promise<AnalysisResult> => {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const result = await runAnalysisSingleFlight(inflight, key, generate, signal, preview);
+          return { data: analysisView(result) };
+        } catch (error) {
+          if (error instanceof AnalysisQuotaError) {
+            // 并发订阅了其他用户的超额请求时，用自己的额度再发起一次。
+            if (error.slug !== identity.slug && attempt === 0) continue;
+            return { error: error.message, status: 429 };
+          }
+          if (error instanceof ScriptUnavailableError) return { error: error.message, status: 404 };
+          if (signal.aborted) return { error: "分析请求已取消", status: 502 };
+          const eventId = crypto.randomUUID().slice(0, 8);
+          console.error(`[analysis:${eventId}] generation failed`, {
+            scriptId: doc.id, model: llmConfig.model, force, identity: identity.slug,
+          }, error);
+          return { error: `分析失败,请稍后重试(事件 ${eventId})`, status: 502 };
         }
-        if (error instanceof ScriptUnavailableError) return c.json({ error: error.message }, 404);
-        const eventId = crypto.randomUUID().slice(0, 8);
-        console.error(`[analysis:${eventId}] generation failed`, {
-          scriptId: doc.id,
-          model: llmConfig.model,
-          force,
-          identity: identity.slug,
-        }, error);
-        return c.json({ error: `分析失败,请稍后重试(事件 ${eventId})` }, 502);
       }
-    }
-    return c.json({ error: "分析失败,请稍后重试" }, 502);
+      return { error: "分析失败,请稍后重试", status: 502 };
+    };
+
+    if (c.req.header("accept")?.includes("text/event-stream")) return streamAnalysis(c, run);
+    const result = await run(c.req.raw.signal);
+    return "error" in result ? c.json({ error: result.error }, result.status) : c.json(result.data);
   });
 
   // AI 率与剧本评分:独立按需查询,走独立模型任务 `review` 与独立缓存 `an-review:`。

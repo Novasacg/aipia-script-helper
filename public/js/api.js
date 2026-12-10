@@ -97,12 +97,32 @@ export const api = {
   cancelAnnotation: (id) => req(`/api/annotations/${encodeURIComponent(id)}/cancel`, { method: "POST" }),
   // 剧本分析:一次生成简介、人物小传、演绎建议。
   getAnalysis: (id, opts = {}) => req(`/api/analysis/${encodeURIComponent(id)}`, opts),
-  generateAnalysis: (id, force = false, opts = {}) =>
-    req(`/api/analysis/${encodeURIComponent(id)}`, {
-      method: "POST",
-      body: { force },
-      signal: opts.signal,
-    }),
+  async generateAnalysis(id, force = false, { signal, onPreview } = {}) {
+    const path = `/api/analysis/${encodeURIComponent(id)}`;
+    if (!onPreview) return req(path, { method: "POST", body: { force }, signal });
+    const headers = { "content-type": "application/json", accept: "text/event-stream" };
+    const token = getToken();
+    if (token) headers.authorization = `Bearer ${token}`;
+    const res = await fetch(path, { method: "POST", headers, body: JSON.stringify({ force }), signal });
+    if (res.ok && res.headers.get("content-type")?.includes("application/json")) {
+      const cached = await res.json();
+      checkSession(token);
+      return cached;
+    }
+    let result;
+    await pumpSSE(res, (event, data) => {
+      checkSession(token);
+      if (event === "preview") {
+        if (!Array.isArray(data?.parts)) throw new Error("分析连接返回了不完整的数据，请重试");
+        onPreview(data);
+      } else if (event === "error") {
+        throw new HttpError(data?.status || 502, data?.error || "分析生成失败，请重试");
+      } else if (event === "done") result = data;
+    }, path, token, { signal });
+    checkSession(token);
+    if (!result) throw new Error("分析连接中断，请重试");
+    return result;
+  },
   // AI 率与剧本评分:独立按需查询。
   getScriptReview: (id, opts = {}) => req(`/api/analysis/${encodeURIComponent(id)}/review`, opts),
   generateScriptReview: (id, force = false, opts = {}) =>

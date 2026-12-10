@@ -292,11 +292,13 @@ export async function countAnalyzedScripts(store: KVStore): Promise<number> {
   return scriptIds.size;
 }
 
-export interface AnalysisFlight<T> {
+export interface AnalysisFlight<T, P = never> {
   controller: AbortController;
   promise: Promise<T>;
   subscribers: number;
   settled: boolean;
+  latest?: P;
+  listeners: Set<(progress: P) => void>;
 }
 
 function abortReason(signal: AbortSignal): unknown {
@@ -308,8 +310,8 @@ type FlightSettlement<T> =
   | { status: "rejected" };
 
 /** 已取消的旧生成仍可能在退配额；等待它结算，但不让旧失败污染新请求。 */
-function waitForFlightSettlement<T>(
-  flight: AnalysisFlight<T>,
+function waitForFlightSettlement<T, P>(
+  flight: AnalysisFlight<T, P>,
   subscriberSignal?: AbortSignal,
 ): Promise<FlightSettlement<T>> {
   subscriberSignal?.throwIfAborted();
@@ -341,23 +343,26 @@ function waitForFlightSettlement<T>(
   });
 }
 
-function createAnalysisFlight<T>(
-  inflight: Map<string, AnalysisFlight<T>>,
+function createAnalysisFlight<T, P>(
+  inflight: Map<string, AnalysisFlight<T, P>>,
   key: string,
-  generate: (signal: AbortSignal) => Promise<T>,
-): AnalysisFlight<T> {
+  generate: (signal: AbortSignal, publish: (progress: P) => void) => Promise<T>,
+): AnalysisFlight<T, P> {
   const controller = new AbortController();
   let start!: () => void;
   const promise = new Promise<T>((resolve, reject) => {
     start = () => {
       try {
-        resolve(generate(controller.signal));
+        resolve(generate(controller.signal, (progress) => {
+          flight.latest = progress;
+          for (const listener of flight.listeners) listener(progress);
+        }));
       } catch (error) {
         reject(error);
       }
     };
   });
-  const flight: AnalysisFlight<T> = { controller, promise, subscribers: 0, settled: false };
+  const flight: AnalysisFlight<T, P> = { controller, promise, subscribers: 0, settled: false, listeners: new Set() };
   // 先登记再调用 generate，避免 generate 同步重入时启动第二份任务。
   inflight.set(key, flight);
   start();
@@ -379,13 +384,14 @@ function createAnalysisFlight<T>(
  * 订阅者离开时才取消共享生成。共享任务成功或失败后都会释放，且失败始终有
  * rejection handler，避免所有订阅者已离开时产生 unhandled rejection。
  */
-export async function runAnalysisSingleFlight<T>(
-  inflight: Map<string, AnalysisFlight<T>>,
+export async function runAnalysisSingleFlight<T, P = never>(
+  inflight: Map<string, AnalysisFlight<T, P>>,
   key: string,
-  generate: (signal: AbortSignal) => Promise<T>,
+  generate: (signal: AbortSignal, publish: (progress: P) => void) => Promise<T>,
   subscriberSignal?: AbortSignal,
+  onProgress?: (progress: P) => void,
 ): Promise<T> {
-  let flight: AnalysisFlight<T> | undefined;
+  let flight: AnalysisFlight<T, P> | undefined;
   for (;;) {
     subscriberSignal?.throwIfAborted();
     flight = inflight.get(key);
@@ -404,6 +410,7 @@ export async function runAnalysisSingleFlight<T>(
       if (!active) return;
       active = false;
       subscriberSignal?.removeEventListener("abort", onAbort);
+      if (onProgress) flight.listeners.delete(onProgress);
       flight.subscribers -= 1;
       if (flight.subscribers === 0 && !flight.settled && !flight.controller.signal.aborted) {
         flight.controller.abort(reason ?? new DOMException("分析请求已取消", "AbortError"));
@@ -420,6 +427,10 @@ export async function runAnalysisSingleFlight<T>(
     if (subscriberSignal?.aborted) {
       onAbort();
       return;
+    }
+    if (onProgress) {
+      flight.listeners.add(onProgress);
+      if (flight.latest !== undefined) onProgress(flight.latest);
     }
 
     void flight.promise.then(

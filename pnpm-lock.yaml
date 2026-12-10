@@ -186,6 +186,9 @@ catalogs:
     '@hono/node-server':
       specifier: 2.1.5
       version: 2.1.5
+    '@streamparser/json':
+      specifier: 0.0.26
+      version: 0.0.26
     '@types/node':
       specifier: ^26.6.11
       version: 26.6.11
@@ -245,6 +248,9 @@ importers:
       '@hono/node-server':
         specifier: 'catalog:'
         version: 2.1.5(hono@4.13.13)
+      '@streamparser/json':
+        specifier: 'catalog:'
+        version: 0.0.26
       hono:
         specifier: 'catalog:'
         version: 4.13.13
@@ -772,6 +778,9 @@ packages:
 
   '@rolldown/pluginutils@1.1.2':
     resolution: {integrity: sha512-9r1cDtD0TxNBF9lVoW3Xj29xy+K+6581w4SN++wpqCDp+PG7i6hL1iU6H3pxy0ULkApALahn4s8uvN/AsKAIWA==}
+
+  '@streamparser/json@0.0.26':
+    resolution: {integrity: sha512-46597LNFI+MFdUnzX2QJWwmdTRdq0XVD+vVNJTtGVzIrnCuhG9pFo1OAzbNBqci8UJgk/X5KJZ6LcV+y7PTuDQ==}
 
   '@testing-library/dom@10.4.2':
     resolution: {integrity: sha512-yzr2S9HyAIdhz2/6qHgbs665Q7PKVcDF05vsOlHPxG1mo36gKVesdYVeDLnXgfjJ03CrKRk08knc6+E/9m8v2Q==}
@@ -2094,6 +2103,8 @@ snapshots:
     optional: true
 
   '@rolldown/pluginutils@1.1.2': {}
+
+  '@streamparser/json@0.0.26': {}
 
   '@testing-library/dom@10.4.2':
     dependencies:

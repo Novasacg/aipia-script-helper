@@ -1002,6 +1002,7 @@ body:not(.analysis-open) #analysis-panel { display: none; }
 .analysis-foot .hint { margin: 0; font-variant-numeric: tabular-nums; }
 .analysis-foot .analysis-error { margin: 0; flex-basis: 100%; }
 .analysis-pending { display: flex; align-items: center; gap: 8px; min-height: 23px; }
+.analysis-pending ~ .analysis-content { margin-top: 10px; }
 .analysis-pending .hint { margin: 0; font-family: var(--font); font-variant-numeric: tabular-nums; }
 .analysis-pending .analysis-cancel { margin-left: auto; padding: 2px 0; font: 12px/1.6 var(--font); }
 .analysis-spinner {

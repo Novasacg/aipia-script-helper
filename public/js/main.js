@@ -1,6 +1,6 @@
 import { logoutAllSessions } from "./session.js?v=2";
 import { cleanDescription } from "./http.js?v=1";
-import { HttpError, annotateSSE, api, fetchAipiaxiDetail, setUnauthorizedHandler, uploadFileSSE, watchAnnotationSSE } from "./api.js?v=36";
+import { HttpError, annotateSSE, api, fetchAipiaxiDetail, setUnauthorizedHandler, uploadFileSSE, watchAnnotationSSE } from "./api.js?v=37";
 import { applyAnnPrefsState, applyAnnotations, clearLineToggle, initAnnotationControls, setLinePlayer, syncAnnotationToggles } from "./annotations.js?v=22";
 import { applyMyRoles, renderScript } from "./reader.js?v=18";
 import { createRequestScope } from "./request-scope.js?v=1";
@@ -11,11 +11,11 @@ import {
 } from "./settings.js?v=8";
 import { initThemeSegments } from "./theme.js?v=7";
 import { initReaderFontSize, initReaderBold } from "./reader-font.js?v=6";
-import { createShelf, scriptRef, validReadPos } from "./shelf.js?v=12";
-import { createAnalysisPanel } from "./analysis-panel.js?v=12";
+import { createShelf, scriptRef, validReadPos } from "./shelf.js?v=13";
+import { createAnalysisPanel } from "./analysis-panel.js?v=13";
 import { openOutlineDialog } from "./outline-dialog.js?v=5";
 import { askConfirm } from "./dialog.js?v=5";
-import { annotationsChanged, handleTtsKey, isSpeakable, playFrom, refreshLinePlayer, stopLineAudio, toggleLine } from "./tts.js?v=32";
+import { annotationsChanged, handleTtsKey, isSpeakable, playFrom, refreshLinePlayer, stopLineAudio, toggleLine } from "./tts.js?v=33";
 import { createBgmPlayer } from "./bgm.js?v=4";
 
 // 非首屏重型弹窗按需懒加载,减少首屏 JS 下载体积和模块瀑布往返
@@ -23,7 +23,7 @@ const loadOnboarding = () => import("./onboarding.js?v=5");
 const loadPrintExport = () => import("./print-export.js?v=38");
 const loadPromptDialog = () => import("./prompt-dialog.js?v=8");
 const loadTagDialog = () => import("./tag-dialog.js?v=7");
-const loadVoices = () => import("./voices.js?v=33");
+const loadVoices = () => import("./voices.js?v=34");
 const loadBookmarklet = () => import("./bookmarklet.js?v=7");
 
 const $ = (id) => document.getElementById(id);

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "vite-plus/test";
 import { loadConfig } from "../src/config.ts";
-import { analysisConfigFingerprint, buildAnalysisContext } from "../src/core/analyzer.ts";
+import { analyzeScript, analysisConfigFingerprint, buildAnalysisContext } from "../src/core/analyzer.ts";
+import type { AnalysisPart } from "../src/core/analysis-preview.ts";
 import { analysisRoleNames, buildAnalysisInstruction } from "../src/core/prompt.ts";
 import { buildReviewInstruction, groundReviewCues, reviewCacheIdentity } from "../src/core/script-review.ts";
 import type { ScriptDoc } from "../src/types.ts";
@@ -76,6 +77,37 @@ test("干音台词保留在正文中，核心人物名单只收录上麦角色",
   doc.roles.push(...docWith("台词").roles);
   assert.deepEqual(analysisRoleNames(doc), ["甲"]);
   assert.match(buildAnalysisInstruction(doc), /核心人物名单:甲。/);
+});
+
+test("分析在字段闭合前预览正文，重试清空草稿并过滤非上麦角色", async () => {
+  const drafts: AnalysisPart[][] = [];
+  let attempts = 0;
+  const output = { overview: '他说"雨停了🌧️"。', characters: [
+    { profile: "放轻声音。", name: "甲" }, { name: "甲", profile: "重复角色" }, { name: "路人", profile: "无关小传" },
+  ], performanceTips: ["等半拍。"] };
+  const result = await analyzeScript(docWith("你来了。"), baseConfig, {
+    async complete(_req, delta) {
+      const usage = { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 };
+      if (++attempts === 1) {
+        delta?.('{"overview":"旧稿');
+        assert.equal(drafts.at(-1)?.[0]?.text, "旧稿");
+        return { text: null, truncated: true, usage };
+      }
+      assert.deepEqual(drafts.at(-1), []);
+      const encoded = JSON.stringify(output).replace("雨", "\\u96e8");
+      for (const unit of ("```json\n" + encoded + "\n```").split("")) delta?.(unit);
+      return { text: encoded, truncated: false, usage };
+    },
+  }, undefined, (draft) => drafts.push([...draft.values()]));
+  assert.equal(result.overview, output.overview);
+  assert.deepEqual(result.characters, [output.characters[0]]);
+  assert.deepEqual(drafts.at(-1), [
+    { field: "overview", text: output.overview },
+    { field: "profile", name: "甲", text: "放轻声音。" },
+    { field: "tip", index: 0, text: "等半拍。" },
+  ]);
+  assert.ok(drafts.some((parts) => parts[0]?.text === "他说"));
+  assert.doesNotMatch(JSON.stringify(drafts), /重复角色|无关小传|�/u);
 });
 
 test("评审保留可在正文定位的引文，清空含编造片段的引文", () => {

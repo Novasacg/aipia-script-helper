@@ -1,4 +1,4 @@
-import { api } from "./api.js?v=36";
+import { api } from "./api.js?v=37";
 import { getToken } from "./settings.js?v=8";
 import { appendStatusBadges, bookFace, clearFailedCovers, updateCover } from "./book-cover.js?v=4";
 import { createCoverSync } from "./cover-sync.js?v=2";

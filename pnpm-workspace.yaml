@@ -16,6 +16,7 @@ catalog:
   # server
   "@hono/node-server": 2.1.5
   hono: 4.13.13
+  "@streamparser/json": 0.0.26
 
 allowBuilds:
   esbuild: false

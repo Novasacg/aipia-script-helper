@@ -1,4 +1,4 @@
-import { api } from "./api.js?v=36";
+import { api } from "./api.js?v=37";
 import { askConfirm, trapFocus } from "./dialog.js?v=5";
 import { getAnalysisOpen, setAnalysisOpen } from "./settings.js?v=8";
 import { roleColor } from "./roles.js?v=4";
@@ -91,6 +91,7 @@ export function createAnalysisPanel({
   let reviewRun = null;
   let reviewRunSeq = 0;
   const wideAnalysisQuery = matchMedia("(min-width: 1180px)");
+  const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 
   const resetDrag = bindSheetDrag($("analysis-panel"), () => {
     closeAnalysis({ restoreFocus: false });
@@ -101,6 +102,7 @@ export function createAnalysisPanel({
 
   function reset({ loading = false } = {}) {
     if (analysisRun?.timer) clearInterval(analysisRun.timer);
+    analysisRun?.preview.stop();
     analysisRun = null;
     analysisState = null;
     analysisLoading = loading;
@@ -182,6 +184,7 @@ export function createAnalysisPanel({
       panel.removeAttribute("aria-modal");
     }
     $("analysis-close").title = wide ? "收起分析栏" : "关闭";
+    analysisRun?.preview.sync();
   }
 
   function openAnalysis() {
@@ -224,42 +227,122 @@ export function createAnalysisPanel({
     return p;
   }
 
-  /** 简介、人物小传、演绎建议 */
-  function renderAnalysisContent(data, content) {
-    if (data.truncated) content.append(truncNote());
+  function analysisFields(content, truncated) {
+    if (truncated) content.append(truncNote());
+    const overview = analysisSection(content, "剧情简介");
+    const characters = analysisSection(content, "人物小传");
+    const tips = analysisSection(content, "演绎建议");
+    overview.hidden = characters.hidden = tips.hidden = true;
+    const list = document.createElement("ol");
+    list.className = "tip-list";
+    tips.append(list);
+    const colorOf = new Map((readerState.current?.doc.roles ?? []).map((role) => [role.name, roleColor(role.colorIndex)]));
 
-    if (data.overview) analysisSection(content, "剧情简介").append(paragraphEl(data.overview));
-
-    if (Array.isArray(data.characters) && data.characters.length) {
-      const section = analysisSection(content, "人物小传");
-      const colorOf = new Map((readerState.current?.doc.roles ?? []).map((role) => [role.name, roleColor(role.colorIndex)]));
-      for (const character of data.characters) {
+    return (part) => {
+      const node = document.createTextNode("");
+      if (part.field === "profile") {
         const card = document.createElement("div");
         card.className = "char-card";
         const name = document.createElement("h4");
-        name.textContent = character.name;
-        name.style.color = colorOf.get(character.name) ?? "var(--ink)";
-        card.append(name, paragraphEl(character.profile));
-        section.append(card);
-      }
-    }
-
-    const tips = Array.isArray(data.performanceTips) ? data.performanceTips.filter(Boolean) : [];
-    if (tips.length) {
-      const list = document.createElement("ol");
-      list.className = "tip-list";
-      for (const tip of tips) {
+        name.textContent = part.name;
+        name.style.color = colorOf.get(part.name) ?? "var(--ink)";
+        const profile = document.createElement("p");
+        profile.append(node);
+        card.append(name, profile);
+        characters.append(card);
+        characters.hidden = false;
+      } else if (part.field === "tip") {
         const item = document.createElement("li");
-        item.textContent = tip;
+        item.append(node);
         list.append(item);
+        tips.hidden = false;
+      } else {
+        const paragraph = document.createElement("p");
+        paragraph.append(node);
+        overview.append(paragraph);
+        overview.hidden = false;
       }
-      analysisSection(content, "演绎建议").append(list);
+      return node;
+    };
+  }
+
+  function renderAnalysisContent(data, content) {
+    const field = analysisFields(content, data.truncated);
+    if (data.overview) field({ field: "overview" }).appendData(data.overview);
+    for (const { name, profile } of data.characters ?? []) field({ field: "profile", name }).appendData(profile);
+    for (const tip of data.performanceTips ?? []) if (tip) field({ field: "tip" }).appendData(tip);
+  }
+
+  function createPreview(run) {
+    const element = document.createElement("div");
+    element.className = "analysis-content";
+    element.hidden = true;
+    const fields = new Map();
+    let attach, frame = 0, lastPaint = -Infinity;
+    let resetNeeded = false, catchUp = false, dirty = false, visible = false;
+    function stop() {
+      cancelAnimationFrame(frame);
+      frame = 0;
     }
+    function schedule() {
+      if (visible && dirty && !frame) frame = requestAnimationFrame(paint);
+    }
+    function sync() {
+      visible = !document.hidden && isAnalysisVisible() && analysisTab === "analysis" && currentView() === "reader";
+      if (!visible) {
+        stop();
+        catchUp = true;
+      } else schedule();
+    }
+    function paint(now) {
+      frame = 0;
+      if (!isAnalysisRunCurrent(run) || !visible) return;
+      if (!catchUp && now - lastPaint < 25) { schedule(); return; }
+      lastPaint = now;
+      dirty = false;
+      if (resetNeeded) {
+        element.replaceChildren();
+        attach = null;
+        resetNeeded = false;
+      }
+      const empty = fields.size === 0;
+      if (element.hidden !== empty) element.hidden = empty;
+      if (run.prior && run.prior.hidden === empty) run.prior.hidden = !empty;
+      for (const field of fields.values()) {
+        attach ??= analysisFields(element, readerState.current.doc.maybeTruncated);
+        field.node ??= attach(field.part);
+        const start = field.node.length;
+        const remaining = field.text.length - start;
+        if (!remaining) continue;
+        // 快流按积压量追赶；每次绘制仅追加到该段已有的文本节点。
+        let end = catchUp || reducedMotion.matches ? field.text.length : start + Math.ceil(remaining / 4);
+        if (end < field.text.length && /[\uD800-\uDBFF]/.test(field.text[end - 1])) end++;
+        field.node.appendData(field.text.slice(start, end));
+        if (end < field.text.length) dirty = true;
+      }
+      catchUp = false;
+      schedule();
+    }
+    return {
+      element, stop, sync,
+      update({ reset, parts }) {
+        if (reset) { fields.clear(); resetNeeded = true; }
+        for (const part of parts) {
+          const id = part.field === "profile" ? `profile:${part.name}` : part.field === "tip" ? `tip:${part.index}` : "overview";
+          let field = fields.get(id);
+          if (!field) { field = { part, node: null, text: "" }; fields.set(id, field); }
+          field.text += part.text;
+        }
+        dirty = true;
+        schedule();
+      },
+    };
   }
 
   function renderAnalysisPanel() {
     syncAnalysisPanel();
     const body = $("analysis-body");
+    body.setAttribute("aria-busy", String(analysisLoading || Boolean(analysisRun)));
     body.textContent = "";
     if (analysisLoading) {
       body.innerHTML = `
@@ -279,22 +362,29 @@ export function createAnalysisPanel({
       return;
     }
 
-    if (analysisRun && !analysisState) {
+    if (analysisRun) {
+      const run = analysisRun;
       const pending = document.createElement("div");
       pending.className = "analysis-pending";
       const spinner = document.createElement("span");
       spinner.className = "analysis-spinner";
       spinner.setAttribute("aria-hidden", "true");
-      const secs = Math.max(0, Math.round((Date.now() - analysisRun.startedAt) / 1000));
-      const message = paragraphEl(`生成中… ${secs}s`, "hint");
-      message.dataset.gen = "analysis";
+      const secs = Math.max(0, Math.round((Date.now() - run.startedAt) / 1000));
+      run.label = paragraphEl(`${run.labelText}… ${secs}s`, "hint");
       const cancel = document.createElement("button");
       cancel.type = "button";
       cancel.className = "link analysis-cancel";
       cancel.textContent = "取消";
       cancel.onclick = cancelAnalysis;
-      pending.append(spinner, message, cancel);
-      body.append(pending, paragraphEl("可以先读正文,好了会提示你。", "hint"));
+      pending.append(spinner, run.label, cancel);
+      body.append(pending, run.preview.element);
+      if (analysisState) {
+        run.prior = document.createElement("div");
+        run.prior.className = "analysis-content";
+        renderAnalysisContent(analysisState, run.prior);
+        run.prior.hidden = !run.preview.element.hidden;
+        body.append(run.prior);
+      }
       return;
     }
 
@@ -326,29 +416,17 @@ export function createAnalysisPanel({
     const foot = document.createElement("div");
     foot.className = "analysis-foot";
     if (analysisError) foot.append(paragraphEl(`上次重新生成失败:${analysisError}`, "analysis-error"));
-    if (analysisRun) {
-      const secs = Math.max(0, Math.round((Date.now() - analysisRun.startedAt) / 1000));
-      const label = paragraphEl(`重新生成中… ${secs}s`, "hint");
-      label.dataset.gen = "analysis-regen";
-      const cancel = document.createElement("button");
-      cancel.type = "button";
-      cancel.className = "link analysis-cancel";
-      cancel.textContent = "取消";
-      cancel.onclick = cancelAnalysis;
-      foot.append(label, cancel);
-    } else {
-      const regen = document.createElement("button");
-      regen.type = "button";
-      regen.className = "link";
-      regen.textContent = "重新生成分析";
-      regen.onclick = async () => {
-        const token = readerState.current?.readerToken;
-        if (await askConfirm({ title: "重新生成分析", message: "忽略已有结果,重新生成完整分析?(会消耗一次今日分析额度)", confirmLabel: "重新生成分析" }) && isReaderCurrent(token)) {
-          void generateAnalysis(true);
-        }
-      };
-      foot.append(regen);
-    }
+    const regen = document.createElement("button");
+    regen.type = "button";
+    regen.className = "link";
+    regen.textContent = "重新生成分析";
+    regen.onclick = async () => {
+      const token = readerState.current?.readerToken;
+      if (await askConfirm({ title: "重新生成分析", message: "忽略已有结果,重新生成完整分析?(会消耗一次今日分析额度)", confirmLabel: "重新生成分析" }) && isReaderCurrent(token)) {
+        void generateAnalysis(true);
+      }
+    };
+    foot.append(regen);
     body.append(foot);
   }
 
@@ -363,6 +441,7 @@ export function createAnalysisPanel({
     if (!run || !isAnalysisRunCurrent(run)) return;
     run.cancelled = true;
     clearInterval(run.timer);
+    run.preview.stop();
     run.unregister?.();
     analysisRun = null;
     run.controller.abort();
@@ -385,23 +464,25 @@ export function createAnalysisPanel({
       timer: null,
       startedAt,
       cancelled: false,
+      labelText: force ? "重新生成中" : "生成中",
     };
+    run.preview = createPreview(run);
     run.unregister = readerScope.register(run.readerToken, controller);
     analysisRun = run;
     analysisError = "";
     renderAnalysisPanel();
 
     run.timer = setInterval(() => {
-      if (!isAnalysisRunCurrent(run)) return;
+      if (!isAnalysisRunCurrent(run) || document.hidden || !isAnalysisVisible() || analysisTab !== "analysis") return;
       const secs = Math.max(0, Math.round((Date.now() - startedAt) / 1000));
-      const message = document.querySelector('p[data-gen="analysis"]');
-      if (message) message.textContent = `生成中… ${secs}s`;
-      const regenMsg = document.querySelector('p[data-gen="analysis-regen"]');
-      if (regenMsg) regenMsg.textContent = `重新生成中… ${secs}s`;
+      if (run.label) run.label.textContent = `${run.labelText}… ${secs}s`;
     }, 1000);
 
     try {
-      const result = await api.generateAnalysis(run.scriptId, force, { signal: controller.signal });
+      const result = await api.generateAnalysis(run.scriptId, force, {
+        signal: controller.signal,
+        onPreview: (data) => { if (isAnalysisRunCurrent(run)) run.preview.update(data); },
+      });
       if (!isAnalysisRunCurrent(run)) return;
       const valid = result && typeof result === "object" && (
         result.overview ||
@@ -428,6 +509,7 @@ export function createAnalysisPanel({
       showStatus(`生成失败:${analysisError}`, true);
     } finally {
       clearInterval(run.timer);
+      run.preview.stop();
       run.unregister?.();
       if (isAnalysisRunCurrent(run)) {
         analysisRun = null;
@@ -454,6 +536,7 @@ export function createAnalysisPanel({
     }
     if (bodyA) bodyA.hidden = isReview;
     if (bodyR) bodyR.hidden = !isReview;
+    analysisRun?.preview.sync();
   }
 
   function setAnalysisTab(tab) {
@@ -808,6 +891,7 @@ export function createAnalysisPanel({
   }
 
   function bindControls() {
+    document.addEventListener("visibilitychange", () => analysisRun?.preview.sync());
     on("btn-analysis", "onclick", () => (isAnalysisVisible() ? closeAnalysis() : openAnalysis()));
     on("analysis-close", "onclick", () => closeAnalysis());
     on("tab-analysis", "onclick", () => setAnalysisTab("analysis"));

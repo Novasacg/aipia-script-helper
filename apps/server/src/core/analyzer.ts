@@ -15,6 +15,7 @@ import {
   buildAnalysisInstruction,
 } from "./prompt.ts";
 import { parseJsonObject } from "./json-repair.ts";
+import { analysisText, createAnalysisPreview, type AnalysisDraft } from "./analysis-preview.ts";
 
 export const AnalysisOut = z.object({
   overview: z.string().trim().min(1),
@@ -46,11 +47,6 @@ export function parseAnalysisOutput(text: string): AnalysisOutput {
   return AnalysisOut.parse(parseJsonObject(text));
 }
 
-const clamp = (value: string, max: number): string => {
-  const chars = [...value.trim()];
-  return chars.length > max ? chars.slice(0, max).join("") : chars.join("");
-};
-
 function normalizeCharacters(doc: ScriptDoc, parsed: AnalysisOutput["characters"]): AnalysisOutput["characters"] {
   const allowed = new Set(analysisRoleNames(doc));
   if (allowed.size === 0) return [];
@@ -60,7 +56,7 @@ function normalizeCharacters(doc: ScriptDoc, parsed: AnalysisOutput["characters"
     const name = character.name.trim();
     if (!allowed.has(name) || seen.has(name)) continue;
     seen.add(name);
-    characters.push({ name, profile: clamp(character.profile, 220) });
+    characters.push({ name, profile: analysisText(character.profile, "profile") });
   }
   return characters;
 }
@@ -70,6 +66,7 @@ export async function analyzeScript(
   config: AppConfig,
   clientOverride?: LlmClient,
   signal?: AbortSignal,
+  onPreview?: (draft: AnalysisDraft) => void,
 ): Promise<AnalysisDoc> {
   const client = clientOverride ?? createLlmClient(config);
   const request: LlmRequest = {
@@ -90,9 +87,11 @@ export async function analyzeScript(
   // 正常仍是一次完整分析；暂时断流或无效输出最多补一次，不放宽 schema 或伪造缺失字段。
   for (let attempt = 0; attempt < 2; attempt++) {
     throwIfAborted(signal);
+    const preview = onPreview ? createAnalysisPreview(analysisRoleNames(doc), onPreview) : null;
+    if (attempt > 0 && preview) onPreview?.(preview.draft);
     let result: LlmResult;
     try {
-      result = await client.complete(request);
+      result = await client.complete(request, preview?.feed);
     } catch (error) {
       throwIfAborted(signal);
       if (attempt === 0 && isRetryableLlmReadError(error)) continue;
@@ -133,8 +132,8 @@ export async function analyzeScript(
     generatedAt: new Date().toISOString(),
     usage,
     truncated: doc.maybeTruncated,
-    overview: clamp(parsed.overview, 420),
+    overview: analysisText(parsed.overview, "overview"),
     characters: normalizeCharacters(doc, parsed.characters),
-    performanceTips: parsed.performanceTips.map((tip) => clamp(tip, 180)).filter(Boolean).slice(0, 3),
+    performanceTips: parsed.performanceTips.map((tip) => analysisText(tip, "tip")).filter(Boolean).slice(0, 3),
   };
 }

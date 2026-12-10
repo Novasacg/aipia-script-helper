@@ -19,6 +19,7 @@
     "@anthropic-ai/sdk": "0.104.1",
     "@breezystack/lamejs": "1.2.7",
     "@hono/node-server": "catalog:",
+    "@streamparser/json": "catalog:",
     "hono": "catalog:",
     "mammoth": "1.13.0",
     "node-html-parser": "7.1.0",
