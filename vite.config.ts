@@ -37,9 +37,6 @@ export default defineConfig({
       "vite-plus/prefer-vite-plus-imports": "error",
     },
   },
-  staged: {
-    "*": "vp check --no-error-on-unmatched-pattern",
-  },
   test: {
     projects: [
       {
