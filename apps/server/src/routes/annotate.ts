@@ -1,4 +1,4 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { modelRateLimiter } from "../http/rate-limit.ts";
 import { streamSSE, type SSEStreamingApi } from "hono/streaming";
 import type { AppDeps, AppEnv } from "../http/context.ts";
@@ -70,8 +70,18 @@ async function resolveAnnotationTarget(store: KVStore, id: string) {
 }
 
 function runningView(job: AnnotationJob, identity: Identity) {
-  const { startedAt, force, progress } = job.snapshot();
-  return { startedAt, force, progress, canCancel: job.canCancel(identity) };
+  const { startedAt, force, progress, items } = job.snapshot();
+  return { startedAt, force, progress, items, canCancel: job.canCancel(identity) };
+}
+
+function streamAnnotationSSE(
+  c: Context<AppEnv>,
+  cb: (stream: SSEStreamingApi) => Promise<void>,
+): Response {
+  c.header("X-Accel-Buffering", "no");
+  const res = streamSSE(c, cb);
+  res.headers.set("Cache-Control", "no-cache, no-transform");
+  return res;
 }
 
 /**
@@ -81,30 +91,36 @@ function runningView(job: AnnotationJob, identity: Identity) {
 async function pipeJobToStream(
   stream: SSEStreamingApi,
   job: AnnotationJob,
-  options: { snapshot?: Record<string, unknown> },
+  options: { snapshot?: Record<string, unknown>; signal?: AbortSignal },
 ): Promise<void> {
-  let detach!: () => void;
-  const detached = new Promise<void>((resolve) => {
-    detach = resolve;
-  });
+  const { promise: detached, resolve: detach } = Promise.withResolvers<void>();
   stream.onAbort(detach);
-  if (stream.aborted) detach();
+  const onAbort = () => detach();
+  options.signal?.addEventListener("abort", onAbort, { once: true });
+  const isDetached = () => stream.aborted || Boolean(options.signal?.aborted);
+  if (isDetached()) detach();
   // LLM 单块可能 60s+ 无字节,定期 ping 防中间层断开空闲连接;排队等锁期间同样需要。
   const ping = setInterval(() => {
-    stream.writeSSE({ event: "ping", data: "" }).catch(() => {});
+    if (!isDetached()) void stream.writeSSE({ event: "ping", data: "" }).catch(() => {});
   }, 15_000);
   const send = (event: string, data: unknown) => stream.writeSSE({ event, data: JSON.stringify(data) });
   try {
-    // 先同步订阅再写快照,保证快照与后续事件之间不漏不重
-    const snapshotSent = options.snapshot ? send("snapshot", options.snapshot) : Promise.resolve();
+    // 先同步订阅再写首帧(snapshot 或初始 ping 刷出响应头),保证快照与后续事件之间不漏不重
+    const initialSent = options.snapshot
+      ? send("snapshot", options.snapshot)
+      : stream.writeSSE({ event: "ping", data: "" });
     const subscription = job.subscribe(async (event, data) => {
-      await snapshotSent;
-      await send(event, data);
+      await initialSent;
+      if (!isDetached()) await send(event, data);
     });
-    await Promise.race([job.finished.then(() => subscription.drained()), detached]);
+    await Promise.race([
+      job.finished.then(() => Promise.all([initialSent, subscription.drained()])),
+      detached,
+    ]);
     subscription.unsubscribe();
   } finally {
     clearInterval(ping);
+    options.signal?.removeEventListener("abort", onAbort);
   }
 }
 
@@ -181,7 +197,7 @@ async function runAnnotationJob(store: KVStore, job: AnnotationJob, ctx: Annotat
 
       // 边标边存:累积已标条目,每若干条落盘一次"未完成"进度(complete:false),
       // 暂停或服务重启后可从此进度续标。
-      const acc: Record<string, AnnotationItem> = { ...(existingItems ?? {}) };
+      const acc: Record<string, AnnotationItem> = { ...existingItems };
       const savePartial = (outcome: "checkpoint" | "failed") =>
         persistAnnotationCache(store, cacheKey, {
           scriptId: doc.id,
@@ -332,6 +348,7 @@ export function annotateRoutes(deps: AppDeps, jobs: AnnotationJobRegistry): Hono
   const limiter = modelRateLimiter("annotate");
 
   app.get("/:id", async (c) => {
+    c.header("Cache-Control", "no-store");
     const target = await resolveAnnotationTarget(store, c.req.param("id"));
     if (!target) return c.json({ error: "未找到该剧本" }, 404);
     const { doc: ann, scriptCurrent } = await loadAnnotationCache(store, target.doc.id, target.cacheIdentity);
@@ -339,7 +356,7 @@ export function annotateRoutes(deps: AppDeps, jobs: AnnotationJobRegistry): Hono
     const job = jobs.get(target.cacheKey);
     const running = job ? runningView(job, c.get("identity")) : undefined;
     if (!ann && !running) return c.json({ error: "尚未生成标注" }, 404);
-    // 后台任务进行中:附带进度,前端据此自动接回(刷新、换设备都不打断)
+    // 后台任务进行中:附带进度与内存中已生成的新条目,前端据此直接展示新内容并接回流
     const view = ann ? annotationView(ann) : { items: {}, skipped: [], complete: false };
     return c.json(running ? { ...view, running } : view);
   });
@@ -349,7 +366,7 @@ export function annotateRoutes(deps: AppDeps, jobs: AnnotationJobRegistry): Hono
     const target = await resolveAnnotationTarget(store, c.req.param("id"));
     if (!target) return c.json({ error: "未找到该剧本" }, 404);
     const identity = c.get("identity");
-    return streamSSE(c, async (stream) => {
+    return streamAnnotationSSE(c, async (stream) => {
       const job = jobs.get(target.cacheKey);
       if (!job) {
         const { doc: ann } = await loadAnnotationCache(store, target.doc.id, target.cacheIdentity);
@@ -358,6 +375,7 @@ export function annotateRoutes(deps: AppDeps, jobs: AnnotationJobRegistry): Hono
       }
       await pipeJobToStream(stream, job, {
         snapshot: { ...job.snapshot(), canCancel: job.canCancel(identity) },
+        signal: c.req.raw.signal,
       });
     });
   });
@@ -385,12 +403,13 @@ export function annotateRoutes(deps: AppDeps, jobs: AnnotationJobRegistry): Hono
     // 先取好配置:查同键任务与登记新任务之间不能有 await,否则会并发起两个同键任务
     const llmConfig = await effectiveConfig(store, deps.config);
 
-    return streamSSE(c, async (stream) => {
+    return streamAnnotationSSE(c, async (stream) => {
       // 已有同键任务(另一个标签页或别的用户发起)→ 直接旁观,不重复扣配额
       const running = jobs.get(target.cacheKey);
       if (running) {
         await pipeJobToStream(stream, running, {
           snapshot: { ...running.snapshot(), canCancel: running.canCancel(identity) },
+          signal: c.req.raw.signal,
         });
         return;
       }
@@ -409,7 +428,7 @@ export function annotateRoutes(deps: AppDeps, jobs: AnnotationJobRegistry): Hono
         identity,
         audit: () => void recordAction(store, c, "annotate", `${target.doc.title}(${target.doc.id})`),
       }));
-      await pipeJobToStream(stream, job, {});
+      await pipeJobToStream(stream, job, { signal: c.req.raw.signal });
     });
   });
 

@@ -10,6 +10,7 @@ import { saveSettings } from "../../apps/server/src/core/settings.ts";
 import { createUser } from "../../apps/server/src/core/users.ts";
 import { FsStore } from "../../apps/server/src/storage/fs-store.ts";
 import { startAnalysisModel } from "./analysis-model.ts";
+import { startAnnotateModel } from "./annotate-model.ts";
 
 const directory = mkdtempSync(join(tmpdir(), "aipia-browser-"));
 process.env.DATA_DIR = directory;
@@ -54,8 +55,19 @@ await saveSettings(store, {
       apiKey: "unused-local-fixture",
       openaiFormat: "chat",
     },
+    {
+      id: "local-ann",
+      name: "本地标注测试",
+      provider: "openai",
+      baseUrl: await startAnnotateModel(),
+      apiKey: "unused-local-fixture",
+      openaiFormat: "chat",
+    },
   ],
-  presets: [{ id: "stream", name: "流式分析", providerId: "local", model: "analysis-fixture" }],
-  assignments: { analysis: "stream" },
+  presets: [
+    { id: "stream", name: "流式分析", providerId: "local", model: "analysis-fixture" },
+    { id: "ann-stream", name: "流式标注", providerId: "local-ann", model: "annotate-fixture" },
+  ],
+  assignments: { analysis: "stream", annotate: "ann-stream" },
 });
 await import("../../apps/server/src/index.ts");

@@ -1,4 +1,4 @@
-import { api } from "./api.js?v=40";
+import { api } from "./api.js?v=41";
 import { getToken } from "./settings.js?v=9";
 import { appendStatusBadges, bookFace, clearFailedCovers, updateCover } from "./book-cover.js?v=5";
 import * as shelfFilter from "./library-filter.js?v=5";

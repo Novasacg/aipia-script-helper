@@ -1,25 +1,40 @@
 import { cleanDescription } from "./http.js?v=1";
-import { HttpError, annotateSSE, api, watchAnnotationSSE } from "./api.js?v=40";
+import { HttpError, annotateSSE, api, watchAnnotationSSE } from "./api.js?v=41";
 import { getMyRoles, getRoleSpeeds, getRoleVoices, getToken, setMyRoles } from "./settings.js?v=9";
-import { validReadPos } from "./shelf.js?v=16";
+import { validReadPos } from "./shelf.js?v=17";
 import {
   applyAnnPrefsState, applyAnnotations, clearLineToggle, initAnnotationControls, setLinePlayer, syncAnnotationToggles,
 } from "./annotations.js?v=23";
 import { applyMyRoles, renderScript } from "./reader.js?v=18";
 import { renderRoleChips, roleColor } from "./roles.js?v=4";
 import { initReaderBold, initReaderFontSize } from "./reader-font.js?v=6";
-import { createAnalysisPanel } from "./analysis-panel.js?v=16";
-import { annotationsChanged, handleTtsKey, isSpeakable, playFrom, refreshLinePlayer, stopLineAudio, toggleLine } from "./tts.js?v=36";
+import { createAnalysisPanel } from "./analysis-panel.js?v=17";
+import { annotationsChanged, handleTtsKey, isSpeakable, playFrom, refreshLinePlayer, stopLineAudio, toggleLine } from "./tts.js?v=37";
 import { createBgmPlayer } from "./bgm.js?v=4";
 
 const loadPrintExport = () => import("./print-export.js?v=39");
 const loadPromptDialog = () => import("./prompt-dialog.js?v=8");
 const loadTagDialog = () => import("./tag-dialog.js?v=7");
-const loadVoices = () => import("./voices.js?v=37");
+const loadVoices = () => import("./voices.js?v=38");
 const loadOutlineDialog = () => import("./outline-dialog.js?v=5");
 
 const ANNOTATION_REVEAL_INTERVAL_MS = 40;
 const ANNOTATION_REATTACH_DELAYS_MS = [1000, 2000, 4000, 8000, 15000];
+const ANNOTATION_POLL_INTERVAL_MS = 3500;
+const ANNOTATION_SSE_HEALTHY_MS = 10_000;
+const ANNOTATION_SSE_STALE_ON_WAKE_MS = 20_000;
+const ANNOTATION_POLL_BEFORE_SSE_RETRY = 4;
+const ANNOTATION_BACKGROUND_NOTE = "标注在服务器后台进行,刷新或关闭页面都不会中断";
+const ANN_COMPARE_FIELDS = ["performance", "scene", "subtext", "entry", "distance", "voice", "phrasing", "intensity"];
+
+function sameAnnotationItem(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  for (const key of ANN_COMPARE_FIELDS) {
+    if ((a[key] ?? "") !== (b[key] ?? "")) return false;
+  }
+  return true;
+}
 const cssScrollTimeline = typeof CSS !== "undefined" && Boolean(CSS.supports?.("animation-timeline", "scroll(root block)"));
 
 /** 服务端用 error 事件明确报告的失败(区别于网络断开) */
@@ -134,8 +149,7 @@ export function createReaderController({
     if (readerState.annotationRun?.progressTimer) clearInterval(readerState.annotationRun.progressTimer);
     cancelAnnotationReveal(readerState.annotationRun);
     readerState.annotationRun = null;
-    if (readerState.annotationReattach?.timer) clearTimeout(readerState.annotationReattach.timer);
-    readerState.annotationReattach = null;
+    clearAnnotationReattach();
     if (readerState.annotationProgressHideTimer) clearTimeout(readerState.annotationProgressHideTimer);
     readerState.annotationProgressHideTimer = null;
 
@@ -172,6 +186,7 @@ export function createReaderController({
   async function applyLoadedAnnotations(doc, readerToken, annP, { restorePos = false, initialPos = null } = {}) {
     const { value: ann, error } = await annP;
     if (!isReaderCurrent(readerToken)) return;
+    let watchRunning = null;
     if (error) {
       if (isAbortError(error)) return;
       if (isMissingError(error)) readerState.annStatus = "none";
@@ -179,21 +194,42 @@ export function createReaderController({
         readerState.annStatus = "error";
         showStatus(`加载标注失败:${error.message}`, true);
       }
-    } else if (ann?.items && Object.keys(ann.items).length) {
-      readerState.annotationItems = { ...ann.items };
-      applyAnnotations(readerState.current.lineEls, ann.items);
-      readerState.annStatus = ann.complete === false ? "partial" : "complete";
     } else {
-      // An empty partial has nothing the user can resume from.
-      readerState.annotationItems = {};
-      readerState.annStatus = "none";
+      const persistedItems = ann?.items && typeof ann.items === "object" ? ann.items : {};
+      const persistedStatus = Object.keys(persistedItems).length
+        ? (ann.complete === false ? "partial" : "complete")
+        : "none";
+      const running = ann?.running && typeof ann.running === "object" ? ann.running : null;
+      if (running) {
+        const liveItems = running.items && typeof running.items === "object" ? running.items : {};
+        // 重新标注进行中(含首组未出 done===0):不展示旧标注,仅显示已生成的新条目;旧标注留作取消/失败回滚。
+        const displayItems = running.force ? liveItems : { ...persistedItems, ...liveItems };
+        readerState.annotationItems = { ...displayItems };
+        if (Object.keys(displayItems).length) applyAnnotations(readerState.current.lineEls, displayItems);
+        readerState.annStatus = persistedStatus;
+        watchRunning = {
+          ...running,
+          originalStatus: persistedStatus,
+          originalItems: persistedItems,
+          clearedForForce: Boolean(running.force),
+          receivedItem: Object.keys(liveItems).length > 0,
+        };
+      } else if (Object.keys(persistedItems).length) {
+        readerState.annotationItems = { ...persistedItems };
+        applyAnnotations(readerState.current.lineEls, persistedItems);
+        readerState.annStatus = persistedStatus;
+      } else {
+        // An empty partial has nothing the user can resume from.
+        readerState.annotationItems = {};
+        readerState.annStatus = "none";
+      }
     }
     renderAnnButtons();
     // 标注插进正文会撑高版面,等它们上屏后再回到上次读到的位置
     if (restorePos) restoreReadingPos(doc.id, readerToken, initialPos);
     updateNextMine();
     // 后台还在标(刷新前发起的,或别人正在标同一本):自动接回进度
-    if (!error && ann?.running) void annotate(false, undefined, { mode: "watch", running: ann.running });
+    if (watchRunning) void annotate(false, undefined, { mode: "watch", running: watchRunning });
   }
 
   async function retryLoadAnnotations() {
@@ -513,25 +549,61 @@ export function createReaderController({
     document.body.classList.toggle("has-ann-content", Object.keys(readerState.annotationItems).length > 0);
   }
 
+  function isAnnotationReattachCurrent(state) {
+    return Boolean(
+      state &&
+      readerState.annotationReattach === state &&
+      isReaderCurrent(state.readerToken) &&
+      readerState.current?.doc.id === state.scriptId &&
+      readerState.current?.lineEls === state.lineEls,
+    );
+  }
+
+  function clearAnnotationReattach() {
+    const state = readerState.annotationReattach;
+    if (!state) return;
+    if (state.timer) clearTimeout(state.timer);
+    if (state.progressTimer) clearInterval(state.progressTimer);
+    if (state.syncController && !state.syncController.signal.aborted) state.syncController.abort();
+    readerState.annotationReattach = null;
+  }
+
+  function activeAnnotationTask() {
+    if (readerState.annotationRun && isAnnotationRunCurrent(readerState.annotationRun)) return readerState.annotationRun;
+    if (readerState.annotationReattach?.polling && isAnnotationReattachCurrent(readerState.annotationReattach)) {
+      return readerState.annotationReattach;
+    }
+    return null;
+  }
+
   /** 按当前标注 run + readerState.annStatus 渲染标注按钮的形态 */
   function renderAnnButtons() {
     const annBtn = $("btn-annotate"), reBtn = $("btn-reannotate");
     if (!annBtn || !reBtn) return;
     syncAnnPresence();
-    const run = readerState.annotationRun && isAnnotationRunCurrent(readerState.annotationRun) ? readerState.annotationRun : null;
-    const reattaching = Boolean(readerState.annotationReattach && isReaderCurrent(readerState.annotationReattach.readerToken));
+    const active = activeAnnotationTask();
+    const reattach = readerState.annotationReattach && isAnnotationReattachCurrent(readerState.annotationReattach)
+      ? readerState.annotationReattach
+      : null;
+    const reattaching = Boolean(reattach && !reattach.polling && !reattach.pausedOffline);
+    const offlinePaused = Boolean(reattach?.pausedOffline);
     let label = "";
     let title = "";
     let quiet = false;
     if (!readerState.current) label = "";
-    else if (run) {
-      label = run.cancelRequested ? "正在暂停…" : run.canCancel ? "暂停" : "他人标注中";
-      title = run.canCancel ? "暂停后已标部分会保留,随时可以继续" : "这次标注由别人发起,完成后会自动显示";
+    else if (active) {
+      label = active.cancelRequested ? "正在暂停…" : active.canCancel ? "暂停" : "他人标注中";
+      title = active.canCancel
+        ? (active.force ? "暂停重新标注并保留原标注" : "暂停后已标部分会保留,随时可以继续")
+        : "这次标注由别人发起,完成后会自动显示";
       quiet = true;
     } else if (reattaching) {
       label = "重连中…";
       title = "连接中断,正在重新接回后台标注";
       quiet = true;
+    } else if (offlinePaused) {
+      label = "重新连接";
+      title = "重新检查后台标注进度";
     } else if (readerState.annStatus === "error") label = "重试加载标注";
     else if (readerState.annStatus === "partial") {
       label = "继续标注";
@@ -544,8 +616,9 @@ export function createReaderController({
     annBtn.textContent = label;
     annBtn.title = title;
     annBtn.classList.toggle("quiet", quiet);
-    annBtn.disabled = Boolean((run && (!run.canCancel || run.cancelRequested)) || reattaching);
-    reBtn.disabled = readerState.current?.demo || Boolean(run) || reattaching || !(readerState.annStatus === "complete" || readerState.annStatus === "partial");
+    annBtn.disabled = Boolean((active && (!active.canCancel || active.cancelRequested)) || reattaching);
+    reBtn.disabled = readerState.current?.demo || Boolean(active) || reattaching || offlinePaused ||
+      !(readerState.annStatus === "complete" || readerState.annStatus === "partial");
   }
 
   /** short:手机顶栏放不下整句时显示的简写(如「21/201」) */
@@ -566,6 +639,54 @@ export function createReaderController({
     meter.firstElementChild.style.width = typeof value === "number" ? `${Math.round(value * 1000) / 10}%` : "";
   }
 
+  function renderLiveProgress(state) {
+    const elapsed = `${Math.max(0, Math.round((Date.now() - state.startedAt) / 1000))}s`;
+    const progress = state.lastProgress;
+    if (progress?.total && progress.done) {
+      setAnnProgress(
+        `标注中 ${progress.done}/${progress.total}`,
+        `${ANNOTATION_BACKGROUND_NOTE} · 已用 ${elapsed}`,
+        `${progress.done}/${progress.total}`,
+      );
+      setAnnMeter(progress.done / progress.total);
+    } else {
+      const label = state.waiting ||
+        (progress?.chunk && progress?.chunks
+          ? `模型处理中 ${progress.chunk}/${progress.chunks} 组`
+          : progress?.total
+            ? "模型处理中"
+            : "后台标注中");
+      setAnnProgress(`${label} ${elapsed}`, ANNOTATION_BACKGROUND_NOTE, elapsed);
+      setAnnMeter("busy");
+    }
+  }
+
+  function renderReconnectingProgress(state, title) {
+    const progress = state.lastProgress;
+    if (progress?.total && progress.done) {
+      setAnnProgress(`标注中 ${progress.done}/${progress.total} · 重连中`, title, `${progress.done}/${progress.total}`);
+      setAnnMeter(progress.done / progress.total);
+    } else {
+      setAnnProgress("重新连接中…", title);
+      setAnnMeter(null);
+    }
+  }
+
+  function scheduleHideAnnProgress(readerToken, runId) {
+    if (readerState.annotationProgressHideTimer) clearTimeout(readerState.annotationProgressHideTimer);
+    readerState.annotationProgressHideTimer = setTimeout(() => {
+      if (
+        readerScope.isCurrent(readerToken) &&
+        readerState.current?.readerToken === readerToken &&
+        readerState.annotationRunSeq === runId &&
+        !readerState.annotationRun &&
+        !readerState.annotationReattach
+      ) {
+        setAnnProgress("");
+      }
+    }, 8000);
+  }
+
   function isAnnotationRunCurrent(run) {
     return readerState.annotationRun === run &&
       isReaderCurrent(run.readerToken) &&
@@ -573,11 +694,15 @@ export function createReaderController({
       readerState.current?.lineEls === run.lineEls;
   }
 
-  /** 这本正在标注(含断线后等着接回):示范朗读遇到还没标到的句子先等 */
+  /** 这本正在标注(含断线后等着接回/轮询同步):示范朗读遇到还没标到的句子先等 */
   function annotationLive(scriptId) {
     const run = readerState.annotationRun;
     if (run && isAnnotationRunCurrent(run) && run.terminal === "pending") return run.scriptId === scriptId;
-    return readerState.annotationReattach?.scriptId === scriptId && isReaderCurrent(readerState.annotationReattach.readerToken);
+    return Boolean(
+      readerState.annotationReattach?.scriptId === scriptId &&
+      isAnnotationReattachCurrent(readerState.annotationReattach) &&
+      !readerState.annotationReattach.pausedOffline,
+    );
   }
 
   /** 清空屏幕上的旧标注(重新标注前用) */
@@ -591,29 +716,83 @@ export function createReaderController({
     }
   }
 
-  function restoreAnnotationSnapshot(run) {
-    if (!isAnnotationRunCurrent(run)) return;
-    clearAnnotations(run.lineEls);
-    readerState.annotationItems = { ...run.previousItems };
-    applyAnnotations(run.lineEls, readerState.annotationItems);
-    readerState.annStatus = run.previousStatus;
+  function clearAnnotationsForForce(lineEls) {
+    clearAnnotations(lineEls);
+    readerState.annotationItems = {};
+    syncAnnPresence();
+    annotationsChanged();
+  }
+
+  /** 只更新新增或变化的标注,避免重连/轮询反复重建 DOM 导致整页闪烁与展开态丢失 */
+  function applyIncrementalAnnotations(lineEls, items) {
+    const changed = {};
+    let count = 0;
+    for (const [id, item] of Object.entries(items ?? {})) {
+      if (!lineEls.has(id) || !item) continue;
+      if (sameAnnotationItem(readerState.annotationItems[id], item)) continue;
+      changed[id] = item;
+      count += 1;
+    }
+    if (!count) return 0;
+    Object.assign(readerState.annotationItems, changed);
+    applyAnnotations(lineEls, changed);
+    syncAnnPresence();
+    annotationsChanged();
+    return count;
+  }
+
+  /** 将屏幕标注精确对齐到一份完整目标集合(用于 done / idle / 取消恢复) */
+  function syncRenderedAnnotations(lineEls, items) {
+    const target = items && typeof items === "object" ? items : {};
+    for (const [id, lineEl] of lineEls.entries()) {
+      if (Object.hasOwn(target, id)) continue;
+      if (!lineEl.classList.contains("has-ann") && !lineEl.nextElementSibling?.classList.contains("ann-bar")) continue;
+      lineEl.classList.remove("has-ann");
+      clearLineToggle(lineEl);
+      const bar = lineEl.nextElementSibling;
+      if (bar && bar.classList.contains("ann-bar")) bar.remove();
+    }
+    const changed = {};
+    for (const [id, item] of Object.entries(target)) {
+      if (!lineEls.has(id)) continue;
+      if (sameAnnotationItem(readerState.annotationItems[id], item)) continue;
+      changed[id] = item;
+    }
+    readerState.annotationItems = { ...target };
+    if (Object.keys(changed).length) applyAnnotations(lineEls, changed);
+    syncAnnPresence();
     refreshLinePlayer();
   }
 
-  /** 暂停:请服务端停止后台任务。已标部分由服务端落盘,结果经流里的 cancelled 事件送达 */
+  function restoreAnnotationSnapshot(state) {
+    if (!isReaderCurrent(state.readerToken) || readerState.current?.doc.id !== state.scriptId || readerState.current?.lineEls !== state.lineEls) return;
+    syncRenderedAnnotations(state.lineEls, state.previousItems);
+    readerState.annStatus = state.previousStatus;
+  }
+
+  /** 暂停:请服务端停止后台任务。已标部分由服务端落盘,结果经流或状态同步送达 */
   async function pauseAnnotate() {
-    const run = readerState.annotationRun;
-    if (!run || !isAnnotationRunCurrent(run) || !run.canCancel || run.cancelRequested) return;
-    run.cancelRequested = true;
+    const target = activeAnnotationTask();
+    if (!target || !target.canCancel || target.cancelRequested) return;
+    target.cancelRequested = true;
     renderAnnButtons();
     try {
-      await api.cancelAnnotation(run.scriptId);
+      await api.cancelAnnotation(target.scriptId);
+      if (readerState.annotationReattach === target && isAnnotationReattachCurrent(target)) {
+        if (target.timer) clearTimeout(target.timer);
+        target.timer = 0;
+        void syncAnnotationStatus(target, { trySse: false });
+      }
     } catch (err) {
-      if (!isAnnotationRunCurrent(run)) return;
-      run.cancelRequested = false;
+      if (activeAnnotationTask() !== target) return;
+      target.cancelRequested = false;
       renderAnnButtons();
-      // 404:任务刚好已经结束,流里会收到 done
-      if (!(err instanceof HttpError && err.status === 404)) showStatus(`暂停失败:${err.message}`, true);
+      // 404:任务刚好已经结束,流里或下一次同步会拿到最终结果
+      if (err instanceof HttpError && err.status === 404) {
+        if (readerState.annotationReattach === target) void syncAnnotationStatus(target, { trySse: false });
+      } else {
+        showStatus(`暂停失败:${err.message}`, true);
+      }
     }
   }
 
@@ -649,6 +828,12 @@ export function createReaderController({
     if (readerState.current?.demo) return;
     if (!readerState.current || readerState.annotationRun || readerState.annStatus === "loading" || readerState.annStatus === "error") return;
     const controller = new AbortController();
+    const isForce = running ? Boolean(running.force) : Boolean(force);
+    const parsedStart = running?.startedAt
+      ? (typeof running.startedAt === "number" ? running.startedAt : Date.parse(running.startedAt))
+      : Date.now();
+    const startedAt = Number.isFinite(parsedStart) ? parsedStart : Date.now();
+    const initialProgress = running?.progress ? { ...running.progress } : null;
     const run = {
       readerToken: readerState.current.readerToken,
       scriptId: readerState.current.doc.id,
@@ -658,11 +843,20 @@ export function createReaderController({
       runId: ++readerState.annotationRunSeq,
       mode,
       attempt,
-      force: running ? Boolean(running.force) : force,
+      force: isForce,
       canCancel: running ? running.canCancel !== false : true,
       previousStatus: running?.originalStatus ?? readerState.annStatus,
       previousItems: running?.originalItems ? { ...running.originalItems } : { ...readerState.annotationItems },
-      receivedItem: false,
+      clearedForForce: Boolean(running?.clearedForForce),
+      receivedItem: Boolean(running?.receivedItem),
+      startedAt,
+      lastProgress: initialProgress,
+      waiting: mode === "watch" ? "" : "排队中",
+      connectedAt: Date.now(),
+      lastActivityAt: Date.now(),
+      sawLiveEvent: false,
+      progressedCount: 0,
+      wakeReconnect: false,
       cancelRequested: false,
       terminal: "pending",
       progressTimer: null,
@@ -670,99 +864,117 @@ export function createReaderController({
       lastRevealAt: 0,
     };
     run.unregister = readerScope.register(run.readerToken, controller);
-    if (readerState.annotationReattach?.timer) clearTimeout(readerState.annotationReattach.timer);
-    readerState.annotationReattach = null;
+    clearAnnotationReattach();
     readerState.annotationRun = run;
     if (readerState.annotationProgressHideTimer) clearTimeout(readerState.annotationProgressHideTimer);
     readerState.annotationProgressHideTimer = null;
+    // 重新标注在首组未出前立即清空页面旧标注,旧版仍保存在 previousItems 供取消/失败回滚
+    if (run.force && !run.clearedForForce) {
+      clearAnnotationsForForce(run.lineEls);
+      run.clearedForForce = true;
+    }
     renderAnnButtons();
-    const backgroundNote = "标注在服务器后台进行,刷新或关闭页面都不会中断";
-    const startedAt = running?.startedAt ? Date.parse(running.startedAt) || Date.now() : Date.now();
-    let counter = null;
-    let waiting = "";
-    const elapsed = () => `${Math.max(0, Math.round((Date.now() - startedAt) / 1000))}s`;
     const renderLive = () => {
       if (!isAnnotationRunCurrent(run)) return;
-      if (counter?.total) {
-        setAnnProgress(`标注中 ${counter.done}/${counter.total}`, `${backgroundNote} · 已用 ${elapsed()}`, `${counter.done}/${counter.total}`);
-        setAnnMeter(counter.done / counter.total);
-      } else if (waiting) {
-        setAnnProgress(`${waiting} ${elapsed()}`, backgroundNote, elapsed());
-        setAnnMeter("busy");
-      }
+      renderLiveProgress(run);
     };
     const setCounter = (progress) => {
-      if (progress?.total && progress.done) counter = { done: progress.done, total: progress.total };
-      else {
-        counter = null;
-        waiting = progress?.total ? "模型处理中" : "后台标注中";
+      if (progress && typeof progress === "object") {
+        run.lastProgress = {
+          ...run.lastProgress,
+          ...progress,
+        };
+      }
+      if (run.lastProgress?.total && run.lastProgress.done) run.waiting = "";
+      else if (!run.waiting) {
+        run.waiting = run.lastProgress?.chunk && run.lastProgress?.chunks
+          ? `模型处理中 ${run.lastProgress.chunk}/${run.lastProgress.chunks} 组`
+          : run.lastProgress?.total
+            ? "模型处理中"
+            : "后台标注中";
       }
       renderLive();
     };
     const setFinal = (text, toast = "") => {
       if (!isAnnotationRunCurrent(run)) return;
-      counter = null;
-      waiting = "";
+      run.lastProgress = null;
+      run.waiting = "";
       setAnnProgress(text);
       setAnnMeter(null);
       if (toast) showStatus(toast);
     };
     run.progressTimer = setInterval(renderLive, 1000);
     if (mode === "watch") setCounter(running?.progress);
-    else {
-      waiting = "排队中";
-      renderLive();
-    }
+    else renderLive();
     if (mode === "start" && !readerState.backgroundHintShown) {
       readerState.backgroundHintShown = true;
-      showStatus(backgroundNote);
+      showStatus(ANNOTATION_BACKGROUND_NOTE);
     }
 
     const applyItems = (items) => {
-      const applicable = Object.fromEntries(Object.entries(items ?? {}).filter(([id]) => run.lineEls.has(id)));
-      if (!Object.keys(applicable).length) return;
-      run.receivedItem = true;
-      Object.assign(readerState.annotationItems, applicable);
-      applyAnnotations(run.lineEls, applicable);
-      syncAnnPresence();
-      annotationsChanged();
+      const added = applyIncrementalAnnotations(run.lineEls, items);
+      if (added > 0) run.receivedItem = true;
+      return added;
     };
 
     const onEvent = async (event, data) => {
       if (!isAnnotationRunCurrent(run)) return;
+      run.lastActivityAt = Date.now();
       if (event === "snapshot") {
-        run.canCancel = data?.canCancel !== false;
-        run.force = Boolean(data?.force);
-        if (run.force && Object.keys(data?.items ?? {}).length) {
-          clearAnnotations(run.lineEls);
-          readerState.annotationItems = {};
+        if (!data || typeof data !== "object") return;
+        run.sawLiveEvent = true;
+        run.canCancel = data.canCancel !== false;
+        run.force = Boolean(data.force);
+        if (data.startedAt) {
+          const parsed = Date.parse(data.startedAt);
+          if (Number.isFinite(parsed)) run.startedAt = parsed;
         }
-        applyItems(data?.items);
-        setCounter(data?.progress);
+        if (run.force && !run.clearedForForce) {
+          clearAnnotationsForForce(run.lineEls);
+          run.clearedForForce = true;
+        }
+        const prevDone = run.lastProgress?.done ?? 0;
+        const added = applyItems(data.items);
+        if (added > 0) run.progressedCount += added;
+        else if (typeof data.progress?.done === "number" && data.progress.done > prevDone) {
+          run.progressedCount += data.progress.done - prevDone;
+        }
+        run.waiting = "";
+        setCounter(data.progress);
         renderAnnButtons();
       } else if (event === "progress") {
-        if (!counter) {
-          waiting = data.chunk && data.chunks ? `模型处理中 ${data.chunk}/${data.chunks} 组` : "模型处理中";
+        if (!data || typeof data !== "object") return;
+        run.sawLiveEvent = true;
+        if (typeof data.done === "number" || typeof data.total === "number") {
+          run.lastProgress = {
+            ...run.lastProgress,
+            done: typeof data.done === "number" ? data.done : (run.lastProgress?.done ?? 0),
+            total: typeof data.total === "number" ? data.total : (run.lastProgress?.total ?? 0),
+            ...(data.chunk !== undefined ? { chunk: data.chunk } : {}),
+            ...(data.chunks !== undefined ? { chunks: data.chunks } : {}),
+          };
+        }
+        if (!(run.lastProgress?.total && run.lastProgress.done)) {
+          run.waiting = data.chunk && data.chunks ? `模型处理中 ${data.chunk}/${data.chunks} 组` : "模型处理中";
           renderLive();
         }
       } else if (event === "item") {
         if (!data?.id || !data?.item || !run.lineEls.has(data.id)) return;
+        run.sawLiveEvent = true;
         if (!(await waitForAnnotationReveal(run))) return;
-        if (run.force && !run.receivedItem) {
-          clearAnnotations(run.lineEls);
-          readerState.annotationItems = {};
+        if (run.force && !run.clearedForForce) {
+          clearAnnotationsForForce(run.lineEls);
+          run.clearedForForce = true;
         }
-        applyItems({ [data.id]: data.item });
+        const added = applyItems({ [data.id]: data.item });
+        if (added > 0) run.progressedCount += added;
         setCounter({ done: data.done, total: data.total });
       } else if (event === "done") {
         const items = data?.doc?.items;
         if (!items || typeof items !== "object") throw new AnnotationServerError("标注结果格式无效");
         const hasApplicableItem = Object.keys(items).some((id) => run.lineEls.has(id));
-        if (run.force && !run.receivedItem) clearAnnotations(run.lineEls);
         if (hasApplicableItem) run.receivedItem = true;
-        readerState.annotationItems = { ...items };
-        applyAnnotations(run.lineEls, items);
-        refreshLinePlayer();
+        syncRenderedAnnotations(run.lineEls, items);
         readerState.annStatus = data.doc.complete === false ? "partial" : "complete";
         run.terminal = "done";
         const skipped = data.doc.skipped?.length ? `,${data.doc.skipped.length} 行未生成` : "";
@@ -778,11 +990,10 @@ export function createReaderController({
         run.terminal = "done";
         const doc = data?.doc;
         if (doc?.items && Object.keys(doc.items).length) {
-          if (run.force) clearAnnotations(run.lineEls);
-          readerState.annotationItems = {};
-          applyItems(doc.items);
-          refreshLinePlayer();
+          syncRenderedAnnotations(run.lineEls, doc.items);
           readerState.annStatus = doc.complete === false ? "partial" : "complete";
+        } else if (run.force) {
+          restoreAnnotationSnapshot(run);
         } else {
           readerState.annStatus = Object.keys(readerState.annotationItems).length ? run.previousStatus : "none";
         }
@@ -795,11 +1006,15 @@ export function createReaderController({
       }
     };
 
+    const onActivity = () => {
+      run.lastActivityAt = Date.now();
+    };
+
     try {
       if (mode === "watch") {
-        await watchAnnotationSSE(run.scriptId, { signal: controller.signal, onEvent });
+        await watchAnnotationSSE(run.scriptId, { signal: controller.signal, onEvent, onActivity });
       } else {
-        await annotateSSE(run.scriptId, { force, hint, signal: controller.signal, onEvent });
+        await annotateSSE(run.scriptId, { force, hint, signal: controller.signal, onEvent, onActivity });
       }
       if (isAnnotationRunCurrent(run) && run.terminal === "pending") run.terminal = "lost";
     } catch (err) {
@@ -810,29 +1025,21 @@ export function createReaderController({
         run.terminal = "failed";
         setFinal("");
         showStatus(`标注失败:${err.message}`, true);
-      } else if (!isAbortError(err)) {
+      } else if (run.wakeReconnect || !isAbortError(err)) {
         run.terminal = "lost";
       }
     } finally {
       clearInterval(run.progressTimer);
       cancelAnnotationReveal(run);
       run.unregister?.();
+      if (!controller.signal.aborted) controller.abort();
       if (isAnnotationRunCurrent(run)) {
         readerState.annotationRun = null;
         if (run.terminal === "lost") {
           scheduleAnnotationReattach(run);
         } else {
           renderAnnButtons();
-          readerState.annotationProgressHideTimer = setTimeout(() => {
-            if (
-              readerScope.isCurrent(run.readerToken) &&
-              readerState.current?.readerToken === run.readerToken &&
-              readerState.annotationRunSeq === run.runId &&
-              !readerState.annotationRun
-            ) {
-              setAnnProgress("");
-            }
-          }, 8000);
+          scheduleHideAnnProgress(run.readerToken, run.runId);
           void refreshMe();
         }
         annotationsChanged();
@@ -840,41 +1047,213 @@ export function createReaderController({
     }
   }
 
-  function scheduleAnnotationReattach(run) {
-    const delayMs = ANNOTATION_REATTACH_DELAYS_MS[run.attempt];
+  function finishAnnotationFromPoll(state, ann) {
+    const { readerToken, runId, cancelRequested, force } = state;
+    clearAnnotationReattach();
+    const items = ann?.items && typeof ann.items === "object" ? ann.items : {};
+    if (Object.keys(items).length) {
+      syncRenderedAnnotations(state.lineEls, items);
+      readerState.annStatus = ann.complete === false ? "partial" : "complete";
+    } else if (force) {
+      restoreAnnotationSnapshot(state);
+    } else {
+      readerState.annStatus = Object.keys(readerState.annotationItems).length ? state.previousStatus : "none";
+    }
     setAnnMeter(null);
-    if (readerState.annotationReattach?.timer) clearTimeout(readerState.annotationReattach.timer);
-    const pending = delayMs === undefined ? null : { scriptId: run.scriptId, readerToken: run.readerToken, timer: 0 };
-    readerState.annotationReattach = pending;
-    const fallbackStatus = run.receivedItem ? "partial" : run.previousStatus;
-    if (delayMs === undefined) {
-      readerState.annStatus = fallbackStatus;
+    if (cancelRequested) {
+      setAnnProgress("已暂停");
+      showStatus(force ? "已取消重新标注,旧标注保留" : "已暂停,可随时继续标注");
+    } else {
+      setAnnProgress(readerState.annStatus === "complete" ? "已完成 ✓" : readerState.annStatus === "partial" ? "已暂停" : "");
+    }
+    renderAnnButtons();
+    scheduleHideAnnProgress(readerToken, runId);
+    void shelf.refreshList();
+    void refreshMe();
+    annotationsChanged();
+  }
+
+  async function syncAnnotationStatus(state, { trySse = true } = {}) {
+    if (!isAnnotationReattachCurrent(state) || readerState.annotationRun) return;
+    if (state.syncController && !state.syncController.signal.aborted) state.syncController.abort();
+    const controller = new AbortController();
+    state.syncController = controller;
+    const unregister = readerScope.register(state.readerToken, controller);
+    try {
+      const ann = await api.getAnnotations(state.scriptId, { signal: controller.signal });
+      if (!isAnnotationReattachCurrent(state) || readerState.annotationRun) return;
+      state.networkErrors = 0;
+      state.pausedOffline = false;
+      const running = ann?.running && typeof ann.running === "object" ? ann.running : null;
+      if (!running) {
+        finishAnnotationFromPoll(state, ann);
+        return;
+      }
+      state.force = Boolean(running.force);
+      state.canCancel = running.canCancel !== false;
+      if (running.startedAt) {
+        const parsed = Date.parse(running.startedAt);
+        if (Number.isFinite(parsed)) state.startedAt = parsed;
+      }
+      if (running.progress) state.lastProgress = { ...running.progress };
+      state.waiting = "";
+      if (state.force && !state.clearedForForce) {
+        clearAnnotationsForForce(state.lineEls);
+        state.clearedForForce = true;
+      }
+      if (running.items && typeof running.items === "object") {
+        if (applyIncrementalAnnotations(state.lineEls, running.items) > 0) state.receivedItem = true;
+      }
+      const shouldTrySse = trySse && !state.cancelRequested &&
+        (state.attempt < 2 || state.pollsSinceSse >= ANNOTATION_POLL_BEFORE_SSE_RETRY);
+      if (shouldTrySse) {
+        const nextRunning = {
+          startedAt: state.startedAt,
+          force: state.force,
+          canCancel: state.canCancel,
+          progress: state.lastProgress,
+          originalStatus: state.previousStatus,
+          originalItems: state.previousItems,
+          clearedForForce: state.clearedForForce,
+          receivedItem: state.receivedItem,
+        };
+        const nextAttempt = state.attempt;
+        clearAnnotationReattach();
+        void annotate(false, undefined, { mode: "watch", running: nextRunning, attempt: nextAttempt });
+        return;
+      }
+      state.polling = true;
+      state.pollsSinceSse += 1;
+      if (!state.progressTimer) {
+        state.progressTimer = setInterval(() => {
+          if (isAnnotationReattachCurrent(state)) renderLiveProgress(state);
+        }, 1000);
+      }
+      renderLiveProgress(state);
       renderAnnButtons();
-      setAnnProgress("连接中断");
-      showStatus("连接不上服务器,标注仍在后台进行,稍后刷新页面查看", true);
+      state.timer = setTimeout(() => {
+        if (isAnnotationReattachCurrent(state)) void syncAnnotationStatus(state, { trySse: !state.cancelRequested });
+      }, state.cancelRequested ? 350 : ANNOTATION_POLL_INTERVAL_MS);
+    } catch (err) {
+      if (!isAnnotationReattachCurrent(state) || isAbortError(err)) return;
+      if (isMissingError(err)) {
+        finishAnnotationFromPoll(state, null);
+        return;
+      }
+      state.polling = false;
+      if (state.progressTimer) {
+        clearInterval(state.progressTimer);
+        state.progressTimer = null;
+      }
+      state.networkErrors += 1;
+      const delayMs = ANNOTATION_REATTACH_DELAYS_MS[state.networkErrors - 1];
+      setAnnMeter(null);
+      if (delayMs === undefined) {
+        state.pausedOffline = true;
+        renderAnnButtons();
+        setAnnProgress("连接中断");
+        showStatus("连接不上服务器,标注仍在后台进行,网络恢复后会自动重连或刷新页面查看", true);
+        return;
+      }
+      renderAnnButtons();
+      renderReconnectingProgress(state, "连接中断,正在重新接回后台标注");
+      state.timer = setTimeout(() => {
+        if (isAnnotationReattachCurrent(state)) void syncAnnotationStatus(state);
+      }, delayMs);
+    } finally {
+      unregister();
+      if (state.syncController === controller) state.syncController = null;
+    }
+  }
+
+  function scheduleAnnotationReattach(run) {
+    clearAnnotationReattach();
+    const healthy = run.sawLiveEvent && (
+      Date.now() - run.connectedAt >= ANNOTATION_SSE_HEALTHY_MS ||
+      run.progressedCount > 0
+    );
+    const nextAttempt = healthy ? 0 : run.attempt + 1;
+    const state = {
+      scriptId: run.scriptId,
+      readerToken: run.readerToken,
+      lineEls: run.lineEls,
+      runId: run.runId,
+      force: run.force,
+      canCancel: run.canCancel,
+      previousStatus: run.previousStatus,
+      previousItems: run.previousItems,
+      clearedForForce: run.clearedForForce,
+      receivedItem: run.receivedItem,
+      startedAt: run.startedAt,
+      lastProgress: run.lastProgress,
+      waiting: "",
+      attempt: nextAttempt,
+      pollsSinceSse: 0,
+      networkErrors: 0,
+      polling: false,
+      pausedOffline: false,
+      cancelRequested: false,
+      timer: 0,
+      progressTimer: null,
+      syncController: null,
+    };
+    readerState.annotationReattach = state;
+    // force 重标在磁盘上没有 partial checkpoint,断连期间不误切为「继续标注」
+    readerState.annStatus = run.force ? run.previousStatus : (run.receivedItem ? "partial" : run.previousStatus);
+    renderAnnButtons();
+    const delayMs = ANNOTATION_REATTACH_DELAYS_MS[Math.min(nextAttempt, ANNOTATION_REATTACH_DELAYS_MS.length - 1)];
+    if (nextAttempt === 0) {
+      renderReconnectingProgress(state, "连接中断,正在重新接回后台标注");
+      state.timer = setTimeout(() => {
+        if (!isAnnotationReattachCurrent(state)) return;
+        const nextRunning = {
+          startedAt: state.startedAt,
+          force: state.force,
+          canCancel: state.canCancel,
+          progress: state.lastProgress,
+          originalStatus: state.previousStatus,
+          originalItems: state.previousItems,
+          clearedForForce: state.clearedForForce,
+          receivedItem: state.receivedItem,
+        };
+        clearAnnotationReattach();
+        if (readerState.current?.doc.id === state.scriptId && !readerState.annotationRun) {
+          void annotate(false, undefined, { mode: "watch", running: nextRunning, attempt: 0 });
+        }
+        annotationsChanged();
+      }, delayMs);
       return;
     }
-    readerState.annStatus = fallbackStatus;
-    renderAnnButtons();
-    setAnnProgress("重新连接中…", "连接中断,正在重新接回后台标注");
-    pending.timer = setTimeout(() => {
-      if (readerState.annotationReattach !== pending) return;
-      readerState.annotationReattach = null;
-      if (!readerScope.isCurrent(run.readerToken)) return;
-      if (readerState.current?.doc.id === run.scriptId && !readerState.annotationRun) {
-        void annotate(false, undefined, {
-          mode: "watch",
-          running: {
-            force: run.force,
-            canCancel: run.canCancel,
-            originalStatus: run.previousStatus,
-            originalItems: run.previousItems,
-          },
-          attempt: run.attempt + 1,
-        });
+    // 连续断连/首帧超时(如代理缓冲 SSE):立即走普通 JSON 接口同步最新进度与已标条目,再决定继续轮询或重连 SSE
+    renderReconnectingProgress(state, "连接中断,正在同步后台标注进度");
+    state.timer = setTimeout(() => {
+      if (isAnnotationReattachCurrent(state)) void syncAnnotationStatus(state);
+    }, Math.min(delayMs, 2000));
+  }
+
+  function resumeAnnotationWatch({ force = false } = {}) {
+    if (!readerState.current) return;
+    const reattach = readerState.annotationReattach;
+    if (reattach && isAnnotationReattachCurrent(reattach)) {
+      if (reattach.timer) {
+        clearTimeout(reattach.timer);
+        reattach.timer = 0;
       }
-      annotationsChanged();
-    }, delayMs);
+      reattach.pausedOffline = false;
+      reattach.networkErrors = 0;
+      reattach.attempt = 0;
+      reattach.pollsSinceSse = 0;
+      renderAnnButtons();
+      void syncAnnotationStatus(reattach, { trySse: true });
+      return;
+    }
+    const run = readerState.annotationRun;
+    if (run && isAnnotationRunCurrent(run) && run.terminal === "pending") {
+      if (force || Date.now() - run.lastActivityAt >= ANNOTATION_SSE_STALE_ON_WAKE_MS) {
+        run.wakeReconnect = true;
+        run.controller.abort();
+      }
+    }
   }
 
   /* ── 示范朗读 & BGM ── */
@@ -1123,8 +1502,10 @@ export function createReaderController({
 
     on("btn-annotate", "onclick", () => {
       if (readerState.current?.demo) { applyDemoAnnotations(); return; }
-      if (readerState.annotationRun && isAnnotationRunCurrent(readerState.annotationRun)) void pauseAnnotate();
-      else if (readerState.annStatus === "error" && readerState.current) void retryLoadAnnotations();
+      if (activeAnnotationTask()) void pauseAnnotate();
+      else if (readerState.annotationReattach?.pausedOffline && isAnnotationReattachCurrent(readerState.annotationReattach)) {
+        resumeAnnotationWatch({ force: true });
+      } else if (readerState.annStatus === "error" && readerState.current) void retryLoadAnnotations();
       else annotate(false); // 未标→生成;部分→继续(续标)
     });
     bindPopover("btn-display", "display-panel");
@@ -1226,6 +1607,9 @@ export function createReaderController({
       });
     }
     if (typeof ResizeObserver === "function") new ResizeObserver(scheduleReadMeter).observe($("main"));
+    window.addEventListener("online", () => {
+      if (currentView() === "reader") resumeAnnotationWatch();
+    });
     window.addEventListener("resize", scheduleReadMeter);
     window.addEventListener("scroll", () => {
       if (currentView() !== "reader") return;
@@ -1262,6 +1646,9 @@ export function createReaderController({
     },
     onClearSession() {
       stopLineAudio();
+    },
+    onResumeVisibility() {
+      resumeAnnotationWatch();
     },
     enterDemoReader,
     exitDemoReader,

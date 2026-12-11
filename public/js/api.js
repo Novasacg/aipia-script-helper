@@ -61,6 +61,7 @@ async function req(path, opts = {}) {
       signal: opts.signal,
       ...(opts.keepalive ? { keepalive: true } : {}),
       ...(opts.priority ? { priority: opts.priority } : {}),
+      ...(opts.cache ? { cache: opts.cache } : {}),
     });
   }
   return parseResponseJson(res, path, token, opts);
@@ -130,7 +131,7 @@ export const api = {
   removeScripts: (ids) => req("/api/scripts/remove", { method: "POST", body: { ids } }),
   restoreScripts: (ids, entries) =>
     req("/api/scripts/restore", { method: "POST", body: entries?.length ? { ids, entries } : { ids } }),
-  getAnnotations: (id, opts = {}) => req(`/api/annotations/${encodeURIComponent(id)}`, opts),
+  getAnnotations: (id, opts = {}) => req(`/api/annotations/${encodeURIComponent(id)}`, { cache: "no-store", ...opts }),
   // 暂停后台标注任务(只有发起人/管理员可以);结果通过标注流里的 cancelled 事件送达
   cancelAnnotation: (id) => req(`/api/annotations/${encodeURIComponent(id)}/cancel`, { method: "POST" }),
   // 剧本分析:一次生成简介、人物小传、演绎建议。
@@ -176,25 +177,30 @@ export const api = {
 function parseSseFrame(frame) {
   let event = "message";
   const dataLines = [];
+  let hasData = false;
   for (const line of frame.split(/\r?\n/)) {
     if (line.startsWith("event:")) event = line.slice(6).trim();
     else if (line.startsWith("data:")) {
       // SSE: "data:" 后可选一个前导空格;多行 data 用 \n 拼接
       const raw = line.slice(5);
       dataLines.push(raw.startsWith(" ") ? raw.slice(1) : raw);
+      hasData = true;
     }
   }
-  return { event, data: dataLines.join("\n") };
+  return { event, data: dataLines.join("\n"), hasData };
 }
 
 async function emitSseFrame(frame, onEvent) {
-  const { event, data } = parseSseFrame(frame);
-  if (event === "ping" || !frame.trim()) return;
+  const { event, data, hasData } = parseSseFrame(frame);
+  if (event === "ping" || !frame.trim() || !hasData) return;
   let parsed = null;
-  try {
-    parsed = data ? JSON.parse(data) : null;
-  } catch {
-    /* 忽略不完整帧 */
+  if (data) {
+    try {
+      parsed = JSON.parse(data);
+    } catch {
+      // 忽略截断或不完整的 JSON 帧,绝不拿 null 覆盖前端状态
+      return;
+    }
   }
   await onEvent(event, parsed);
 }
@@ -202,7 +208,7 @@ async function emitSseFrame(frame, onEvent) {
 const SSE_IDLE_TIMEOUT_MS = 45_000;
 
 /** 读取 SSE 流并逐事件回调(EventSource 不支持 POST/自定义头,故走 fetch) */
-async function pumpSSE(res, onEvent, path, token, { signal, idleMs = SSE_IDLE_TIMEOUT_MS } = {}) {
+async function pumpSSE(res, onEvent, path, token, { signal, idleMs = SSE_IDLE_TIMEOUT_MS, onActivity } = {}) {
   if (!res.ok || !res.body) {
     const data = await res.json().catch(() => ({}));
     const error = new HttpError(res.status, data.error || `HTTP ${res.status}`, typeof data.code === "string" ? data.code : "");
@@ -244,6 +250,7 @@ async function pumpSSE(res, onEvent, path, token, { signal, idleMs = SSE_IDLE_TI
     for (;;) {
       const { done, value } = await readChunk();
       if (done) break;
+      onActivity?.();
       buf += decoder.decode(value, { stream: true });
       let match;
       while ((match = /\r?\n\r?\n/.exec(buf))) {
@@ -261,6 +268,37 @@ async function pumpSSE(res, onEvent, path, token, { signal, idleMs = SSE_IDLE_TI
   } finally {
     if (failed) await reader.cancel().catch(() => {});
     reader.releaseLock();
+  }
+}
+
+async function openSSE(path, init, { onEvent, signal, idleMs = SSE_IDLE_TIMEOUT_MS, onActivity } = {}) {
+  const token = getToken();
+  const headers = { ...init.headers };
+  if (token) headers["authorization"] = `Bearer ${token}`;
+  const controller = new AbortController();
+  const forwardAbort = () => controller.abort(signal?.reason);
+  if (signal?.aborted) forwardAbort();
+  else signal?.addEventListener("abort", forwardAbort, { once: true });
+  let headerTimedOut = false;
+  const headerTimer = idleMs > 0
+    ? setTimeout(() => {
+      headerTimedOut = true;
+      controller.abort(new Error("连接超时"));
+    }, idleMs)
+    : null;
+  try {
+    const res = await fetch(path, { ...init, headers, cache: "no-store", signal: controller.signal });
+    clearTimeout(headerTimer);
+    onActivity?.();
+    await pumpSSE(res, onEvent, path, token, { signal: controller.signal, idleMs, onActivity });
+  } catch (error) {
+    clearTimeout(headerTimer);
+    if (!controller.signal.aborted) controller.abort();
+    if (headerTimedOut && !signal?.aborted) throw new Error("连接超时", { cause: error });
+    throw error;
+  } finally {
+    clearTimeout(headerTimer);
+    signal?.removeEventListener("abort", forwardAbort);
   }
 }
 
@@ -294,28 +332,21 @@ export async function requestLineAudio(id, pid, opts = {}) {
 }
 
 /** 标注流式 */
-export async function annotateSSE(id, { force = false, hint, onEvent, signal }) {
+export async function annotateSSE(id, { force = false, hint, onEvent, onActivity, signal }) {
   const path = `/api/annotations/${encodeURIComponent(id)}`;
-  const headers = { "content-type": "application/json", accept: "text/event-stream" };
-  const token = getToken();
-  if (token) headers["authorization"] = `Bearer ${token}`;
-  const res = await fetch(path, {
+  await openSSE(path, {
     method: "POST",
-    headers,
+    headers: { "content-type": "application/json", accept: "text/event-stream" },
     body: JSON.stringify({ force, hint }),
-    signal,
-  });
-  await pumpSSE(res, onEvent, path, token, { signal });
+  }, { onEvent, onActivity, signal });
 }
 
 /** 只接回进行中的后台标注(刷新后用),不会发起新的生成;没有任务时收到 idle 事件 */
-export async function watchAnnotationSSE(id, { onEvent, signal }) {
+export async function watchAnnotationSSE(id, { onEvent, onActivity, signal }) {
   const path = `/api/annotations/${encodeURIComponent(id)}/stream`;
-  const headers = { accept: "text/event-stream" };
-  const token = getToken();
-  if (token) headers["authorization"] = `Bearer ${token}`;
-  const res = await fetch(path, { headers, signal });
-  await pumpSSE(res, onEvent, path, token, { signal });
+  await openSSE(path, {
+    headers: { accept: "text/event-stream" },
+  }, { onEvent, onActivity, signal });
 }
 
 /** 上传文件 AI 导入(流式进度) */

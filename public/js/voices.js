@@ -1,7 +1,7 @@
 import { closeModal, openModal, wireModalDialog } from "./dialog.js?v=5";
-import { api, fetchVoiceSample } from "./api.js?v=40";
+import { api, fetchVoiceSample } from "./api.js?v=41";
 import { getRoleSpeeds, getRoleVoices, saveRoleSpeeds, saveRoleVoices } from "./settings.js?v=9";
-import { pauseLineAudio } from "./tts.js?v=36";
+import { pauseLineAudio } from "./tts.js?v=37";
 
 /**
  * 角色音色:玩家给每个角色挑一个声音(从后台的预设音色库里按男女挑)、调语速,只记在这台设备上。

@@ -1,4 +1,4 @@
-import { api } from "./api.js?v=40";
+import { api } from "./api.js?v=41";
 import { getToken, setToken } from "./settings.js?v=9";
 import { initThemeToggle } from "./theme.js?v=7";
 import { trapFocus } from "./dialog.js?v=5";

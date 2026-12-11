@@ -1,4 +1,4 @@
-import { api } from "./api.js?v=40";
+import { api } from "./api.js?v=41";
 import { askConfirm, trapFocus } from "./dialog.js?v=5";
 import { getAnalysisOpen, setAnalysisOpen } from "./settings.js?v=9";
 import { roleColor } from "./roles.js?v=4";

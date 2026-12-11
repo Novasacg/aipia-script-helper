@@ -1,12 +1,12 @@
 import { logoutAllSessions } from "./session.js?v=3";
-import { HttpError, api, fetchAipiaxiDetail, setUnauthorizedHandler, uploadFileSSE } from "./api.js?v=40";
+import { HttpError, api, fetchAipiaxiDetail, setUnauthorizedHandler, uploadFileSSE } from "./api.js?v=41";
 import { createRequestScope } from "./request-scope.js?v=1";
 import { getAnnPrefs, getToken, setReadingAccount, setToken } from "./settings.js?v=9";
 import { initThemeSegments } from "./theme.js?v=7";
-import { createShelf, scriptRef } from "./shelf.js?v=16";
+import { createShelf, scriptRef } from "./shelf.js?v=17";
 
 // 非首屏模块(阅读器控制器、引导、书签与确认弹窗)按需懒加载,保持书架首屏轻量
-const loadReaderController = () => import("./reader-controller.js?v=2");
+const loadReaderController = () => import("./reader-controller.js?v=3");
 const loadOnboarding = () => import("./onboarding.js?v=5");
 const loadBookmarklet = () => import("./bookmarklet.js?v=7");
 const loadDialog = () => import("./dialog.js?v=5");
@@ -1121,6 +1121,8 @@ function init() {
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
       readerCtrl?.flushReadingPos({ keepalive: true });
+    } else if (appState.readerUnlocked && currentView() === "reader") {
+      readerCtrl?.onResumeVisibility();
     } else if (appState.readerUnlocked && currentView() === "library" && Date.now() - shelf.lastSyncAt >= 5000) {
       void shelf.refreshList(null, { quiet: true });
     }
