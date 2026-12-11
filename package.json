@@ -2,12 +2,12 @@
   "name": "aipia-script-helper",
   "version": "0.1.0",
   "private": true,
+  "description": "走本记 — 面向 Pia 戏玩家的剧本精读与排练辅助工具，提供 AI 演/景/心标注、剧本分析与 AI 率评分、角色认领、Breeze 示范朗读、PDF 导出及有声剧制作台",
   "type": "module",
   "scripts": {
     "dev": "vp run -r --parallel dev",
     "build": "vp run -r build",
     "ready": "vp check && vp run typecheck && vp test && vp run build && vp run test:ui",
-    "prepare": "vp config",
     "start": "node --env-file-if-exists=.env apps/server/src/index.ts",
     "test": "vp test",
     "typecheck": "tsc --noEmit && tsc --noEmit -p apps/server",
