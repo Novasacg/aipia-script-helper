@@ -4,8 +4,17 @@ import { getJson, putJson, type KVStore } from "../storage/types.ts";
 import { sha256Hex } from "./hash.ts";
 import { parseJsonValue } from "./json-repair.ts";
 import { createLlmClient } from "./llm.ts";
-import { llmReasoningFingerprint, promptCacheKey, reasoningOutputBudget } from "./llm-compat.ts";
-import type { LlmClient } from "./llm-types.ts";
+import {
+  DEFAULT_FIRST_CHUNK_REPLY,
+  formatCacheHitRate,
+  llmReasoningFingerprint,
+  promptCacheKey,
+  reasoningOutputBudget,
+  REPAIR_FIRST_CHUNK_REPLY,
+  shouldReplayFirstChunk,
+  WarmAnchorCache,
+} from "./llm-compat.ts";
+import type { LlmClient, LlmUsage } from "./llm-types.ts";
 import { buildScriptContext, INJECTION_GUARD } from "./prompt.ts";
 import { captureScriptGeneration, ScriptUnavailableError, withCurrentScriptGeneration } from "./script-lifecycle.ts";
 import { buildTtsRequest, lineSpeed, splitStageCues, TTS_SPEEDS, type TtsRequest } from "./tts.ts";
@@ -410,6 +419,9 @@ export class VoiceDirector {
   private readonly failedUntil = new Map<string, number>();
   /** 整本排的任务,键 = 剧本 + 内容哈希 + 配置指纹 */
   private readonly chains = new Map<string, Promise<void>>();
+  /** 冷启动预热闸门与首块锚点记忆：同一本剧本同一配置的首块先写稳前缀缓存，再放行并发块并复放首块锚点。 */
+  private readonly warmups = new Map<string, Promise<void>>();
+  private readonly warmAnchors = new WarmAnchorCache();
   private readonly waiting: (() => void)[] = [];
   private active = 0;
   private readonly concurrency: number;
@@ -524,16 +536,47 @@ export class VoiceDirector {
     const running = this.running.get(key);
     if (running) return running;
     const job = (async () => {
-      await this.acquire();
+      let acquired = false;
+      let warmKey = "";
+      let finishWarmup: (() => void) | undefined;
       try {
+        const preCached = await loadDirection(this.store, key);
+        if (preCached) return preCached;
+        // 排队等待预热/并发名额时不长期持有整本正文字符串，只保留摘要后的缓存键。
+        const cacheKey = promptCacheKey("dir", await sha256Hex(buildScriptContext(doc)));
+        warmKey = `${cacheKey}|${fingerprint}`;
+        while (!this.warmAnchors.get(warmKey)) {
+          const pendingWarmup = this.warmups.get(warmKey);
+          if (pendingWarmup) {
+            await pendingWarmup;
+            const warmedCached = await loadDirection(this.store, key);
+            if (warmedCached) return warmedCached;
+            // 首块预热失败时重新竞争，只放行一个场次尝试预热，避免冷本惊群。
+            continue;
+          }
+          let releaseGate!: () => void;
+          const gate = new Promise<void>((resolve) => { releaseGate = resolve; });
+          finishWarmup = releaseGate;
+          this.warmups.set(warmKey, gate);
+          break;
+        }
+        await this.acquire();
+        acquired = true;
         const cached = await loadDirection(this.store, key);
         if (cached) return cached;
         const generation = await captureScriptGeneration(this.store, doc.id);
         const carry = await this.carryFor(doc, blocks, at, fingerprint);
         const started = Date.now();
-        const direction = await this.direct(doc, blocks[at], carry, config);
+        const { direction, usage, replayed } = await this.direct(doc, blocks[at], carry, config, {
+          cacheKey,
+          warmKey,
+        });
         const missing = blocks[at].lines.length - Object.keys(direction.lines).length;
-        console.log(`[voice-director] ${doc.id} #${blocks[at].from}–#${blocks[at].to} ${Object.keys(direction.lines).length} 句 ${direction.beats.length} 段 ${((Date.now() - started) / 1000).toFixed(0)}s${missing ? `,漏 ${missing} 句` : ""}`);
+        const hitRate = formatCacheHitRate(config.provider, usage);
+        const usageNote = usage.inputTokens > 0 || usage.outputTokens > 0 || usage.cacheReadTokens > 0
+          ? ` replay=${replayed ? 1 : 0} in=${usage.inputTokens} cached=${usage.cacheReadTokens}(${hitRate}) write=${usage.cacheWriteTokens}`
+          : "";
+        console.log(`[voice-director] ${doc.id} #${blocks[at].from}–#${blocks[at].to} ${Object.keys(direction.lines).length} 句 ${direction.beats.length} 段 ${((Date.now() - started) / 1000).toFixed(0)}s${usageNote}${missing ? `,漏 ${missing} 句` : ""}`);
         await withCurrentScriptGeneration(this.store, generation, () => putJson(this.store, key, direction));
         return direction;
       } catch (error) {
@@ -542,7 +585,11 @@ export class VoiceDirector {
         console.warn(`[voice-director] ${doc.id} #${blocks[at].from}–#${blocks[at].to} 失败:${error instanceof Error ? error.message : String(error)}`);
         return null;
       } finally {
-        this.release();
+        if (acquired) this.release();
+        if (finishWarmup) {
+          this.warmups.delete(warmKey);
+          finishWarmup();
+        }
         this.running.delete(key);
       }
     })();
@@ -560,40 +607,65 @@ export class VoiceDirector {
     return { energy: last.energy, tones: last.tones, sameScene: sceneOf(blocks[at - 1]) === sceneOf(blocks[at]) };
   }
 
-  private async direct(doc: ScriptDoc, block: DirectorBlock, carry: Carry | null, config: AppConfig): Promise<StoredDirection> {
+  private async direct(
+    doc: ScriptDoc,
+    block: DirectorBlock,
+    carry: Carry | null,
+    config: AppConfig,
+    cache: { cacheKey: string; warmKey: string },
+  ): Promise<{ direction: StoredDirection; usage: LlmUsage; replayed: boolean }> {
     const client = this.clientFor(config);
     const context = buildScriptContext(doc);
+    const { cacheKey, warmKey } = cache;
     const byIndex = new Map(doc.paragraphs.map((p) => [p.index, p]));
     let arc = "";
     let beats: Beat[] = [];
     const got = new Map<number, DirectedLine>();
+    const usage: LlmUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+    let replayed = false;
     for (let attempt = 0; attempt < 2; attempt++) {
       const missing = block.lines.filter((i) => !got.has(i));
       if (!missing.length) break;
       // 四十字以上的长台词说戏写整段走向,多给一点预算
       const long = missing.filter((i) => [...(byIndex.get(i)?.text ?? "")].length >= 40).length;
+      const instruction = buildBlockInstruction(doc, block, carry, attempt ? { missing, arc, beats } : undefined);
+      const firstChunkInstruction = this.warmAnchors.get(warmKey);
+      if (shouldReplayFirstChunk(config.model, { firstChunkInstruction, instruction })) replayed = true;
       const result = await client.complete({
         system: DIRECTOR_SYSTEM,
         jsonNote: DIRECTOR_JSON_NOTE,
         schema: DIRECTOR_SCHEMA as unknown as Record<string, unknown>,
         context,
-        cacheKey: promptCacheKey("dir", doc.contentHash),
-        instruction: buildBlockInstruction(doc, block, carry, attempt ? { missing, arc, beats } : undefined),
+        cacheKey,
+        instruction,
+        firstChunkInstruction,
+        firstChunkReply: attempt > 0 ? REPAIR_FIRST_CHUNK_REPLY : DEFAULT_FIRST_CHUNK_REPLY,
         maxOutputTokens: reasoningOutputBudget(Math.max(2_500, missing.length * 280 + long * 200), config.openaiReasoningEffort ?? "high"),
       });
+      usage.inputTokens += result.usage.inputTokens;
+      usage.outputTokens += result.usage.outputTokens;
+      usage.cacheReadTokens += result.usage.cacheReadTokens;
+      usage.cacheWriteTokens += result.usage.cacheWriteTokens;
       const parsed = parseDirection(result.text, missing);
+      if (!firstChunkInstruction && (result.usage.inputTokens > 0 || (!result.truncated && parsed.lines.size > 0))) {
+        this.warmAnchors.set(warmKey, instruction);
+      }
       if (!arc) arc = parsed.arc;
       if (!beats.length) beats = parsed.beats;
       for (const [i, line] of parsed.lines) got.set(i, line);
     }
     if (!got.size) throw new Error("没有返回可用的说戏");
     return {
-      v: DIRECTOR_VERSION,
-      model: config.model,
-      createdAt: new Date().toISOString(),
-      arc,
-      beats,
-      lines: Object.fromEntries([...got].map(([i, line]) => [String(i), line])),
+      direction: {
+        v: DIRECTOR_VERSION,
+        model: config.model,
+        createdAt: new Date().toISOString(),
+        arc,
+        beats,
+        lines: Object.fromEntries([...got].map(([i, line]) => [String(i), line])),
+      },
+      usage,
+      replayed,
     };
   }
 

@@ -4,7 +4,7 @@ import { getJson, putJson } from "../storage/types.ts";
 import type { Paragraph, ScriptDoc } from "../types.ts";
 import { sha256Hex } from "./hash.ts";
 import { createLlmClient } from "./llm.ts";
-import { withLightReasoning } from "./llm-compat.ts";
+import { promptCacheKey, withLightReasoning } from "./llm-compat.ts";
 import type { LlmClient, LlmUsage } from "./llm-types.ts";
 import { withScriptLifecycle } from "./script-lifecycle.ts";
 
@@ -305,6 +305,7 @@ export async function generateClutter(doc: ScriptDoc, config: AppConfig, clientO
       jsonNote: CLUTTER_JSON_NOTE,
       schema: CLUTTER_JSON_SCHEMA,
       context,
+      cacheKey: promptCacheKey("clt", `v${CLUTTER_PROMPT_VERSION}`),
       instruction: "找出开头和结尾的制作信息段号区间。",
       maxOutputTokens: 4_000, // 思考型模型的 reasoning 也计入上限，2000 时约两成被截断
       signal,

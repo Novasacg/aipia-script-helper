@@ -1,14 +1,18 @@
 import type { AppConfig } from "../config.ts";
 import {
   compatibleTemperatureOptions,
+  DEFAULT_FIRST_CHUNK_REPLY,
+  formatFallbackKey,
   isMimoModel,
   isOpenAIChatFormatCompatibilityError,
   openAIProviderOptions,
+  promptCacheKeyRejectionKey,
   reportedServiceTier,
   openAIReasoningOptions,
   openAIResponseFormatOptions,
   reasoningEffortRejectionKey,
   selectOpenAIChatOutput,
+  shouldReplayFirstChunk,
   startWithPromptCacheKeyFallback,
   startWithReasoningEffortFallback,
 } from "./llm-compat.ts";
@@ -44,6 +48,7 @@ function buildOpenAIChatBody(
   sendEffort = true,
   sendCacheKey = true,
 ): Record<string, unknown> {
+  const replayFirstChunk = shouldReplayFirstChunk(config.model, req) ? req.firstChunkInstruction : null;
   return {
     model: config.model,
     ...openAIProviderOptions(config.openaiCompatBaseUrl, sendEffort ? config.openaiReasoningEffort : null, config.codexUltrafast),
@@ -56,7 +61,11 @@ function buildOpenAIChatBody(
     stream_options: { include_usage: true },
     messages: [
       { role: "system", content: `${req.system}\n${req.jsonNote}` },
-      { role: "user", content: `${req.context}\n\n${req.instruction}` },
+      { role: "user", content: `${req.context}\n\n${replayFirstChunk || req.instruction}` },
+      ...(replayFirstChunk ? [
+        { role: "assistant", content: req.firstChunkReply ?? DEFAULT_FIRST_CHUNK_REPLY },
+        { role: "user", content: req.instruction },
+      ] : []),
     ],
   };
 }
@@ -70,8 +79,15 @@ async function startOpenAIChatWithFormatFallback(
   const modes: readonly [OpenAIChatFormatMode, ...OpenAIChatFormatMode[]] = isMimoModel(config.model)
     ? ["prompt"]
     : ["json_object", "prompt"];
-  const effortKey = reasoningEffortRejectionKey("chat", config.openaiCompatBaseUrl, config.model);
-  return startWithPromptCacheKeyFallback(effortKey, Boolean(req.cacheKey), (sendCacheKey) =>
+  const cacheKeyRejection = promptCacheKeyRejectionKey("chat", config.openaiCompatBaseUrl, config.model);
+  const effortKey = reasoningEffortRejectionKey(
+    "chat",
+    config.openaiCompatBaseUrl,
+    config.model,
+    config.openaiReasoningEffort,
+  );
+  const formatKey = formatFallbackKey("chat", config.openaiCompatBaseUrl, config.model, req.schema);
+  return startWithPromptCacheKeyFallback(cacheKeyRejection, Boolean(req.cacheKey), (sendCacheKey) =>
     startWithReasoningEffortFallback(effortKey, (sendEffort) => startWithFormatFallback(modes, (mode) =>
       startLlmStream({
         url,
@@ -84,7 +100,7 @@ async function startOpenAIChatWithFormatFallback(
           "LLM 接口返回了网页而非数据,Base URL 可能填错(应指向 API 地址,通常以 /v1 结尾,如 https://api.xxx.com/v1)",
         signal,
       }),
-    isOpenAIChatFormatCompatibilityError)));
+    isOpenAIChatFormatCompatibilityError, formatKey)));
 }
 
 function consumeOpenAIChatSsePayload(
@@ -134,7 +150,10 @@ function consumeOpenAIChatSsePayload(
         json.usage.prompt_cache_hit_tokens ??
         json.usage.prompt_tokens_details?.cached_tokens ??
         0,
-      cacheWriteTokens: 0,
+      cacheWriteTokens:
+        json.usage.prompt_tokens_details?.cache_write_tokens ??
+        json.usage.prompt_cache_creation_tokens ??
+        0,
     };
   }
 }

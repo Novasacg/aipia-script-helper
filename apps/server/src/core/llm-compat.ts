@@ -1,4 +1,5 @@
-import type { AppConfig, OpenAICompatFormat, OpenAIReasoningEffort } from "../config.ts";
+import type { AppConfig, LlmProvider, OpenAICompatFormat, OpenAIReasoningEffort } from "../config.ts";
+import type { LlmRequest, LlmUsage } from "./llm-types.ts";
 
 const isDeepSeekModel = (model: string) => /^deepseek(?:-|$)/i.test(model.trim());
 // 仅用于兼容上一版已显式发送 effort 的缓存，不作为厂商能力白名单。
@@ -6,6 +7,77 @@ const previouslySentDeepSeekEffort = (model: string) =>
   /^deepseek-(?:flash|v4(?:\.\d+)?-(?:pro|flash))(?:-|$)/i.test(model.trim());
 export const isMimoModel = (model: string) => /^mimo(?:-|$)/i.test(model.trim());
 const isClaudeModel = (model: string) => /(?:^|[\/.])claude(?:[-\/.]|$)|^opus(?:[-\/.]|$)/i.test(model.trim());
+export const isGpt62Model = (model: string) => /(?:^|[/:_-])gpt-6\.2(?:$|[/:_.-])/i.test(model.trim());
+
+export const DEFAULT_FIRST_CHUNK_REPLY = "上一批已完成。";
+export const REPAIR_FIRST_CHUNK_REPLY = "本次任务见下一条。";
+
+/**
+ * GPT-6.2 隐式缓存只在最后一条符合条件的消息结尾写断点；多块复用同一全文时，
+ * 复放首块用户消息并在其后追加本块指令，才能命中首块写下的整本前缀。
+ */
+export function shouldReplayFirstChunk(
+  model: string,
+  req: Pick<LlmRequest, "firstChunkInstruction" | "instruction">,
+): req is Pick<LlmRequest, "instruction"> & { firstChunkInstruction: string } {
+  return Boolean(
+    isGpt62Model(model) &&
+      req.firstChunkInstruction &&
+      req.firstChunkInstruction !== req.instruction,
+  );
+}
+
+/**
+ * 按协议口径计算单次或汇总请求的缓存命中率：
+ * Anthropic 的 inputTokens 不含 cacheRead/cacheWrite，分母须取三项之和；OpenAI/Gemini 的 inputTokens 已含缓存读。
+ */
+export function formatCacheHitRate(provider: LlmProvider, usage: LlmUsage): string {
+  const totalInput = provider === "anthropic"
+    ? usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens
+    : usage.inputTokens;
+  return totalInput > 0 ? `${((usage.cacheReadTokens / totalInput) * 100).toFixed(1)}%` : "n/a";
+}
+
+/** 进程内有界 TTL 锚点记忆：暂停/中断后在缓存有效期内续标或切场说戏时继续复用已预热的首块指令。 */
+export class WarmAnchorCache {
+  readonly #entries = new Map<string, { instruction: string; expiresAt: number }>();
+  readonly #ttlMs: number;
+  readonly #maxEntries: number;
+  readonly #now: () => number;
+
+  constructor(options: { ttlMs?: number; maxEntries?: number; now?: () => number } = {}) {
+    this.#ttlMs = options.ttlMs ?? 20 * 60 * 60_000;
+    this.#maxEntries = Math.max(1, options.maxEntries ?? 200);
+    this.#now = options.now ?? Date.now;
+  }
+
+  get(key: string): string | undefined {
+    const hit = this.#entries.get(key);
+    if (!hit) return undefined;
+    if (hit.expiresAt <= this.#now()) {
+      this.#entries.delete(key);
+      return undefined;
+    }
+    this.#entries.delete(key);
+    this.#entries.set(key, hit);
+    return hit.instruction;
+  }
+
+  set(key: string, instruction: string): void {
+    if (!instruction) return;
+    this.#entries.delete(key);
+    this.#entries.set(key, { instruction, expiresAt: this.#now() + this.#ttlMs });
+    while (this.#entries.size > this.#maxEntries) {
+      const oldest = this.#entries.keys().next().value;
+      if (oldest === undefined || oldest === key) break;
+      this.#entries.delete(oldest);
+    }
+  }
+
+  clear(): void {
+    this.#entries.clear();
+  }
+}
 
 /** Claude/Opus 即使套 OpenAI 兼容协议也会拒绝 temperature。 */
 export function compatibleTemperatureOptions(model: string, temperature?: number): Record<string, number> {
@@ -95,13 +167,60 @@ export function isReasoningEffortCompatibilityError(err: unknown): boolean {
   return badRequest && /(reasoning_effort|reasoning\.effort|reasoning|effort)/i.test(msg);
 }
 
-// 进程内记住已拒绝 effort 的 (协议,端点,模型),后续请求直接不发,避免每组标注都先吃一次 400。
-const rejectedReasoningEffort = new Set<string>();
-const rejectedPromptCacheKey = new Set<string>();
+// 进程内按短 TTL 记住已拒绝的参数，避免每组标注都先吃 400，同时防止偶发 400 永久关掉缓存键或思考档位。
+const REJECTION_TTL_MS = 15 * 60_000;
+const rejectedReasoningEffort = new Map<string, number>();
+const rejectedPromptCacheKey = new Map<string, number>();
 const MAX_REMEMBERED_REJECTIONS = 200;
 
-export function reasoningEffortRejectionKey(protocol: string, baseUrl: string, model: string): string {
+function isRememberedRejection(store: Map<string, number>, key: string): boolean {
+  const expiresAt = store.get(key);
+  if (expiresAt === undefined) return false;
+  if (expiresAt > Date.now()) return true;
+  store.delete(key);
+  return false;
+}
+
+function rememberRejection(store: Map<string, number>, key: string): void {
+  store.delete(key);
+  store.set(key, Date.now() + REJECTION_TTL_MS);
+  while (store.size > MAX_REMEMBERED_REJECTIONS) {
+    const oldest = store.keys().next().value;
+    if (oldest === undefined || oldest === key) break;
+    store.delete(oldest);
+  }
+}
+
+export function reasoningEffortRejectionKey(
+  protocol: string,
+  baseUrl: string,
+  model: string,
+  effort?: string | null,
+): string {
+  return effort ? `${protocol}|${baseUrl}|${model}|${effort}` : `${protocol}|${baseUrl}|${model}`;
+}
+
+export function promptCacheKeyRejectionKey(protocol: string, baseUrl: string, model: string): string {
   return `${protocol}|${baseUrl}|${model}`;
+}
+
+function stableShortHash(input: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36);
+}
+
+/** 按协议、端点、模型和 schema 指纹隔离格式降级记忆，单个任务的 schema 异常不波及其他任务。 */
+export function formatFallbackKey(
+  protocol: string,
+  baseUrl: string,
+  model: string,
+  schema: Record<string, unknown>,
+): string {
+  return `${protocol}|${baseUrl}|${model}|${stableShortHash(JSON.stringify(schema))}`;
 }
 
 /** 生成 <=64 ASCII 字符的稳定前缀缓存键,同一剧本同任务的所有分块共享同一键。 */
@@ -144,14 +263,13 @@ export async function startWithReasoningEffortFallback<T>(
   start: (sendEffort: boolean) => Promise<T>,
   isCompatibilityError = isReasoningEffortCompatibilityError,
 ): Promise<T> {
-  if (rejectedReasoningEffort.has(key)) return start(false);
+  if (isRememberedRejection(rejectedReasoningEffort, key)) return start(false);
   try {
     return await start(true);
   } catch (err) {
     if (!isCompatibilityError(err)) throw err;
     const result = await start(false);
-    if (rejectedReasoningEffort.size >= MAX_REMEMBERED_REJECTIONS) rejectedReasoningEffort.clear();
-    rejectedReasoningEffort.add(key);
+    rememberRejection(rejectedReasoningEffort, key);
     return result;
   }
 }
@@ -164,14 +282,13 @@ export async function startWithPromptCacheKeyFallback<T>(
   hasCacheKey: boolean,
   start: (sendCacheKey: boolean) => Promise<T>,
 ): Promise<T> {
-  if (!hasCacheKey || rejectedPromptCacheKey.has(key)) return start(false);
+  if (!hasCacheKey || isRememberedRejection(rejectedPromptCacheKey, key)) return start(false);
   try {
     return await start(true);
   } catch (err) {
     if (!isPromptCacheKeyCompatibilityError(err)) throw err;
     const result = await start(false);
-    if (rejectedPromptCacheKey.size >= MAX_REMEMBERED_REJECTIONS) rejectedPromptCacheKey.clear();
-    rejectedPromptCacheKey.add(key);
+    rememberRejection(rejectedPromptCacheKey, key);
     return result;
   }
 }

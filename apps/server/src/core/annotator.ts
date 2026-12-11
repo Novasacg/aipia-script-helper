@@ -1,8 +1,18 @@
 import { z } from "zod";
 import type { AppConfig, OpenAIReasoningEffort } from "../config.ts";
 import type { AnnotationDoc, AnnotationItem, ScriptDoc, StoredIntensityCurve } from "../types.ts";
+import { sha256Hex } from "./hash.ts";
 import { createLlmClient } from "./llm.ts";
-import { llmReasoningFingerprint, promptCacheKey, reasoningOutputBudget } from "./llm-compat.ts";
+import {
+  DEFAULT_FIRST_CHUNK_REPLY,
+  formatCacheHitRate,
+  llmReasoningFingerprint,
+  promptCacheKey,
+  reasoningOutputBudget,
+  REPAIR_FIRST_CHUNK_REPLY,
+  shouldReplayFirstChunk,
+  WarmAnchorCache,
+} from "./llm-compat.ts";
 import type { LlmClient, LlmContextCache, LlmUsage } from "./llm-types.ts";
 import {
   ANNOTATION_JSON_SCHEMA,
@@ -59,6 +69,13 @@ const CHECKPOINT_MAX_ITEMS = 96;
 const CHECKPOINT_MAX_DELAY_MS = 30_000;
 /** 5 = 全文上下文 + 统一输出格式；空值/超长/错误行号不再作为成功条目。 */
 export const ANNOTATION_PIPELINE_VERSION = 5;
+
+const annotationWarmAnchors = new WarmAnchorCache();
+
+/** 仅供测试复位标注首块缓存锚点记忆。 */
+export function resetAnnotationWarmAnchors(): void {
+  annotationWarmAnchors.clear();
+}
 
 /**
  * 标注 partial 的自适应落盘节流器。
@@ -168,7 +185,13 @@ class AsyncQueue<T> {
 async function requestChunk(
   client: LlmClient,
   doc: ScriptDoc,
+  provider: AppConfig["provider"],
+  model: string,
   context: string,
+  cacheKey: string,
+  chunkIndex: number,
+  totalChunks: number,
+  attempt: number,
   indices: number[],
   usage: LlmUsage,
   onItem: (index: number, item: AnnotationItem) => void,
@@ -179,9 +202,21 @@ async function requestChunk(
   curve?: IntensityCurve,
   contextCacheName?: string,
   firstChunkInstruction?: string,
-): Promise<{ received: Set<number>; instruction: string }> {
+  onWarmAnchor?: (instruction: string) => void,
+): Promise<{ received: Set<number>; instruction: string; truncated: boolean }> {
   const wanted = new Set(indices);
   const received = new Set<number>();
+  const instruction = buildChunkInstruction(doc, indices, curve && ((index) => {
+    const point = curve.get(index);
+    return point ? curveTag(point) : "";
+  }))
+    + (curve ? CURVE_INSTRUCTION_NOTE : "") + buildHintNote(hint) + (repair ? ANNOTATION_REPAIR_NOTE : "");
+  let anchored = Boolean(firstChunkInstruction);
+  const markAnchored = () => {
+    if (anchored) return;
+    anchored = true;
+    onWarmAnchor?.(instruction);
+  };
   const acceptObject = (obj: unknown) => {
     const parsed = AnnotationOut.safeParse(obj);
     if (!parsed.success) return;
@@ -190,25 +225,24 @@ async function requestChunk(
     const item = normalizeAnnotationItem(a);
     if (!item) return;
     received.add(a.index);
+    // 流式阶段已收到有效条目，说明上游预填充已完成并写下前缀缓存；即便随后断流也可安全复用锚点。
+    markAnchored();
     onItem(a.index, item);
   };
   const parser = new StreamArrayParser(acceptObject);
 
-  const instruction = buildChunkInstruction(doc, indices, curve && ((index) => {
-    const point = curve.get(index);
-    return point ? curveTag(point) : "";
-  }))
-    + (curve ? CURVE_INSTRUCTION_NOTE : "") + buildHintNote(hint) + (repair ? ANNOTATION_REPAIR_NOTE : "");
+  const replay = shouldReplayFirstChunk(model, { firstChunkInstruction, instruction });
   const result = await client.complete(
     {
       system: SYSTEM_PROMPT,
       jsonNote: JSON_FORMAT_NOTE,
       schema: ANNOTATION_JSON_SCHEMA,
       context,
-      cacheKey: promptCacheKey("ann", doc.contentHash),
+      cacheKey,
       ...(contextCacheName ? { contextCacheName } : {}),
       instruction,
       firstChunkInstruction,
+      firstChunkReply: repair ? REPAIR_FIRST_CHUNK_REPLY : DEFAULT_FIRST_CHUNK_REPLY,
       // 可见输出约 360 token/行(三项 + voice),phrasing 再把台词抄一遍(按字数加),封顶 10k;
       // 再按思考强度追加 reasoning 余量,防止高强度时被截断。
       maxOutputTokens: reasoningOutputBudget(Math.min(10_000, Math.max(1_600, indices.length * 360 + phrasingTokens(doc, indices))), effort),
@@ -219,11 +253,20 @@ async function requestChunk(
   if (result.text) {
     for (const obj of annotationObjectsFromText(result.text)) acceptObject(obj);
   }
+  if (result.usage.inputTokens > 0 || (!result.truncated && received.size > 0)) {
+    markAnchored();
+  }
   usage.inputTokens += result.usage.inputTokens;
   usage.outputTokens += result.usage.outputTokens;
   usage.cacheReadTokens += result.usage.cacheReadTokens;
   usage.cacheWriteTokens += result.usage.cacheWriteTokens;
-  return { received, instruction };
+  if (result.usage.inputTokens > 0 || result.usage.outputTokens > 0 || result.usage.cacheReadTokens > 0) {
+    const hitRate = formatCacheHitRate(provider, result.usage);
+    console.log(
+      `[annotate] ${doc.id} chunk=${chunkIndex + 1}/${totalChunks} attempt=${attempt + 1} lines=${received.size}/${indices.length} model=${model} replay=${replay ? 1 : 0} in=${result.usage.inputTokens} cached=${result.usage.cacheReadTokens}(${hitRate}) write=${result.usage.cacheWriteTokens} out=${result.usage.outputTokens} ${result.timing?.totalMs ?? 0}ms${result.truncated ? " truncated" : ""}`,
+    );
+  }
+  return { received, instruction, truncated: result.truncated };
 }
 
 /** phrasing 照抄台词的输出量:一个汉字约 1.5 token(含停连记号);四十字以上的长台词 voice 要写整段走向,再多约 200 token */
@@ -326,6 +369,7 @@ export async function* annotateScript(
 
   const chunks = buildAnnotationChunks(todo, config);
   const context = buildAnnotationContext(doc);
+  const cacheKey = promptCacheKey("ann", await sha256Hex(context));
 
   const usage: LlmUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
 
@@ -344,9 +388,15 @@ export async function* annotateScript(
   let contextCache: LlmContextCache | null = null;
   // 冷启动预热闸门:显式缓存未建立时先单独跑完首块写稳 KV 前缀缓存,再放行并发预取,避免多块同时 miss。
   let cacheWarmed = false;
+  let anchorKey = "";
   let firstChunkInstruction: string | undefined;
+  const recordWarmAnchor = (instruction: string) => {
+    if (firstChunkInstruction) return;
+    firstChunkInstruction = instruction;
+    if (anchorKey) annotationWarmAnchors.set(anchorKey, instruction);
+  };
 
-  const startChunkJob = (chunk: number[]): ChunkJob => {
+  const startChunkJob = (chunkIndex: number, chunk: number[]): ChunkJob => {
     const queue = new AsyncQueue<{ id: string; item: AnnotationItem }>();
     const ready = new Map<number, { id: string; item: AnnotationItem }>();
     let nextPosition = 0;
@@ -381,10 +431,16 @@ export async function* annotateScript(
         for (let attempt = 0; attempt < 2; attempt++) {
           ensureNotAborted();
           try {
-            const { received, instruction } = await requestChunk(
+            const { received } = await requestChunk(
               client,
               doc,
+              config.provider,
+              config.model,
               context,
+              cacheKey,
+              chunkIndex,
+              chunks.length,
+              attempt,
               pending,
               usage,
               onItem,
@@ -395,10 +451,8 @@ export async function* annotateScript(
               curve,
               contextCache?.name,
               firstChunkInstruction,
+              recordWarmAnchor,
             );
-            if (chunk === chunks[0] && attempt === 0 && received.size === chunk.length) {
-              firstChunkInstruction = instruction;
-            }
             // 若上次全部条目已到但缺少协议终态，重请求仍须确认完整输出，不能以空响应洗成成功。
             if (verificationError && pending.some((index) => !received.has(index))) throw verificationError;
           } catch (error) {
@@ -427,7 +481,7 @@ export async function* annotateScript(
     ensureNotAborted();
     const limit = cacheWarmed ? prefetchLimit : 1;
     while (nextChunkToStart < chunks.length && jobs.size < limit) {
-      jobs.set(nextChunkToStart, startChunkJob(chunks[nextChunkToStart]));
+      jobs.set(nextChunkToStart, startChunkJob(nextChunkToStart, chunks[nextChunkToStart]));
       nextChunkToStart += 1;
     }
   };
@@ -447,6 +501,9 @@ export async function* annotateScript(
       }
       if (curve) yield { type: "curve", curve: storeCurve(curve) };
     }
+    const curveKey = curve ? await sha256Hex(JSON.stringify(storeCurve(curve))) : "";
+    anchorKey = `${cacheKey}|${annotationConfigFingerprint(config)}|${(hint ?? "").trim()}|${curveKey}`;
+    firstChunkInstruction = annotationWarmAnchors.get(anchorKey);
     if (chunks.length >= 2 && client.createContextCache) {
       try {
         contextCache = await client.createContextCache({
@@ -465,7 +522,7 @@ export async function* annotateScript(
       ensureNotAborted();
       yield { type: "progress", done, total, chunk: chunkIndex + 1, chunks: chunks.length };
       fillPrefetch();
-      const job = jobs.get(chunkIndex) ?? startChunkJob(chunk);
+      const job = jobs.get(chunkIndex) ?? startChunkJob(chunkIndex, chunk);
       jobs.set(chunkIndex, job);
 
       for (let next = await job.queue.next(); next !== null; next = await job.queue.next()) {

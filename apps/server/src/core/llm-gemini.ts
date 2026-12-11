@@ -1,6 +1,6 @@
 import type { AppConfig } from "../config.ts";
 import {
-  compatibleTemperatureOptions, geminiAuthHeaders, geminiThinkingLevel, isGeminiCachedContentError,
+  compatibleTemperatureOptions, formatFallbackKey, geminiAuthHeaders, geminiThinkingLevel, isGeminiCachedContentError,
   isGeminiFormatCompatibilityError, isGeminiThinkingCompatibilityError, reasoningEffortRejectionKey,
   startWithReasoningEffortFallback,
 } from "./llm-compat.ts";
@@ -17,10 +17,12 @@ const GEMINI_EXPLICIT_CACHE_CREATE_TIMEOUT_MS = 12_000;
 const GEMINI_EXPLICIT_CACHE_DELETE_TIMEOUT_MS = 5_000;
 const MAX_UNSUPPORTED_EXPLICIT_CACHE = 200;
 const unsupportedGeminiExplicitCache = new Set<string>();
+const expiredGeminiContextCaches = new Set<string>();
 
 /** 仅供测试复位 Gemini 显式缓存支持状态记忆。 */
 export function resetGeminiExplicitCacheSupport(): void {
   unsupportedGeminiExplicitCache.clear();
+  expiredGeminiContextCaches.clear();
 }
 
 function explicitCacheSupportKey(baseUrl: string, model: string): string {
@@ -188,7 +190,8 @@ async function startGeminiWithFormatFallback(
 ): Promise<Response> {
   const modes = ["schema", "json", "prompt"] as const;
   const level = geminiThinkingLevel(config.openaiReasoningEffort);
-  const key = reasoningEffortRejectionKey(`gemini:${level}`, config.openaiCompatBaseUrl, config.model);
+  const key = reasoningEffortRejectionKey("gemini", config.openaiCompatBaseUrl, config.model, level);
+  const formatKey = formatFallbackKey("gemini", config.openaiCompatBaseUrl, config.model, req.schema);
   const start = (cachedContentName: string | null) =>
     startWithFormatFallback(modes, (mode) => startWithReasoningEffortFallback(key, (sendEffort) =>
       startLlmStream({
@@ -202,14 +205,19 @@ async function startGeminiWithFormatFallback(
           "LLM 接口返回了网页而非数据,Base URL 可能填错(Gemini 格式通常以 /v1beta 结尾)",
         signal,
       }), isGeminiThinkingCompatibilityError),
-    isGeminiFormatCompatibilityError);
+    isGeminiFormatCompatibilityError, formatKey);
 
-  if (!req.contextCacheName) return start(null);
+  const expiredKey = req.contextCacheName ? `${config.openaiCompatBaseUrl}|${req.contextCacheName}` : "";
+  if (!req.contextCacheName || expiredGeminiContextCaches.has(expiredKey)) return start(null);
   try {
     return await start(req.contextCacheName);
   } catch (error) {
-    // 显式缓存在长本中途过期或被拒绝时,无缝退回内联完整上下文重试一次。
+    // 显式缓存在长本中途过期或被拒绝时,按端点+资源名记下失效状态让同作业后续块直接内联,避免每块反复撞 400/404。
     if (!isGeminiCachedContentError(error)) throw error;
+    if (expiredGeminiContextCaches.size >= MAX_UNSUPPORTED_EXPLICIT_CACHE) {
+      expiredGeminiContextCaches.clear();
+    }
+    expiredGeminiContextCaches.add(expiredKey);
     return start(null);
   }
 }

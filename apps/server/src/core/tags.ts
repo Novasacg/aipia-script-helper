@@ -6,7 +6,7 @@ import type { ScriptDoc } from "../types.ts";
 import { sha256Hex } from "./hash.ts";
 import { parseJsonObject } from "./json-repair.ts";
 import { createLlmClient } from "./llm.ts";
-import { withLightReasoning } from "./llm-compat.ts";
+import { promptCacheKey, withLightReasoning } from "./llm-compat.ts";
 import type { LlmClient, LlmUsage } from "./llm-types.ts";
 import { ScopedSerialLock } from "./serial-lock.ts";
 import { withScriptLifecycle } from "./script-lifecycle.ts";
@@ -250,6 +250,7 @@ export async function generateTags(
       jsonNote: TAG_JSON_NOTE,
       schema: TAG_JSON_SCHEMA,
       context,
+      cacheKey: promptCacheKey("tag", `v${TAG_PROMPT_VERSION}`),
       instruction: "给这部剧本打时代与类型标签。",
       maxOutputTokens: 4_000,
       signal,

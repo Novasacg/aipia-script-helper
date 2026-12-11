@@ -1,9 +1,13 @@
 import type { AppConfig } from "../config.ts";
 import {
+  DEFAULT_FIRST_CHUNK_REPLY,
+  formatFallbackKey,
   isResponsesFormatCompatibilityError,
   openAIResponsesOptions,
+  promptCacheKeyRejectionKey,
   reportedServiceTier,
   reasoningEffortRejectionKey,
+  shouldReplayFirstChunk,
   startWithPromptCacheKeyFallback,
   startWithReasoningEffortFallback,
 } from "./llm-compat.ts";
@@ -38,9 +42,8 @@ function buildOpenAIResponsesBody(
   sendEffort = true,
   sendCacheKey = true,
 ): Record<string, unknown> {
-  // 内网 CPA 复用已完成的首条用户消息，再追加本块指令；不重复发送剧本或历史输出。
-  const replayFirstChunk = config.openaiCompatBaseUrl === "http://127.0.0.1:8317/v1"
-    && config.model === "gpt-6.2-astra" && req.firstChunkInstruction;
+  // GPT-6.2 隐式缓存在末条合格消息处落断点：后续块复放首块用户消息，再追加本块指令。
+  const replayFirstChunk = shouldReplayFirstChunk(config.model, req) ? req.firstChunkInstruction : null;
   const body: Record<string, unknown> = {
     model: config.model,
     ...openAIResponsesOptions(config.openaiCompatBaseUrl, sendEffort ? config.openaiReasoningEffort : null, config.codexUltrafast),
@@ -52,7 +55,7 @@ function buildOpenAIResponsesBody(
       { role: "system", content: `${req.system}\n${req.jsonNote}` },
       { role: "user", content: `${req.context}\n\n${replayFirstChunk || req.instruction}` },
       ...(replayFirstChunk ? [
-        { role: "assistant", content: "上一批已完成。" },
+        { role: "assistant", content: req.firstChunkReply ?? DEFAULT_FIRST_CHUNK_REPLY },
         { role: "user", content: req.instruction },
       ] : []),
     ],
@@ -79,8 +82,15 @@ async function startResponsesWithFormatFallback(
   signal: AbortSignal,
 ): Promise<Response> {
   const modes = ["json_schema", "json_object", "prompt"] as const;
-  const effortKey = reasoningEffortRejectionKey("responses", config.openaiCompatBaseUrl, config.model);
-  return startWithPromptCacheKeyFallback(effortKey, Boolean(req.cacheKey), (sendCacheKey) =>
+  const cacheKeyRejection = promptCacheKeyRejectionKey("responses", config.openaiCompatBaseUrl, config.model);
+  const effortKey = reasoningEffortRejectionKey(
+    "responses",
+    config.openaiCompatBaseUrl,
+    config.model,
+    config.openaiReasoningEffort,
+  );
+  const formatKey = formatFallbackKey("responses", config.openaiCompatBaseUrl, config.model, req.schema);
+  return startWithPromptCacheKeyFallback(cacheKeyRejection, Boolean(req.cacheKey), (sendCacheKey) =>
     startWithReasoningEffortFallback(effortKey, (sendEffort) => startWithFormatFallback(modes, (mode) =>
       startLlmStream({
         url,
@@ -93,20 +103,21 @@ async function startResponsesWithFormatFallback(
           "LLM 接口返回了网页而非数据,Base URL 可能填错(应指向 API 地址,通常以 /v1 结尾,如 https://api.xxx.com/v1)",
         signal,
       }),
-    isResponsesFormatCompatibilityError)));
+    isResponsesFormatCompatibilityError, formatKey)));
 }
 
 function readResponseUsage(usageJson: unknown): LlmUsage {
   const usage = usageJson as {
     input_tokens?: number;
     output_tokens?: number;
-    input_tokens_details?: { cached_tokens?: number };
+    cache_creation_input_tokens?: number;
+    input_tokens_details?: { cached_tokens?: number; cache_write_tokens?: number };
   };
   return {
     inputTokens: usage?.input_tokens ?? 0,
     outputTokens: usage?.output_tokens ?? 0,
     cacheReadTokens: usage?.input_tokens_details?.cached_tokens ?? 0,
-    cacheWriteTokens: 0,
+    cacheWriteTokens: usage?.input_tokens_details?.cache_write_tokens ?? usage?.cache_creation_input_tokens ?? 0,
   };
 }
 

@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { AppConfig } from "../config.ts";
 import { parseJsonObject } from "./json-repair.ts";
 import { createLlmClient } from "./llm.ts";
-import { withLightReasoning } from "./llm-compat.ts";
+import { promptCacheKey, withLightReasoning } from "./llm-compat.ts";
 import type { LlmClient } from "./llm-types.ts";
 import { splitTextChunks } from "./text-chunks.ts";
 import {
@@ -88,6 +88,7 @@ async function structureChunk(
     jsonNote: STRUCTURE_JSON_NOTE,
     schema: STRUCTURE_JSON_SCHEMA,
     context: `<script_text>\n${chunk}\n</script_text>`,
+    cacheKey: promptCacheKey("str", "v1"),
     instruction: buildStructureInstruction(roleOrder),
     signal,
   });

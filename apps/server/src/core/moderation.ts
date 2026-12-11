@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { AppConfig } from "../config.ts";
 import { createLlmClient } from "./llm.ts";
-import { withLightReasoning } from "./llm-compat.ts";
+import { promptCacheKey, withLightReasoning } from "./llm-compat.ts";
 import { parseJsonValue } from "./json-repair.ts";
 import { splitTextChunks } from "./text-chunks.ts";
 import {
@@ -59,6 +59,7 @@ async function moderateChunk(
     jsonNote: MODERATION_JSON_NOTE,
     schema: MODERATION_JSON_SCHEMA,
     context: `<script_text>\n${chunk}\n</script_text>`,
+    cacheKey: promptCacheKey("mod", "v1"),
     instruction: "审核 <script_text> 里的剧本文本能否公开托管,输出 verdict/category/reason。",
     signal,
   });

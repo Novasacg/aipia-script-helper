@@ -322,7 +322,8 @@ export async function reviewScript(
     jsonNote: REVIEW_JSON_NOTE,
     schema: REVIEW_JSON_SCHEMA,
     context: buildAnalysisContext(doc),
-    cacheKey: promptCacheKey("rev", doc.contentHash),
+    // 单次全本评估按任务+提示词版本共用路由键，让长评审系统提示词跨剧本复用，同本重试仍落在同桶。
+    cacheKey: promptCacheKey("rev", `v${REVIEW_PROMPT_VERSION}`),
     instruction: buildReviewInstruction(doc),
     maxOutputTokens: Math.max(24_000, reasoningOutputBudget(16_000, config.openaiReasoningEffort)),
     signal,

@@ -18,7 +18,12 @@ export function createAnthropicClient(config: AppConfig): LlmClient {
   return {
     async complete(req, onDelta) {
       const timing = createTimingTracker(onDelta);
-      const effortKey = reasoningEffortRejectionKey("anthropic", config.anthropicBaseUrl, config.model);
+      const effortKey = reasoningEffortRejectionKey(
+        "anthropic",
+        config.anthropicBaseUrl,
+        config.model,
+        config.openaiReasoningEffort,
+      );
       // 部分中转/旧模型不认 output_config.effort:被明确拒绝(400 点名 effort)时去掉它重发一次。
       // 拒绝发生在出任何文本之前,重发不会重复上屏。
       return startWithReasoningEffortFallback(effortKey, async (sendEffort) => {

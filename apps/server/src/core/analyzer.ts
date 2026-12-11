@@ -74,7 +74,7 @@ export async function analyzeScript(
     jsonNote: ANALYSIS_JSON_NOTE,
     schema: ANALYSIS_JSON_SCHEMA,
     context: buildAnalysisContext(doc),
-    cacheKey: promptCacheKey("ana", doc.contentHash),
+    cacheKey: promptCacheKey("ana", `v${ANALYSIS_PROMPT_VERSION}`),
     instruction: buildAnalysisInstruction(doc),
     // 思考型兼容模型把 reasoning 也计入此上限;这只是上限,正文短了不会多花,留足余量给思考。
     // high 及以下保持 24k;xhigh/max 按思考强度追加余量(只加不减)。

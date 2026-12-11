@@ -33,9 +33,9 @@ const pdfWorkerCsp = [
   ["connect-src 'self'", fontCdn?.origin].filter(Boolean).join(" "),
 ].join("; ");
 
-// tags: 命名空间会被每日 04:00 独立 cron 进程更新，配 60 秒 TTL 即可自动感知，其余命名空间全部写穿一致。
+// tags: 与 clutter: 命名空间会被每日 04:00 独立 cron 进程更新，配 60 秒 TTL 即可自动感知，其余命名空间全部写穿一致。
 const store = new CachedStore(new FsStore(config.dataDir), {
-  namespaceTtlMs: { tags: 60_000 },
+  namespaceTtlMs: { tags: 60_000, clutter: 60_000 },
 });
 // 启动迁移(均幂等):先作废旧版明文书签凭据(要按父会话认出归属账号),再把明文会话键改存为哈希键。
 void purgeLegacyBookmarkletSessions(store).then(({ removed, flagged }) => {

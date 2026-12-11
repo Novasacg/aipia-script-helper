@@ -185,7 +185,7 @@ export async function planIntensityCurve(
     jsonNote: INTENSITY_PLAN_JSON_NOTE,
     schema: INTENSITY_PLAN_SCHEMA,
     context,
-    cacheKey: promptCacheKey("crv", doc.contentHash),
+    cacheKey: promptCacheKey("crv", `v${CURVE_VERSION}`),
     instruction: buildIntensityPlanInstruction(doc),
     maxOutputTokens: reasoningOutputBudget(Math.min(12_000, Math.max(1_600, count * 30)), effort),
     signal,
