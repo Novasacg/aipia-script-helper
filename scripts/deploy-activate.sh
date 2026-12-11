@@ -67,8 +67,8 @@ if systemctl is-active --quiet pia-tag-backfill.service; then echo "回填任务
 switched=1
 systemctl stop pia
 cp -a --reflink=auto .env .data "$backup/"
-files=(apps packages public scripts test node_modules package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.json vite.config.ts playwright.config.ts vibestart.jsonc README.md AGENTS.md .gitignore .env.example RELEASE)
-for path in "${files[@]}" src package-lock.json; do
+files=(apps packages public scripts test node_modules package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.json vite.config.ts playwright.config.ts README.md .gitignore .env.example RELEASE)
+for path in "${files[@]}" src package-lock.json vibestart.jsonc AGENTS.md; do
   if [[ -e $path || -L $path ]]; then mv "$path" "$backup/program/"; saved+=("$path"); fi
 done
 for path in "${files[@]}"; do mv "$stage/$path" .; installed+=("$path"); done

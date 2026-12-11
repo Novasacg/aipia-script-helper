@@ -35,7 +35,7 @@ COPYFILE_DISABLE=1 tar czf "$archive" --exclude=node_modules --exclude='.DS_Stor
   apps/server/{package.json,tsconfig.json,vite.config.ts,src,dist,test} packages/config \
   public scripts/{deploy.sh,deploy-activate.sh,eval-ai-prob.ts} test/ui \
   package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.json vite.config.ts playwright.config.ts \
-  vibestart.jsonc README.md AGENTS.md .gitignore .env.example -C "$stage" RELEASE
+  README.md .gitignore .env.example -C "$stage" RELEASE
 tar tzf "$archive" > "$stage/files"
 for file in apps/server/dist/index.mjs apps/server/src/cli/backfill-tags.ts public/index.html pnpm-lock.yaml RELEASE; do
   grep -Fxq "$file" "$stage/files" || { echo "发布包缺少 $file" >&2; exit 1; }
