@@ -14,7 +14,7 @@
 <link rel="stylesheet" href="/css/base.css?v=8">
 <link rel="stylesheet" href="/css/app.css?v=127">
 <link rel="stylesheet" href="/css/shelf.css?v=7">
-<link rel="modulepreload" href="/js/main.js?v=171">
+<link rel="modulepreload" href="/js/main.js?v=172">
 <link rel="modulepreload" href="/js/shelf.js?v=17">
 <link rel="modulepreload" href="/js/api.js?v=41">
 <link rel="modulepreload" href="/js/book-cover.js?v=5">
@@ -24,14 +24,14 @@
 <link rel="modulepreload" href="/js/request-scope.js?v=1">
 <link rel="modulepreload" href="/js/http.js?v=1">
 <link rel="modulepreload" href="/js/session.js?v=3">
-<script type="module" src="/js/main.js?v=171"></script>
+<script type="module" src="/js/main.js?v=172"></script>
 </template>
 <template id="reader-assets">
-<link id="reader-css" rel="stylesheet" href="/css/reader.css?v=1">
+<link id="reader-css" rel="stylesheet" href="/css/reader.css?v=2">
 <link id="site-fonts" rel="stylesheet" href="/css/font-assets.css?v=2" media="print">
-<link rel="modulepreload" href="/js/reader-controller.js?v=3">
+<link rel="modulepreload" href="/js/reader-controller.js?v=4">
 <link rel="modulepreload" href="/js/analysis-panel.js?v=17">
-<link rel="modulepreload" href="/js/reader.js?v=18">
+<link rel="modulepreload" href="/js/reader.js?v=19">
 <link rel="modulepreload" href="/js/annotations.js?v=23">
 <link rel="modulepreload" href="/js/roles.js?v=4">
 <link rel="modulepreload" href="/js/reader-font.js?v=6">
@@ -284,8 +284,8 @@
     <div id="ann-meter" class="ann-meter" aria-hidden="true" hidden><i></i></div>
   </header>
 
-  <div id="content">
-    <main id="reader-col">
+  <div class="rehearsal-workspace">
+    <main id="reader-col" aria-labelledby="reader-title">
       <header id="reader-header" hidden>
         <div class="title-row">
           <h1 id="reader-title"></h1>

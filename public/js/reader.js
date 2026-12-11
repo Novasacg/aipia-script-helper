@@ -33,7 +33,15 @@ export function renderScript(container, doc) {
   // 制作信息(编剧/CV 名单、版权、招募群等)只在显示层收进一行可展开的折叠;段落和编号不变
   const clutterRanges = Array.isArray(doc.clutter?.ranges) ? doc.clutter.ranges : [];
   const rangeOf = (index) => clutterRanges.find((r) => index >= r.start && index <= r.end) ?? null;
-  const frag = document.createDocumentFragment();
+  const cues = document.createElement("ol");
+  cues.className = "script-cues";
+  cues.setAttribute("role", "list");
+  cues.setAttribute("aria-label", "剧本演绎顺序");
+  function appendCue(element) {
+    const item = document.createElement("li");
+    item.append(element);
+    cues.append(item);
+  }
   let fold = null;
 
   for (const p of doc.paragraphs) {
@@ -190,7 +198,7 @@ export function renderScript(container, doc) {
     const range = rangeOf(p.index);
     if (!range) {
       fold = null;
-      frag.appendChild(el);
+      appendCue(el);
       continue;
     }
     if (!fold || fold.range !== range) {
@@ -199,14 +207,14 @@ export function renderScript(container, doc) {
       const summary = document.createElement("summary");
       summary.className = "clutter-summary";
       details.append(summary);
-      frag.appendChild(details);
+      appendCue(details);
       fold = { range, details, summary, count: 0 };
     }
     fold.details.append(el);
     if (p.type !== "boundary") fold.count++;
     fold.summary.textContent = `制作信息 · ${fold.count} 段`;
   }
-  container.appendChild(frag);
+  if (cues.childElementCount) container.append(cues);
   return { lineEls };
 }
 

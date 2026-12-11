@@ -162,7 +162,7 @@ body.has-ann-content .bar-toggles { display: flex; }
 body.reader-bold #reader { -webkit-text-stroke: 0.3px currentColor; }
 
 /* ── 阅读区:一张纸(页头 + 正文),宽屏右侧是分析栏 ── */
-#content {
+.rehearsal-workspace {
   display: flex; gap: clamp(16px, 1.6vw, 28px); justify-content: center; align-items: flex-start;
   max-width: 1320px; margin: 0 auto; padding: clamp(12px, 1.6vw, 28px) clamp(8px, 1.5vw, 24px) 96px;
 }
@@ -217,6 +217,7 @@ body.reader-bold #reader { -webkit-text-stroke: 0.3px currentColor; }
   overflow-wrap: break-word;
 }
 #reader-header[hidden] + #reader { border-top: 1px solid var(--line); border-radius: 16px; }
+.script-cues { margin: 0; padding: 0; list-style: none; }
 #reader:empty { display: none; }
 .empty-state { color: var(--muted); text-align: center; padding: 44px 0; font-size: 13px; line-height: 1.9; }
 .empty-state::before {
@@ -226,7 +227,7 @@ body.reader-bold #reader { -webkit-text-stroke: 0.3px currentColor; }
   box-shadow: 0 8px 18px -10px rgba(42, 39, 34, 0.35);
 }
 /* 跳转目标(上次读到的位置、我的下一句)停在顶栏下方 */
-#reader > *, #reader .dialogue { scroll-margin-top: calc(var(--bar-h) + 14px); }
+.script-cues > li > *, #reader .dialogue { scroll-margin-top: calc(var(--bar-h) + 14px); }
 
 /* 我的下一句 / 上一句:贴在正文栏右下角,滚动时一直在手边 */
 .mine-nav {
@@ -259,13 +260,13 @@ body.reader-bold #reader { -webkit-text-stroke: 0.3px currentColor; }
 
 /* ── 正文段落 ── */
 /* 长剧本性能:屏幕外的台词/段落跳过渲染(不支持的浏览器自动降级为正常渲染) */
-#reader > .line-block, #reader > .para { content-visibility: auto; contain-intrinsic-size: auto 48px; }
+#reader .script-cues > li > .line-block, #reader .script-cues > li > .para { content-visibility: auto; contain-intrinsic-size: auto 48px; }
 .para { margin: 0 0 12px; line-height: 1.9; font-size: 1em; overflow-wrap: break-word; }
 .narration { color: var(--ink-soft); line-height: 1.85; }
 /* 居中的署名/鸣谢/版权行:收紧行距,别让开头的制作信息占满一屏 */
 .narration.center { margin-bottom: 4px; font-size: 0.94em; line-height: 1.7; }
 .heading { text-align: center; font-weight: 600; margin: 20px 0 10px; font-size: 1.08em; letter-spacing: 0.06em; }
-#reader > .heading:first-child, #reader > .prelude:first-child { margin-top: 4px; }
+.script-cues > li:first-child > :is(.heading, .prelude) { margin-top: 4px; }
 /* 制作信息折叠：小箭头随展开状态旋转。 */
 .clutter-fold { margin: 6px 0; }
 .clutter-fold > summary {
@@ -402,7 +403,7 @@ mark {
 .dialogue:is(.mine, .tts-current) .text { font-size: 1.05em; }
 .dialogue:is(.mine, .tts-current) { transition: none; }
 /* content-visibility:auto 自带绘制裁剪,会切掉卡片伸出去的圆角和阴影;高亮台词所在块照常渲染 */
-#reader > .line-block:is(.is-mine, .is-tts-current) { content-visibility: visible; }
+#reader .script-cues > li > .line-block:is(.is-mine, .is-tts-current) { content-visibility: visible; }
 /* 「我的下一句」跳到的行:卡片外圈闪一下描边,不盖掉卡片本身 */
 @keyframes mine-flash {
   0% { outline-color: var(--accent); }
@@ -817,7 +818,7 @@ body.analysis-sheet { overflow: hidden; }
   #btn-annotate { padding: 0 14px; }
   body.has-ann-content .bar-toggles { display: none; }
   .display-panel { left: 8px; width: auto; max-width: none; }
-  #content { display: block; padding: 8px 8px 96px; }
+  .rehearsal-workspace { display: block; padding: 8px 8px 96px; }
   #reader-header { padding: 16px 16px 12px; border-radius: 14px 14px 0 0; }
   #reader-header :is(h1, h2) { font-size: 20px; }
   :root { --reader-pad-b: 32px; }
@@ -1032,7 +1033,7 @@ body.has-mine .pia-export-root .dialogue:not(.mine) .text { color: var(--ink) !i
     display: none !important;
   }
   #main { display: block !important; min-height: 0; }
-  #content { display: flex; flex-direction: column; gap: 0; max-width: none; margin: 0; padding: 0; }
+  .rehearsal-workspace { display: flex; flex-direction: column; gap: 0; max-width: none; margin: 0; padding: 0; }
   #reader-col { order: 2; display: block; min-width: 0; box-shadow: none; }
 
   /* 封面 */
@@ -1080,7 +1081,7 @@ body.has-mine .pia-export-root .dialogue:not(.mine) .text { color: var(--ink) !i
 
   /* 正文 */
   #reader { max-width: none; padding: 0; background: none; border: none; border-radius: 0; box-shadow: none; font-size: var(--reader-fs); }
-  #reader > .line-block, #reader > .para { content-visibility: visible; }
+  #reader .script-cues > li > .line-block, #reader .script-cues > li > .para { content-visibility: visible; }
   .para { margin: 0 0 2.2mm; line-height: 1.85; }
   .line-block, .para, .announce, .prelude, .char-card, .ann-bar { break-inside: avoid; }
   .heading, .prelude { break-after: avoid; } /* 标题不孤悬在页尾 */

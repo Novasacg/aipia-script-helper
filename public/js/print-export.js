@@ -3,7 +3,7 @@ import { cleanDescription } from "./http.js?v=1";
 import { getAnnPrefs } from "./settings.js?v=9";
 import { roleColor } from "./roles.js?v=4";
 import { paginateContent } from "./pdf-pagination.js?v=2";
-import { safeScriptImageSrc } from "./reader.js?v=18";
+import { safeScriptImageSrc } from "./reader.js?v=19";
 
 /**
  * 导出 PDF

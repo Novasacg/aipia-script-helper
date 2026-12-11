@@ -5,14 +5,14 @@ import { validReadPos } from "./shelf.js?v=17";
 import {
   applyAnnPrefsState, applyAnnotations, clearLineToggle, initAnnotationControls, setLinePlayer, syncAnnotationToggles,
 } from "./annotations.js?v=23";
-import { applyMyRoles, renderScript } from "./reader.js?v=18";
+import { applyMyRoles, renderScript } from "./reader.js?v=19";
 import { renderRoleChips, roleColor } from "./roles.js?v=4";
 import { initReaderBold, initReaderFontSize } from "./reader-font.js?v=6";
 import { createAnalysisPanel } from "./analysis-panel.js?v=17";
 import { annotationsChanged, handleTtsKey, isSpeakable, playFrom, refreshLinePlayer, stopLineAudio, toggleLine } from "./tts.js?v=37";
 import { createBgmPlayer } from "./bgm.js?v=4";
 
-const loadPrintExport = () => import("./print-export.js?v=39");
+const loadPrintExport = () => import("./print-export.js?v=40");
 const loadPromptDialog = () => import("./prompt-dialog.js?v=8");
 const loadTagDialog = () => import("./tag-dialog.js?v=7");
 const loadVoices = () => import("./voices.js?v=38");
