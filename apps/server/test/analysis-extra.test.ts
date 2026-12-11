@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { test } from "vite-plus/test";
+import { test, vi } from "vite-plus/test";
+import { annotateScript } from "../src/core/annotator.ts";
 import { loadConfig } from "../src/config.ts";
 import { analyzeScript, analysisConfigFingerprint, buildAnalysisContext } from "../src/core/analyzer.ts";
 import type { AnalysisPart } from "../src/core/analysis-preview.ts";
@@ -122,4 +123,35 @@ test("相同评审输入复用缓存键，正文或截断状态变化时重新�
   assert.equal((await reviewCacheIdentity(docWith("开门。"))).key, original.key);
   assert.notEqual((await reviewCacheIdentity(docWith("关门。"))).key, original.key);
   assert.notEqual((await reviewCacheIdentity(docWith("开门。", true))).key, original.key);
+});
+
+test("内网 CPA 标注后续块复用首块输入，分块指令仍指向当前行", async (t) => {
+  t.onTestFinished(() => { vi.unstubAllGlobals(); });
+  const sent: Array<Array<{ role: string; content: string }>> = [];
+  vi.stubGlobal("fetch", async (_url: unknown, init: RequestInit) => {
+    assert.ok(typeof init.body === "string");
+    const input = JSON.parse(init.body).input;
+    const index = sent.length;
+    sent.push(input);
+    const output_text = JSON.stringify({ annotations: [{ index, performance: "收声" }] });
+    const event = { type: "response.completed", response: { status: "completed", output_text } };
+    return new Response(`data: ${JSON.stringify(event)}\n\n`, { headers: { "content-type": "text/event-stream" } });
+  });
+  const config = loadConfig({
+    ANNOTATE_PROVIDER: "openai", ANNOTATE_MODEL: "gpt-6.2-astra", OPENAI_COMPAT_FORMAT: "responses",
+    OPENAI_COMPAT_BASE_URL: "http://127.0.0.1:8317/v1",
+  });
+  config.chunkSize = 1;
+  const doc = docWith("开门。");
+  doc.paragraphs.push({ id: "p1", index: 1, type: "dialogue", role: "甲", text: "关门。" });
+  let completed = false;
+  for await (const event of annotateScript(doc, config)) {
+    if (event.type === "done") completed = event.doc.complete === true;
+  }
+  assert.ok(completed);
+  assert.equal(sent.length, 2);
+  assert.deepEqual(sent[1]!.slice(0, 2), sent[0]);
+  assert.deepEqual(sent[1]!.map(m => m.role), ["system", "user", "assistant", "user"]);
+  assert.match(sent[1]![3]!.content, /#1 甲:关门。/);
+  assert.doesNotMatch(sent[1]![3]!.content, /#0/);
 });

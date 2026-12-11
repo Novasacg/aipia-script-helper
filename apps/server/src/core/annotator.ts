@@ -178,7 +178,8 @@ async function requestChunk(
   effort: OpenAIReasoningEffort = "high",
   curve?: IntensityCurve,
   contextCacheName?: string,
-): Promise<Set<number>> {
+  firstChunkInstruction?: string,
+): Promise<{ received: Set<number>; instruction: string }> {
   const wanted = new Set(indices);
   const received = new Set<number>();
   const acceptObject = (obj: unknown) => {
@@ -193,6 +194,11 @@ async function requestChunk(
   };
   const parser = new StreamArrayParser(acceptObject);
 
+  const instruction = buildChunkInstruction(doc, indices, curve && ((index) => {
+    const point = curve.get(index);
+    return point ? curveTag(point) : "";
+  }))
+    + (curve ? CURVE_INSTRUCTION_NOTE : "") + buildHintNote(hint) + (repair ? ANNOTATION_REPAIR_NOTE : "");
   const result = await client.complete(
     {
       system: SYSTEM_PROMPT,
@@ -201,11 +207,8 @@ async function requestChunk(
       context,
       cacheKey: promptCacheKey("ann", doc.contentHash),
       ...(contextCacheName ? { contextCacheName } : {}),
-      instruction: buildChunkInstruction(doc, indices, curve && ((index) => {
-        const point = curve.get(index);
-        return point ? curveTag(point) : "";
-      }))
-        + (curve ? CURVE_INSTRUCTION_NOTE : "") + buildHintNote(hint) + (repair ? ANNOTATION_REPAIR_NOTE : ""),
+      instruction,
+      firstChunkInstruction,
       // 可见输出约 360 token/行(三项 + voice),phrasing 再把台词抄一遍(按字数加),封顶 10k;
       // 再按思考强度追加 reasoning 余量,防止高强度时被截断。
       maxOutputTokens: reasoningOutputBudget(Math.min(10_000, Math.max(1_600, indices.length * 360 + phrasingTokens(doc, indices))), effort),
@@ -220,7 +223,7 @@ async function requestChunk(
   usage.outputTokens += result.usage.outputTokens;
   usage.cacheReadTokens += result.usage.cacheReadTokens;
   usage.cacheWriteTokens += result.usage.cacheWriteTokens;
-  return received;
+  return { received, instruction };
 }
 
 /** phrasing 照抄台词的输出量:一个汉字约 1.5 token(含停连记号);四十字以上的长台词 voice 要写整段走向,再多约 200 token */
@@ -341,6 +344,7 @@ export async function* annotateScript(
   let contextCache: LlmContextCache | null = null;
   // 冷启动预热闸门:显式缓存未建立时先单独跑完首块写稳 KV 前缀缓存,再放行并发预取,避免多块同时 miss。
   let cacheWarmed = false;
+  let firstChunkInstruction: string | undefined;
 
   const startChunkJob = (chunk: number[]): ChunkJob => {
     const queue = new AsyncQueue<{ id: string; item: AnnotationItem }>();
@@ -377,7 +381,7 @@ export async function* annotateScript(
         for (let attempt = 0; attempt < 2; attempt++) {
           ensureNotAborted();
           try {
-            const received = await requestChunk(
+            const { received, instruction } = await requestChunk(
               client,
               doc,
               context,
@@ -390,7 +394,11 @@ export async function* annotateScript(
               config.openaiReasoningEffort,
               curve,
               contextCache?.name,
+              firstChunkInstruction,
             );
+            if (chunk === chunks[0] && attempt === 0 && received.size === chunk.length) {
+              firstChunkInstruction = instruction;
+            }
             // 若上次全部条目已到但缺少协议终态，重请求仍须确认完整输出，不能以空响应洗成成功。
             if (verificationError && pending.some((index) => !received.has(index))) throw verificationError;
           } catch (error) {

@@ -38,6 +38,9 @@ function buildOpenAIResponsesBody(
   sendEffort = true,
   sendCacheKey = true,
 ): Record<string, unknown> {
+  // 内网 CPA 复用已完成的首条用户消息，再追加本块指令；不重复发送剧本或历史输出。
+  const replayFirstChunk = config.openaiCompatBaseUrl === "http://127.0.0.1:8317/v1"
+    && config.model === "gpt-6.2-astra" && req.firstChunkInstruction;
   const body: Record<string, unknown> = {
     model: config.model,
     ...openAIResponsesOptions(config.openaiCompatBaseUrl, sendEffort ? config.openaiReasoningEffort : null, config.codexUltrafast),
@@ -47,7 +50,11 @@ function buildOpenAIResponsesBody(
     stream: true,
     input: [
       { role: "system", content: `${req.system}\n${req.jsonNote}` },
-      { role: "user", content: `${req.context}\n\n${req.instruction}` },
+      { role: "user", content: `${req.context}\n\n${replayFirstChunk || req.instruction}` },
+      ...(replayFirstChunk ? [
+        { role: "assistant", content: "上一批已完成。" },
+        { role: "user", content: req.instruction },
+      ] : []),
     ],
   };
   if (formatMode === "json_schema") {

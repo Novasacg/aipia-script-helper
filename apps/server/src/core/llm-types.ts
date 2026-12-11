@@ -46,6 +46,8 @@ export interface LlmRequest {
   /** 稳定前缀(整本剧本),利用 prompt cache */
   context: string;
   instruction: string;
+  /** 本次标注作业首块全部行通过校验时发过的原始指令。 */
+  firstChunkInstruction?: string;
   /** 稳定前缀缓存路由键(<=64 ASCII 字符):OpenAI 路线作为 prompt_cache_key 提高多节点缓存命中 */
   cacheKey?: string;
   /** 可选:远端显式上下文缓存资源名(如 Gemini cachedContents/xxx),命中时不再重复发送 system 与 context */
