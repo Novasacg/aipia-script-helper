@@ -11,12 +11,12 @@ coverage
 
 .DS_Store
 .idea
-.vscode/*
-!.vscode/settings.json
-!.vscode/extensions.json
+.vscode/
+.vite-hooks/
 
 # 本地部署配置、凭据及运行时备份
 !.env.example
+AGENTS.md
 CLAUDE.md
 .data*/
 *.pem
