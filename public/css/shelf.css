@@ -5,7 +5,7 @@
   padding: 10px 4px 4px;
 }
 #script-list[data-view="cover"] > li {
-  display: block; border-radius: 0; background: none; min-width: 0; contain-intrinsic-size: auto 230px; overflow-clip-margin: 6px;
+  display: block; border-radius: 0; background: none; min-width: 0; contain-intrinsic-size: auto none auto 230px; overflow-clip-margin: 6px;
 }
 #script-list[data-view="cover"] > li + li::before { display: none; }
 #script-list[data-view="cover"] li .grow {

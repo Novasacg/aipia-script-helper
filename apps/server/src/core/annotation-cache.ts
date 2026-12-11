@@ -20,14 +20,93 @@ export interface AnnotationCacheIdentity {
 }
 
 const NAMESPACE = "ann";
+const ANN_META_VERSION = 1;
+export const annMetaKey = (id: string) => `ann-meta:${id}`;
+
+interface AnnotationMetaRecord {
+  v: number;
+  key: string;
+  contentHash: string;
+  promptVersion: number;
+  pipelineVersion: number;
+  inputFingerprint: string;
+}
 
 /** v1 兼容键：只含 contentHash 前缀，因此同一剧本只能容纳一个模型配置。 */
 export const legacyAnnotationKey = (id: string, contentHash: string): string =>
   `ann:${id}:${contentHash.slice(0, 8)}`;
 
 const INPUT_FP_CACHE_MAX = 1000;
+const ANN_META_MEMO_MAX = 4_000;
 const inputFingerprintMemo = new Map<string, string>();
 const annValidMemo = new WeakMap<KVStore, Map<string, { raw: string; identityKey: string; valid: boolean }>>();
+const annMetaMemo = new WeakMap<KVStore, Map<string, { raw: string; meta: AnnotationMetaRecord }>>();
+
+function isAnnotationMetaRecord(raw: unknown): raw is AnnotationMetaRecord {
+  if (!raw || typeof raw !== "object") return false;
+  const m = raw as Partial<AnnotationMetaRecord>;
+  return (
+    m.v === ANN_META_VERSION &&
+    typeof m.key === "string" &&
+    m.key.length > 0 &&
+    typeof m.contentHash === "string" &&
+    typeof m.promptVersion === "number" &&
+    typeof m.pipelineVersion === "number" &&
+    typeof m.inputFingerprint === "string"
+  );
+}
+
+async function loadAnnotationMeta(store: KVStore, id: string): Promise<AnnotationMetaRecord | null> {
+  const raw = await store.get(annMetaKey(id));
+  if (!raw) return null;
+  let byId = annMetaMemo.get(store);
+  const hit = byId?.get(id);
+  if (hit && hit.raw === raw) return hit.meta;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!isAnnotationMetaRecord(parsed)) return null;
+  if (!byId) {
+    byId = new Map();
+    annMetaMemo.set(store, byId);
+  }
+  if (byId.size >= ANN_META_MEMO_MAX) {
+    const oldest = byId.keys().next().value;
+    if (oldest !== undefined) byId.delete(oldest);
+  }
+  byId.set(id, { raw, meta: parsed });
+  return parsed;
+}
+
+async function writeAnnotationMeta(
+  store: KVStore,
+  id: string,
+  key: string,
+  doc: Pick<AnnotationDoc, "contentHash" | "promptVersion" | "configFingerprint" | "inputFingerprint">,
+): Promise<void> {
+  const pipelineVersion = pipelineVersionOf(doc.configFingerprint);
+  if (pipelineVersion === null || !doc.inputFingerprint) return;
+  await putJson(store, annMetaKey(id), {
+    v: ANN_META_VERSION,
+    key,
+    contentHash: doc.contentHash,
+    promptVersion: doc.promptVersion,
+    pipelineVersion,
+    inputFingerprint: doc.inputFingerprint,
+  } satisfies AnnotationMetaRecord);
+}
+
+function annotationMetaMatches(meta: AnnotationMetaRecord, expected: AnnotationCacheIdentity): boolean {
+  return (
+    meta.contentHash === expected.contentHash &&
+    compatiblePromptVersion(meta.promptVersion, expected.promptVersion) &&
+    meta.pipelineVersion === expected.pipelineVersion &&
+    meta.inputFingerprint === expected.inputFingerprint
+  );
+}
 
 function inputMemoKey(doc: ScriptDoc): string {
   return `${doc.id}\0${doc.contentHash}\0${doc.title}\0${doc.description}\0${doc.roles.map((r) => r.name).join("\u0001")}`;
@@ -153,21 +232,30 @@ export async function loadAnnotationCache(
     }
     // 迁移只是读取旁路的优化；新键暂时不可写时仍返回已验证旧缓存。旧代键由启动清理删除。
     await putJson(store, key, legacy).catch(() => {});
+    await syncAnnotationMeta(store, id, key, legacy);
     return { key, doc: legacy, scriptCurrent: true };
   });
 }
 
-async function isStoredAnnotationValid(
+async function syncAnnotationMeta(store: KVStore, id: string, key: string, doc: AnnotationDoc): Promise<void> {
+  try {
+    await writeAnnotationMeta(store, id, key, doc);
+  } catch {
+    await store.delete(annMetaKey(id)).catch(() => {});
+  }
+}
+
+async function validateStoredAnnotation(
   store: KVStore,
   key: string,
   identity: AnnotationCacheIdentity,
   identityKey: string,
-): Promise<boolean> {
+): Promise<{ valid: boolean; doc: AnnotationDoc | null; raw: string | null }> {
   const raw = await store.get(key);
-  if (!raw) return false;
+  if (!raw) return { valid: false, doc: null, raw: null };
   let byKey = annValidMemo.get(store);
   const hit = byKey?.get(key);
-  if (hit && hit.raw === raw && hit.identityKey === identityKey) return hit.valid;
+  if (hit && hit.raw === raw && hit.identityKey === identityKey) return { valid: hit.valid, doc: null, raw };
   let parsed: AnnotationDoc | null = null;
   try {
     parsed = JSON.parse(raw) as AnnotationDoc;
@@ -184,7 +272,80 @@ async function isStoredAnnotationValid(
     if (oldest !== undefined) byKey.delete(oldest);
   }
   byKey.set(key, { raw, identityKey, valid });
-  return valid;
+  return { valid, doc: valid ? parsed : null, raw };
+}
+
+async function backfillAnnotationMeta(
+  store: KVStore,
+  id: string,
+  key: string,
+  doc: AnnotationDoc | null,
+  expectedRaw: string | null,
+): Promise<void> {
+  if (!doc || expectedRaw === null) return;
+  await withScriptLifecycle(store, id, async () => {
+    if ((await store.get(key)) === expectedRaw) await writeAnnotationMeta(store, id, key, doc);
+  }).catch(() => {});
+}
+
+async function hasCurrentAnnotationCacheForIdentity(
+  store: KVStore,
+  identity: AnnotationCacheIdentity,
+  prefetchedKeys?: readonly string[],
+): Promise<boolean> {
+  if (prefetchedKeys && prefetchedKeys.length === 0) return false;
+  const meta = await loadAnnotationMeta(store, identity.scriptId);
+  if (meta && annotationMetaMatches(meta, identity)) {
+    const keys = prefetchedKeys ?? await store.list(`${NAMESPACE}:${identity.scriptId}:`);
+    if (keys.includes(meta.key)) return true;
+  }
+  const key = await annotationCacheKey(identity.scriptId, identity);
+  const identityKey = `${identity.contentHash}|${identity.promptVersion}|${identity.pipelineVersion}|${identity.inputFingerprint}`;
+  if (prefetchedKeys) {
+    if (prefetchedKeys.includes(key)) {
+      const checked = await validateStoredAnnotation(store, key, identity, identityKey);
+      if (checked.valid) {
+        await backfillAnnotationMeta(store, identity.scriptId, key, checked.doc, checked.raw);
+        return true;
+      }
+    }
+    for (const candidate of prefetchedKeys) {
+      if (candidate === key) continue;
+      const checked = await validateStoredAnnotation(store, candidate, identity, identityKey);
+      if (checked.valid) {
+        await backfillAnnotationMeta(store, identity.scriptId, candidate, checked.doc, checked.raw);
+        return true;
+      }
+    }
+    return false;
+  }
+  const primary = await validateStoredAnnotation(store, key, identity, identityKey);
+  if (primary.valid) {
+    await backfillAnnotationMeta(store, identity.scriptId, key, primary.doc, primary.raw);
+    return true;
+  }
+  const legacy = await bestLegacyAnnotation(store, identity.scriptId, identity, key);
+  return legacy !== null;
+}
+
+/** 列表「已标注」徽章(免读剧本正文):直接用 script-meta 提供的 contentHash 与输入指纹校验。 */
+export async function hasCurrentAnnotationCacheForMeta(
+  store: KVStore,
+  meta: { id: string; contentHash: string; annInputFingerprint: string },
+  prefetchedKeys?: readonly string[],
+): Promise<boolean> {
+  if (prefetchedKeys && prefetchedKeys.length === 0) return false;
+  return hasCurrentAnnotationCacheForIdentity(
+    store,
+    {
+      scriptId: meta.id,
+      contentHash: meta.contentHash,
+      promptVersion: PROMPT_VERSION,
+      pipelineVersion: ANNOTATION_PIPELINE_VERSION,
+      inputFingerprint: meta.annInputFingerprint,
+    },
+    prefetchedKeys,
+  );
 }
 
 /** 列表「已标注」徽章:当前内容下确有可用标注(任何模型生成的)。只读，不做迁移写入。 */
@@ -194,19 +355,7 @@ export async function hasCurrentAnnotationCache(
   prefetchedKeys?: readonly string[],
 ): Promise<boolean> {
   if (prefetchedKeys && prefetchedKeys.length === 0) return false;
-  const identity = await annotationCacheIdentity(script);
-  const key = await annotationCacheKey(script.id, identity);
-  const identityKey = `${identity.contentHash}|${identity.promptVersion}|${identity.pipelineVersion}|${identity.inputFingerprint}`;
-  if (prefetchedKeys) {
-    if (prefetchedKeys.includes(key) && await isStoredAnnotationValid(store, key, identity, identityKey)) return true;
-    for (const candidate of prefetchedKeys) {
-      if (candidate === key) continue;
-      if (await isStoredAnnotationValid(store, candidate, identity, identityKey)) return true;
-    }
-    return false;
-  }
-  if (await isStoredAnnotationValid(store, key, identity, identityKey)) return true;
-  return (await bestLegacyAnnotation(store, script.id, identity, key)) !== null;
+  return hasCurrentAnnotationCacheForIdentity(store, await annotationCacheIdentity(script), prefetchedKeys);
 }
 
 /** v1/v2/v3/v4 或多模型缓存并存时，后台按键前缀提取 scriptId 去重统计，避免全量读盘。 */
@@ -241,6 +390,7 @@ export async function consolidateAnnotations(store: KVStore, id: string): Promis
     const best = entries.filter((entry) => isAnnotationCacheValid(entry.doc, identity)).sort(preferAnnotation)[0];
     if (!best) return pruneOtherEntries(store, NAMESPACE, id, entries.slice().sort(newestFirst)[0].key);
     if (best.key !== key) await putJson(store, key, best.doc);
+    await syncAnnotationMeta(store, id, key, best.doc);
     return pruneOtherEntries(store, NAMESPACE, id, key);
   });
 }
@@ -307,7 +457,9 @@ export async function persistAnnotationCache(
       existingComplete: isAnnotationDocComplete(existing),
     });
     if (decision !== "preserve") {
-      await putJson(store, cacheKey, { ...doc, inputFingerprint });
+      const savedDoc = { ...doc, inputFingerprint };
+      await putJson(store, cacheKey, savedDoc);
+      await syncAnnotationMeta(store, doc.scriptId, cacheKey, savedDoc);
     }
     // 每本只留最新一份:标完才删别的(旧模型、旧提示词的),续标进度不删,中途放弃时旧标注还在。
     if (decision === "commit-final") await pruneOtherEntries(store, NAMESPACE, doc.scriptId, cacheKey);

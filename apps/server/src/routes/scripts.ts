@@ -4,6 +4,7 @@ import type { AppDeps, AppEnv } from "../http/context.ts";
 import { recordAction } from "../http/audit.ts";
 import { createRateLimitChecker, modelRateLimiter, rateLimitedResponse } from "../http/rate-limit.ts";
 import { prepareBrowserArticle, extractArticleId, MAX_PUBLIC_FETCH_BYTES, PublicFetchError } from "../core/fetcher.ts";
+import { etagMatches, weakEtag } from "../http/etag.ts";
 import { loadCover, parseCoverUrl, writeCover } from "../core/covers.ts";
 import {
   addToLibrary,
@@ -42,7 +43,18 @@ export function scriptRoutes(deps: AppDeps): Hono<AppEnv> {
 
   // 列表只返回当前用户书架里的剧本;全局缓存池留给管理员后台审阅。
   app.get("/", async (c) => {
-    return c.json(await listLibraryScripts(store, c.get("identity").slug));
+    const list = (await listLibraryScripts(store, c.get("identity").slug)).map(
+      ({ paragraphCount: _paragraphCount, fetchedAt: _fetchedAt, ...shelfItem }) => shelfItem,
+    );
+    const body = JSON.stringify(list);
+    const etag = await weakEtag(body);
+    c.header("cache-control", "private, no-cache");
+    c.header("vary", "Authorization, Accept-Encoding");
+    c.header("etag", etag);
+    if (etagMatches(c.req.header("if-none-match"), etag)) {
+      return c.body(null, 304);
+    }
+    return c.body(body, 200, { "content-type": "application/json; charset=utf-8" });
   });
 
   /**

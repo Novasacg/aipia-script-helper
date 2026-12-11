@@ -96,8 +96,20 @@ const CLUTTER_JSON_SCHEMA = {
 };
 const CLUTTER_JSON_NOTE = '只输出 JSON:{"ranges":[{"start":段号,"end":段号}]},没有就 {"ranges":[]}';
 
+const CLUTTER_FP_MEMO_MAX = 1_000;
+const clutterFpMemo = new Map<string, string>();
+
 export async function clutterInputFingerprint(doc: ScriptDoc): Promise<string> {
-  return sha256Hex(JSON.stringify([CLUTTER_PROMPT_VERSION, CLUTTER_SYSTEM_PROMPT, buildClutterInput(doc)]));
+  const key = `${doc.id}\0${doc.contentHash}\0${doc.title}`;
+  const hit = clutterFpMemo.get(key);
+  if (hit) return hit;
+  const fp = await sha256Hex(JSON.stringify([CLUTTER_PROMPT_VERSION, CLUTTER_SYSTEM_PROMPT, buildClutterInput(doc)]));
+  if (clutterFpMemo.size >= CLUTTER_FP_MEMO_MAX) {
+    const oldest = clutterFpMemo.keys().next().value;
+    if (oldest !== undefined) clutterFpMemo.delete(oldest);
+  }
+  clutterFpMemo.set(key, fp);
+  return fp;
 }
 
 /* ── 校验:把模型(或规则)给出的段号收拢成开头/结尾块，任何台词/人物介绍都不折叠 ── */

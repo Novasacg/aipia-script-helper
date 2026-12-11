@@ -241,14 +241,24 @@ export async function removeIdFromAllLibraries(store: KVStore, id: string): Prom
 
 const activityIso = (e: LibEntry) => (e.lastReadAt && e.lastReadAt > e.addedAt ? e.lastReadAt : e.addedAt);
 
+const LIBRARY_READ_CONCURRENCY = 24;
+
 /** 某用户书架里的条目,按最近活跃时间(max(lastReadAt, addedAt))降序:刚读过或刚加入的都在最前。 */
 export async function listLibrary(store: KVStore, slug: string): Promise<LibEntry[]> {
   const prefix = libPrefix(slug);
   const keys = await store.list(prefix);
-  const entries = await Promise.all(keys.map(async (key): Promise<LibEntry> => {
-    const entry = await getJson<LibEntry>(store, key);
-    return normalizeEntry(entry, key.slice(prefix.length));
-  }));
+  if (!keys.length) return [];
+  const entries: LibEntry[] = Array.from({ length: keys.length });
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < keys.length) {
+      const idx = cursor++;
+      const key = keys[idx]!;
+      const entry = await getJson<LibEntry>(store, key);
+      entries[idx] = normalizeEntry(entry, key.slice(prefix.length));
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(LIBRARY_READ_CONCURRENCY, keys.length) }, worker));
   entries.sort((a, b) => {
     const ka = activityIso(a);
     const kb = activityIso(b);

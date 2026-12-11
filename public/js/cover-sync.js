@@ -24,7 +24,9 @@ export function createCoverSync({ api, session, apply }) {
   const busy = new Set();
   const writes = [];
   let timer;
+  // 首次收到书架列表后再退让 600ms,不与首屏封面和关键接口争抢带宽
   let nextStart = 0;
+  let observingRows = false;
   let rejectedSession;
 
   const observer = new IntersectionObserver(entries => {
@@ -34,12 +36,20 @@ export function createCoverSync({ api, session, apply }) {
       else visible.delete(target.dataset.id);
     }
     schedule();
-  });
+  }, { rootMargin: "200px 0px" });
+
+  function nextCandidate() {
+    for (const key of visible) {
+      if (candidates.has(key)) return key;
+    }
+    // 已挂观察器时仅补全可见及即将进入视口的行,避免替折叠外数百本空耗带宽
+    return observingRows ? null : candidates.values().next().value ?? null;
+  }
 
   function schedule() {
     const token = session();
     if (timer || !token || token === rejectedSession) return;
-    if (!writes.length && (count >= 80 || busy.size >= 2 || !candidates.size)) return;
+    if (!writes.length && (count >= 80 || busy.size >= 2 || !nextCandidate())) return;
     timer = setTimeout(step, Math.max(0, nextStart - Date.now()));
   }
 
@@ -74,7 +84,7 @@ export function createCoverSync({ api, session, apply }) {
       });
     } else {
       if (count >= 80 || busy.size >= 2) return;
-      const id = [...visible].find(key => candidates.has(key)) ?? candidates.values().next().value;
+      const id = nextCandidate();
       if (!id) return;
       candidates.delete(id);
       busy.add(id);
@@ -108,6 +118,8 @@ export function createCoverSync({ api, session, apply }) {
     visible.clear();
     writes.length = 0;
     count = 0;
+    nextStart = 0;
+    observingRows = false;
     rejectedSession = undefined;
     try { sessionStorage.removeItem(countKey); } catch {}
   }
@@ -116,17 +128,26 @@ export function createCoverSync({ api, session, apply }) {
     update(items, list) {
       observer.disconnect();
       visible.clear();
+      if (!nextStart) nextStart = Date.now() + 600;
       candidates = new Set(items.filter(item => item.cover === undefined && item.source !== "upload" &&
         /^\d+$/.test(item.id) && !busy.has(String(item.id)) && !(misses[item.id] > Date.now() - cooldown))
         .map(item => String(item.id)));
-      let observing = false;
+      observingRows = false;
       for (const row of list.children) {
         if (!candidates.has(row.dataset.id)) continue;
         observer.observe(row);
-        observing = true;
+        observingRows = true;
       }
       // 初次可见性通知之后才挑第一本。后台隐藏或筛选无结果时仍可慢速补全。
-      if (!observing || writes.length) schedule();
+      if (!observingRows || writes.length) schedule();
+    },
+    observeRows(rows) {
+      for (const row of rows) {
+        if (candidates.has(row.dataset.id)) {
+          observer.observe(row);
+          observingRows = true;
+        }
+      }
     },
     stop,
   };

@@ -1,4 +1,4 @@
-import { getToken } from "./settings.js?v=8";
+import { getToken } from "./settings.js?v=9";
 import { HttpError } from "./http.js?v=1";
 export { HttpError };
 
@@ -23,18 +23,7 @@ function maybeUnauthorized(path, error) {
   onUnauthorized?.(error);
 }
 
-async function req(path, opts = {}) {
-  const headers = {};
-  if (opts.body !== undefined) headers["content-type"] = "application/json";
-  const token = getToken();
-  if (token) headers["authorization"] = `Bearer ${token}`;
-  const res = await fetch(path, {
-    method: opts.method ?? "GET",
-    headers,
-    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
-    signal: opts.signal,
-    ...(opts.keepalive ? { keepalive: true } : {}),
-  });
+async function parseResponseJson(res, path, token, opts) {
   const text = await res.text();
   let data = {};
   if (text.trim()) {
@@ -55,9 +44,57 @@ async function req(path, opts = {}) {
   return data;
 }
 
+async function req(path, opts = {}) {
+  const token = getToken();
+  let res;
+  if (opts.prefetched && opts.prefetchedToken === token && !opts.signal?.aborted) {
+    res = await opts.prefetched;
+  } else {
+    const headers = {};
+    if (opts.body !== undefined) headers["content-type"] = "application/json";
+    if (opts.etag) headers["if-none-match"] = opts.etag;
+    if (token) headers["authorization"] = `Bearer ${token}`;
+    res = await fetch(path, {
+      method: opts.method ?? "GET",
+      headers,
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      signal: opts.signal,
+      ...(opts.keepalive ? { keepalive: true } : {}),
+      ...(opts.priority ? { priority: opts.priority } : {}),
+    });
+  }
+  return parseResponseJson(res, path, token, opts);
+}
+
+async function listScriptsConditional(opts = {}) {
+  const path = "/api/scripts";
+  const token = getToken();
+  const sentEtag = typeof opts.etag === "string" ? opts.etag : "";
+  let res;
+  if (opts.prefetched && opts.prefetchedToken === token && !opts.signal?.aborted) {
+    res = await opts.prefetched;
+  } else {
+    const headers = {};
+    if (sentEtag) headers["if-none-match"] = sentEtag;
+    if (token) headers["authorization"] = `Bearer ${token}`;
+    res = await fetch(path, {
+      method: "GET",
+      headers,
+      signal: opts.signal,
+      ...(opts.priority ? { priority: opts.priority } : {}),
+    });
+  }
+  if (res.status === 304) {
+    checkSession(token);
+    return { notModified: true, etag: res.headers.get("etag") || sentEtag, sentEtag, items: null };
+  }
+  const items = await parseResponseJson(res, path, token, opts);
+  return { notModified: false, etag: res.headers.get("etag") || "", sentEtag, items };
+}
+
 export const api = {
   health: () => req("/api/health"),
-  me: () => req("/api/me"),
+  me: (opts = {}) => req("/api/me", opts),
   getOnboardingDemo: (opts) => req("/api/me/onboarding-demo", opts),
   completeOnboarding: (action = "complete") =>
     req("/api/me/onboarding", { method: "POST", body: { action }, silentAuth: true, keepalive: true }),
@@ -67,6 +104,7 @@ export const api = {
   login: (username, password, opts = {}) => req("/api/login", { method: "POST", body: { username, password }, signal: opts.signal }),
   logout: () => req("/api/logout", { method: "POST" }).catch(() => ({})),
   listScripts: (opts = {}) => req("/api/scripts", opts),
+  listScriptsConditional,
   tagVocabulary: (opts = {}) => req("/api/tags/vocabulary", opts),
   suggestTags: (id, body) => req(`/api/scripts/${encodeURIComponent(id)}/tag-suggestions`, { method: "POST", body }),
   setScriptTags: (id, body) => req(`/api/admin/scripts/${encodeURIComponent(id)}/tags`, { method: "PUT", body }),
@@ -75,7 +113,7 @@ export const api = {
   addScriptFromBrowser: (url, detail) => req("/api/scripts/from-browser", { method: "POST", body: { url, detail } }),
   getScript: (id, opts = {}) => req(`/api/scripts/${encodeURIComponent(id)}`, opts),
   async fetchAipiaxiMeta(id, signal) {
-    const res = await fetchAipiaxiResponse(id, signal);
+    const res = await fetchAipiaxiResponse(id, signal, { priority: "low" });
     if (res.status === 400 && (await res.json().catch(() => null))?.msg === "剧本不存在") {
       return { photo: "", missing: true };
     }
@@ -84,7 +122,7 @@ export const api = {
     return { photo: json.data.photo };
   },
   saveCover: (id, url, signal) =>
-    req(`/api/scripts/${encodeURIComponent(id)}/cover`, { method: "PUT", body: { url }, silentAuth: true, signal }),
+    req(`/api/scripts/${encodeURIComponent(id)}/cover`, { method: "PUT", body: { url }, silentAuth: true, signal, priority: "low" }),
   saveReadProgress: (id, pos, opts = {}) =>
     req(`/api/scripts/${encodeURIComponent(id)}/progress`, { method: "PUT", body: pos, silentAuth: true, ...opts }),
   deleteScript: (id) => req(`/api/scripts/${encodeURIComponent(id)}`, { method: "DELETE" }),
@@ -318,7 +356,7 @@ export async function fetchVoiceSample(voiceId, opts = {}) {
  * 浏览器直接取爱Pia戏剧本详情(服务器不连爱Pia戏;上游放行本站跨域)。
  * 返回上游 JSON 的 data,原样交给 api.addScriptFromBrowser,由服务器校验入库。
  */
-async function fetchAipiaxiResponse(id, signal) {
+async function fetchAipiaxiResponse(id, signal, opts = {}) {
   const timeout = AbortSignal.timeout(20_000);
   try {
     return await fetch(`https://api.aipiaxi.com/article/v2/${encodeURIComponent(id)}/detail?preview=0`, {
@@ -326,6 +364,7 @@ async function fetchAipiaxiResponse(id, signal) {
       credentials: "omit",
       referrerPolicy: "no-referrer",
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      ...(opts.priority ? { priority: opts.priority } : {}),
     });
   } catch (error) {
     if (signal?.aborted) throw error;

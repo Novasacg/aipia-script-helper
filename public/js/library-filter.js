@@ -18,14 +18,16 @@ const DIMS = [
 let vocab = null;
 const selected = { era: new Set(), genre: new Set(), status: new Set() };
 
-export function setVocabulary(v) {
+export function setVocabulary(v, { pruneUrl = true } = {}) {
   vocab = v && Array.isArray(v.eras) && Array.isArray(v.genres) ? v : null;
   if (!vocab) return;
-  // 词表到位后重新校验 URL 里的值,丢掉未知值(如词表改过的旧链接)
+  // 词表到位后重新校验 URL 里的值;仅服务端新鲜词表才清理未知值,避免旧本地缓存删掉新分类链接
   const before = location.search;
   readFilterFromUrl();
-  const params = new URLSearchParams(before);
-  if (DIMS.some((d) => params.has(d.param))) writeFilterToUrl();
+  if (pruneUrl) {
+    const params = new URLSearchParams(before);
+    if (DIMS.some((d) => params.has(d.param))) writeFilterToUrl();
+  }
 }
 export const vocabulary = () => vocab;
 

@@ -1,19 +1,22 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { gzipSync } from "node:zlib";
 import { serve } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
+import { Hono } from "hono";
+import { compress } from "hono/compress";
 import { createApp } from "./app.ts";
 import { activeLlmKey, loadConfig } from "./config.ts";
 import { nodeRichFileTextExtractor } from "./node/file-extract.ts";
 import { CachedStore } from "./storage/cached-store.ts";
 import { FsBlobStore } from "./storage/fs-blob-store.ts";
 import { FsStore } from "./storage/fs-store.ts";
-import { sha256Hex } from "./core/hash.ts";
 import { purgeLegacyBookmarkletSessions } from "./core/bookmarklet-token.ts";
 import { AutoTagger } from "./core/auto-tag.ts";
 import { consolidateGeneratedCaches } from "./core/cache-cleanup.ts";
 import { migrateLegacySessionKeys } from "./core/users.ts";
 import { buildCsp } from "./http/csp.ts";
+import { etagMatches, weakEtag } from "./http/etag.ts";
 import { parseFontAssetBase, rewriteFontCss } from "./http/font-assets.ts";
 
 const config = loadConfig(process.env);
@@ -22,7 +25,8 @@ const fontCdn = parseFontAssetBase(process.env.FONT_ASSET_BASE);
 if (process.env.FONT_ASSET_BASE?.trim() && !fontCdn) console.warn("⚠ FONT_ASSET_BASE 不是合法的 https 地址,字体继续走本机 /fonts/");
 const notoSerifScCss = readFileSync("public/css/fonts-noto-serif-sc.css", "utf8");
 const fontAssetsCss = fontCdn ? rewriteFontCss(notoSerifScCss, fontCdn.base) : notoSerifScCss;
-const fontAssetsEtag = `W/"${(await sha256Hex(fontAssetsCss)).slice(0, 16)}"`;
+const fontAssetsCssGzip = gzipSync(fontAssetsCss);
+const fontAssetsEtag = await weakEtag(fontAssetsCss);
 const csp = buildCsp({ fontOrigins: fontCdn ? [fontCdn.origin] : [] });
 const pdfWorkerCsp = [
   "default-src 'none'", "script-src 'self'",
@@ -45,7 +49,7 @@ void purgeLegacyBookmarkletSessions(store).then(({ removed, flagged }) => {
 void consolidateGeneratedCaches(store).then(({ scripts, removed, failed }) => {
   if (removed || failed) console.log(`[cache] 旧缓存清理:${scripts} 本共删 ${removed} 份${failed ? `,${failed} 本失败` : ""}`);
 }).catch((error) => console.error("[cache] 旧缓存清理失败", error));
-const app = createApp({
+const apiApp = createApp({
   store,
   config,
   richFileTextExtractor: nodeRichFileTextExtractor,
@@ -54,11 +58,66 @@ const app = createApp({
   // 制作台的音频文件放 .data/_blobs/(下划线开头,不会和 KV 命名空间撞)
   blobs: new FsBlobStore(join(config.dataDir, "_blobs")),
 });
-// 静态资源放在 API 路由之后注册,/api/* 不会落到这里。
-// HTML 永远 no-store(防旧页面);字体文件名/字体 CSS 带版本或内容稳定,允许长期缓存。
-// 其他 js/css 暂保留短缓存 5 分钟,避免忘记 bump ?v 时旧前端卡太久。
+
+function acceptsGzip(header: string | undefined): boolean {
+  if (!header) return false;
+  let gzipQ: number | undefined;
+  let starQ: number | undefined;
+  for (const part of header.split(",")) {
+    const [rawEnc, ...params] = part.trim().toLowerCase().split(";");
+    const enc = rawEnc?.trim();
+    if (enc !== "gzip" && enc !== "*") continue;
+    const qParam = params.find((p) => p.trim().startsWith("q="));
+    const q = qParam ? Number(qParam.trim().slice(2)) : 1;
+    if (!Number.isFinite(q)) continue;
+    if (enc === "gzip") gzipQ = q;
+    else starQ = q;
+  }
+  if (gzipQ !== undefined) return gzipQ > 0;
+  return (starQ ?? 0) > 0;
+}
+
+const VERSIONED_QUERY_RE = /^[A-Za-z0-9._-]{1,32}$/;
+const HTML_ROUTES: ReadonlyArray<readonly [string, string]> = [
+  ["/", "public/index.html"],
+  ["/index.html", "public/index.html"],
+  ["/login.html", "public/login.html"],
+  ["/admin.html", "public/admin.html"],
+  ["/studio.html", "public/studio.html"],
+];
+
+interface CachedHtmlAsset {
+  mtimeMs: number;
+  size: number;
+  raw: string;
+  gzip: ReturnType<typeof gzipSync>;
+  etag: string;
+}
+const htmlAssetCache = new Map<string, CachedHtmlAsset>();
+
+async function readHtmlAsset(filePath: string): Promise<CachedHtmlAsset> {
+  const st = statSync(filePath);
+  const cached = htmlAssetCache.get(filePath);
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached;
+  const raw = readFileSync(filePath, "utf8");
+  const entry: CachedHtmlAsset = {
+    mtimeMs: st.mtimeMs,
+    size: st.size,
+    raw,
+    gzip: gzipSync(raw),
+    etag: await weakEtag(raw),
+  };
+  htmlAssetCache.set(filePath, entry);
+  return entry;
+}
+
+const server = new Hono();
+// 启用 gzip/deflate 响应压缩(Hono 内置规则自动跳过 text/event-stream SSE、304、小响应及音频/woff2)
+server.use("*", compress());
+// HTML 用 no-cache + 弱 ETag(每次校验、命中 304 零字节并放行 bfcache);
+// 带 ?v= 的 js/css(以及固定路径字体/vendor)启用 immutable 长期缓存,裸路径与异常响应保持短缓存/不缓存。
 // 内联脚本的 CSP 哈希在 http/csp.ts 中维护。
-app.use("*", async (c, next) => {
+server.use("*", async (c, next) => {
   await next();
   const path = c.req.path;
   // 所有响应:不许浏览器猜内容类型;经 Caddy 的 HTTPS 访问之后半年内只走 HTTPS(http 下浏览器会忽略这个头,不影响本地开发)
@@ -66,9 +125,16 @@ app.use("*", async (c, next) => {
   c.header("strict-transport-security", "max-age=15552000");
   if (path.startsWith("/api/")) return;
   c.header("content-security-policy", path === "/js/pdf-worker.js" ? pdfWorkerCsp : csp);
-  // 页面一到就和字体 CDN 握手(字体请求是匿名 CORS,preconnect 要带 crossorigin 才复用得上)
-  if (fontCdn && (path === "/" || path.endsWith(".html"))) c.header("link", `<${fontCdn.origin}>; rel=preconnect; crossorigin`);
-  if (path === "/fonts/noto-serif-sc/pdf-glyphs-v1.json") {
+  // 页面一到就和字体 CDN / 封面图床握手,省去首屏 TLS 往返
+  if (path === "/" || path.endsWith(".html")) {
+    const links: string[] = [];
+    if (fontCdn) links.push(`<${fontCdn.origin}>; rel=preconnect; crossorigin`);
+    if (path === "/" || path === "/index.html") links.push("<https://static.aipiaxi.com>; rel=preconnect");
+    if (links.length) c.header("link", links.join(", "));
+  }
+  if (c.res.status !== 200 && c.res.status !== 304) {
+    c.header("cache-control", "no-store");
+  } else if (path === "/fonts/noto-serif-sc/pdf-glyphs-v1.json") {
     if (fontCdn) c.header("x-pia-font-base", fontCdn.base);
     c.header("cache-control", "public, max-age=300, stale-while-revalidate=86400");
   } else if (path.startsWith("/fonts/") || path.startsWith("/css/fonts-") || path.startsWith("/js/vendor/")) {
@@ -76,23 +142,54 @@ app.use("*", async (c, next) => {
   } else if (path === "/css/font-assets.css" || path === "/favicon.svg" || path === "/apple-touch-icon.png") {
     c.header("cache-control", "public, max-age=86400, stale-while-revalidate=604800");
   } else if (/^\/(js|css)\//.test(path)) {
-    c.header("cache-control", "public, max-age=300, stale-while-revalidate=86400");
+    const version = c.req.query("v");
+    c.header(
+      "cache-control",
+      version && VERSIONED_QUERY_RE.test(version)
+        ? "public, max-age=31536000, immutable"
+        : "public, max-age=300, stale-while-revalidate=86400",
+    );
+  } else if (path === "/" || path.endsWith(".html")) {
+    c.header("cache-control", "no-cache");
   } else {
     c.header("cache-control", "no-store");
   }
 });
-app.get("/css/font-assets.css", (c) => {
+// 静态资源放在 API 路由之后注册,/api/* 不会落到这里。
+server.route("/", apiApp);
+for (const [routePath, filePath] of HTML_ROUTES) {
+  server.get(routePath, async (c) => {
+    const asset = await readHtmlAsset(filePath);
+    c.header("content-type", "text/html; charset=utf-8");
+    c.header("etag", asset.etag);
+    c.header("vary", "Accept-Encoding");
+    if (etagMatches(c.req.header("if-none-match"), asset.etag)) {
+      return c.body(null, 304);
+    }
+    if (acceptsGzip(c.req.header("accept-encoding"))) {
+      c.header("content-encoding", "gzip");
+      return c.body(asset.gzip);
+    }
+    return c.body(asset.raw);
+  });
+}
+server.get("/css/font-assets.css", (c) => {
   c.header("content-type", "text/css; charset=utf-8");
   c.header("etag", fontAssetsEtag);
-  if (c.req.header("if-none-match") === fontAssetsEtag) {
+  c.header("vary", "Accept-Encoding");
+  if (etagMatches(c.req.header("if-none-match"), fontAssetsEtag)) {
     return c.body(null, 304);
+  }
+  if (acceptsGzip(c.req.header("accept-encoding"))) {
+    c.header("content-encoding", "gzip");
+    return c.body(fontAssetsCssGzip);
   }
   return c.body(fontAssetsCss);
 });
-app.use("*", serveStatic({ root: "./public" }));
+server.use("*", serveStatic({ root: "./public" }));
 
 // 默认只监听 127.0.0.1:对外一律经 Caddy,直连端口会绕过 X-Forwarded-For 的可信来源(限流与审计 IP)。
-serve({ fetch: app.fetch, port: config.port, hostname: config.host }, (info) => {
+serve({ fetch: server.fetch, port: config.port, hostname: config.host }, (info) => {
   console.log(`走本记 → http://localhost:${info.port}(监听 ${config.host})`);
   if (fontCdn) console.log(`字体 CDN:${fontCdn.base}(失败回落本机 /fonts/)`);
   console.log(`默认模型(.env):${config.model}(${config.provider}),网页设置可覆盖`);

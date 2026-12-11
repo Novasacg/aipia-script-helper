@@ -3,7 +3,7 @@ import { initThemeToggle } from "./theme.js?v=7";
 import { openVoicePicker } from "./voice-picker.js?v=10";
 import { element as h, span, action, choices } from "./studio-dom.js?v=1";
 import { createCanvasLayer, setPlayButton } from "./studio-canvas.js?v=2";
-import { getAnyTokens, isSessionStorageKey } from "./session.js?v=2";
+import { getAnyTokens, isSessionStorageKey } from "./session.js?v=3";
 import { HttpError } from "./http.js?v=1";
 
 /**

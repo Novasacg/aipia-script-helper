@@ -7,17 +7,27 @@ import { loadTags, tagKey, tagSummary } from "./tags.ts";
 import { coverKey, loadCover } from "./covers.ts";
 import { clutterKey } from "./clutter.ts";
 import { notifyScriptSaved } from "./script-events.ts";
-import { hasCurrentAnnotationCache } from "./annotation-cache.ts";
+import { annMetaKey, hasCurrentAnnotationCacheForMeta } from "./annotation-cache.ts";
 import { listLibrary, removeIdFromAllLibraries } from "./library.ts";
 import { extractPageParts, PARSER_VERSION, parseArticle } from "./parser.ts";
 import { loadScript, reparseStoredArticle } from "./script-loader.ts";
 import {
+  buildScriptMeta,
+  loadScriptMeta,
+  scriptMetaKey,
+  scriptMetaToBase,
+  syncScriptMeta,
+  type ScriptMetaRecord,
+} from "./script-meta.ts";
+import {
   assertScriptGenerationCurrent,
   captureScriptGeneration,
+  readCachedScriptDoc,
   ScriptUnavailableError,
   type ScriptGenerationToken,
   withCurrentScriptGeneration,
   withInvalidatedScriptLifecycle,
+  withScriptLifecycle,
 } from "./script-lifecycle.ts";
 
 export { loadScript } from "./script-loader.ts";
@@ -89,8 +99,10 @@ function commitPreparedAtGeneration(
 ): Promise<ScriptDoc> {
   return withCurrentScriptGeneration(store, token, async () => {
     signal?.throwIfAborted();
+    await store.delete(scriptMetaKey(token.id)).catch(() => {});
     await putJson(store, articleKey(token.id), prepared.record);
     await putJson(store, scriptKey(token.id), prepared.doc);
+    await syncScriptMeta(store, prepared.doc);
     notifyScriptSaved(store, token.id);
     return prepared.doc;
   });
@@ -154,8 +166,10 @@ function commitPreparedUnlessKept(
     signal?.throwIfAborted();
     const existing = await currentDocInLock(store, token.id);
     if (existing && keep(existing)) return { doc: existing, written: false };
+    await store.delete(scriptMetaKey(token.id)).catch(() => {});
     await putJson(store, articleKey(token.id), prepared.record);
     await putJson(store, scriptKey(token.id), prepared.doc);
+    await syncScriptMeta(store, prepared.doc);
     notifyScriptSaved(store, token.id);
     return { doc: prepared.doc, written: true };
   });
@@ -202,12 +216,14 @@ export async function ingestUploadAtGeneration(
       return { doc: existing, created: false };
     }
     const prepared = await prepareIngest(input);
+    await store.delete(scriptMetaKey(input.id)).catch(() => {});
     await putJson(store, articleKey(input.id), prepared.record);
     try {
       await putJson(store, scriptKey(input.id), prepared.doc);
     } catch (error) {
       throw new UploadCanonicalPersistedError(error);
     }
+    await syncScriptMeta(store, prepared.doc);
     notifyScriptSaved(store, input.id);
     return { doc: prepared.doc, created: true };
   });
@@ -254,101 +270,81 @@ export async function ingestPublicArticle(
   });
 }
 
-const SUMMARIZE_CONCURRENCY = 16;
-const SUMMARY_MEMO_MAX = 1500;
+const SUMMARIZE_CONCURRENCY = 24;
 
-interface ParsedScriptMemo {
-  raw: string;
-  doc: ScriptDoc;
-  base: Omit<ScriptSummary, "hasAnnotations" | "tags" | "cover">;
+async function backfillScriptMeta(store: KVStore, id: string, meta: ScriptMetaRecord): Promise<void> {
+  await withScriptLifecycle(store, id, async () => {
+    const current = await readCachedScriptDoc(store, id);
+    if (!current || current.id !== id || current.parserVersion !== PARSER_VERSION) return;
+    if (
+      current.contentHash === meta.contentHash &&
+      current.fetchedAt === meta.fetchedAt &&
+      current.title === meta.title &&
+      current.source === meta.source &&
+      current.maybeTruncated === meta.maybeTruncated
+    ) {
+      await putJson(store, scriptMetaKey(id), meta);
+    } else {
+      await syncScriptMeta(store, current);
+    }
+  }).catch(() => {});
 }
-const parsedScriptMemo = new WeakMap<KVStore, Map<string, ParsedScriptMemo>>();
 
-async function loadScriptSummaryEntry(
+async function loadScriptSummaryMeta(
   store: KVStore,
   id: string,
-): Promise<{ doc: ScriptDoc; base: Omit<ScriptSummary, "hasAnnotations" | "tags" | "cover"> } | null> {
-  const key = scriptKey(id);
-  const raw = await store.get(key);
-  if (raw) {
-    let byId = parsedScriptMemo.get(store);
-    const hit = byId?.get(id);
-    if (hit && hit.raw === raw) return { doc: hit.doc, base: hit.base };
-    try {
-      const doc = JSON.parse(raw) as ScriptDoc;
-      if (doc && doc.parserVersion === PARSER_VERSION) {
-        const base: Omit<ScriptSummary, "hasAnnotations" | "tags" | "cover"> = {
-          id: doc.id,
-          title: doc.title,
-          source: doc.source,
-          fetchedAt: doc.fetchedAt,
-          paragraphCount: doc.paragraphs.length,
-          dialogueCount: doc.paragraphs.filter((p) => p.type === "dialogue").length,
-          roleNames: doc.roles.map((r) => r.name),
-          maybeTruncated: doc.maybeTruncated,
-        };
-        if (!byId) {
-          byId = new Map();
-          parsedScriptMemo.set(store, byId);
-        }
-        if (byId.size >= SUMMARY_MEMO_MAX) {
-          const oldest = byId.keys().next().value;
-          if (oldest !== undefined) byId.delete(oldest);
-        }
-        byId.set(id, { raw, doc, base });
-        return { doc, base };
-      }
-    } catch {
-      /* 损坏或旧版走 loadScript 重建 */
-    }
+  hasScriptFile: boolean,
+): Promise<ScriptMetaRecord | null> {
+  if (hasScriptFile) {
+    const cached = await loadScriptMeta(store, id);
+    if (cached) return cached;
   }
   const doc = await loadScript(store, id);
   if (!doc) return null;
-  return {
-    doc,
-    base: {
-      id: doc.id,
-      title: doc.title,
-      source: doc.source,
-      fetchedAt: doc.fetchedAt,
-      paragraphCount: doc.paragraphs.length,
-      dialogueCount: doc.paragraphs.filter((p) => p.type === "dialogue").length,
-      roleNames: doc.roles.map((r) => r.name),
-      maybeTruncated: doc.maybeTruncated,
-    },
-  };
+  const meta = await buildScriptMeta(doc);
+  if (doc.parserVersion === PARSER_VERSION) await backfillScriptMeta(store, id, meta);
+  return meta;
 }
 
-/** 把一组剧本 id 汇总成列表项(有限并发读取 + 预扫 ann 索引);跳过本体已不存在的 id,保持输入顺序。 */
+/** 把一组剧本 id 汇总成列表项(轻量元数据索引 + 预扫命名空间键);跳过本体已不存在的 id,保持输入顺序。 */
 async function summarize(store: KVStore, ids: string[]): Promise<ScriptSummary[]> {
   if (!ids.length) return [];
-  // 预列一次 ann: 目录并按 scriptId 分组,避免每本未标剧本重复扫盘
+  // 并发预列 ann/script/tags/cover 目录索引:未打标/无标签/无封面的剧本零额外读取
+  const [annKeys, scriptKeys, tagKeys, coverKeys] = await Promise.all([
+    store.list("ann:"),
+    store.list("script:"),
+    store.list("tags:"),
+    store.list("cover:"),
+  ]);
   const annByScript = new Map<string, string[]>();
-  const prefix = "ann:";
-  for (const key of await store.list(prefix)) {
-    const sep = key.indexOf(":", prefix.length);
-    if (sep <= prefix.length) continue;
-    const sid = key.slice(prefix.length, sep);
+  const annPrefix = "ann:";
+  for (const key of annKeys) {
+    const sep = key.indexOf(":", annPrefix.length);
+    if (sep <= annPrefix.length) continue;
+    const sid = key.slice(annPrefix.length, sep);
     const list = annByScript.get(sid);
     if (list) list.push(key);
     else annByScript.set(sid, [key]);
   }
-  const results: (ScriptSummary | null)[] = new Array(ids.length).fill(null);
+  const scriptKeySet = new Set(scriptKeys);
+  const tagKeySet = new Set(tagKeys);
+  const coverKeySet = new Set(coverKeys);
+  const results = Array.from<ScriptSummary | null>({ length: ids.length }).fill(null);
   let cursor = 0;
   const worker = async () => {
     while (cursor < ids.length) {
       const idx = cursor++;
       const id = ids[idx]!;
-      const entry = await loadScriptSummaryEntry(store, id);
-      if (!entry) continue;
+      const meta = await loadScriptSummaryMeta(store, id, scriptKeySet.has(scriptKey(id)));
+      if (!meta) continue;
       // 「已标注」徽章和打开剧本时能否命中缓存一致(任何模型标的都算)
       const [hasAnnotations, tags, cover] = await Promise.all([
-        hasCurrentAnnotationCache(store, entry.doc, annByScript.get(entry.doc.id) ?? []),
-        loadTags(store, entry.doc.id),
-        loadCover(store, entry.doc.id),
+        hasCurrentAnnotationCacheForMeta(store, meta, annByScript.get(meta.id) ?? []),
+        tagKeySet.has(tagKey(meta.id)) ? loadTags(store, meta.id) : Promise.resolve(null),
+        coverKeySet.has(coverKey(meta.id)) ? loadCover(store, meta.id) : Promise.resolve(null),
       ]);
       results[idx] = {
-        ...entry.base,
+        ...scriptMetaToBase(meta),
         ...(cover ? { cover: cover.url } : {}),
         hasAnnotations,
         tags: tagSummary(tags),
@@ -393,6 +389,8 @@ export async function deleteScript(store: KVStore, id: string): Promise<void> {
     // 先断开可重建源:若后续删除失败,最多暂留现有 script,不会被 article 复活。
     await store.delete(articleKey(id));
     await store.delete(scriptKey(id));
+    await store.delete(scriptMetaKey(id));
+    await store.delete(annMetaKey(id));
     for (const ns of [
       "ann",
       "an",

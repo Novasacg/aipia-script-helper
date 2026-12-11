@@ -1,4 +1,4 @@
-import { getReaderToken, setReaderToken } from "./session.js?v=2";
+import { getReaderToken, setReaderToken } from "./session.js?v=3";
 
 const memStore = new Map();
 

@@ -2,7 +2,10 @@ import type { KVStore } from "../storage/types.ts";
 import { getJson, putJson } from "../storage/types.ts";
 import type { ArticleRecord, ScriptDoc } from "../types.ts";
 import { paragraphContentHash, parseArticle, PARSER_VERSION } from "./parser.ts";
-import { withScriptLifecycle } from "./script-lifecycle.ts";
+import { readCachedScriptDoc, withScriptLifecycle } from "./script-lifecycle.ts";
+import { scriptMetaKey, syncScriptMeta } from "./script-meta.ts";
+
+export { readCachedScriptDoc } from "./script-lifecycle.ts";
 
 /** v11 补行内提示，v11/v12 恢复被人数推断误标的台词。保留已有正文和段落 ID，
  * 只有台词的干音状态改变才更新内容哈希。 */
@@ -28,7 +31,7 @@ export async function reparseStoredArticle(record: ArticleRecord, previous: Scri
   });
   const roles = previous.roles.map(role => {
     if (!restored.has(role.name)) return role;
-    const { voiceEffect, ...playableRole } = role;
+    const { voiceEffect: _voiceEffect, ...playableRole } = role;
     return playableRole;
   });
   const contentHash = restored.size ? await paragraphContentHash(paragraphs) : previous.contentHash;
@@ -37,14 +40,21 @@ export async function reparseStoredArticle(record: ArticleRecord, previous: Scri
 
 /** 读取 ScriptDoc;parserVersion 落后时自动从原始层重解析。 */
 export async function loadScript(store: KVStore, id: string, { migrate = true } = {}): Promise<ScriptDoc | null> {
+  // 常见路径(已是当前解析器版本):无写入且读到一致快照,直接返回不与并发 touchLibraryRead 抢生命周期锁。
+  const fast = await readCachedScriptDoc(store, id);
+  if (fast && fast.id === id && fast.parserVersion === PARSER_VERSION) return fast;
   return withScriptLifecycle(store, id, async () => {
-    const doc = await getJson<ScriptDoc>(store, `script:${id}`);
-    if (doc && doc.parserVersion === PARSER_VERSION) return doc;
+    const doc = await readCachedScriptDoc(store, id);
+    if (doc && doc.id === id && doc.parserVersion === PARSER_VERSION) return doc;
     const record = await getJson<ArticleRecord>(store, `article:${id}`);
     // 需要重解析却没有原始层时,绝不返回过期 parserVersion 的 doc(段落 id/类型可能已变)。
     if (!record) return null;
     const fresh = await reparseStoredArticle(record, doc);
-    if (migrate) await putJson(store, `script:${id}`, fresh);
+    if (migrate) {
+      await store.delete(scriptMetaKey(id)).catch(() => {});
+      await putJson(store, `script:${id}`, fresh);
+      await syncScriptMeta(store, fresh);
+    }
     return fresh;
   });
 }

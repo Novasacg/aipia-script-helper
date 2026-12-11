@@ -1,4 +1,4 @@
-import { requestLineAudio } from "./api.js?v=37";
+import { requestLineAudio } from "./api.js?v=40";
 
 /**
  * 台词示范朗读播放器。点「演」标注行尾的 ▶ 开始,正文栏底部浮出播放条:上一句/暂停/下一句、连读、对戏、语速。

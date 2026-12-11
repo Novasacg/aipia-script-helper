@@ -1,6 +1,6 @@
-import { api } from "./api.js?v=37";
+import { api } from "./api.js?v=40";
 import { askConfirm, trapFocus } from "./dialog.js?v=5";
-import { getAnalysisOpen, setAnalysisOpen } from "./settings.js?v=8";
+import { getAnalysisOpen, setAnalysisOpen } from "./settings.js?v=9";
 import { roleColor } from "./roles.js?v=4";
 
 // Reserve a downward drag before the browser decides to scroll. Once scrolled,

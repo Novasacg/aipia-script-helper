@@ -1,4 +1,4 @@
-import { isSessionStorageKey, logoutAllSessions, getAdminToken, getStoredAdminSessionOnly, setAdminToken, setReaderToken } from "./session.js?v=2";
+import { isSessionStorageKey, logoutAllSessions, getAdminToken, getStoredAdminSessionOnly, setAdminToken, setReaderToken } from "./session.js?v=3";
 import { HttpError } from "./http.js?v=1";
 import { initThemeToggle } from "./theme.js?v=7";
 import { askConfirm, closeModal, trapFocus } from "./dialog.js?v=5";

@@ -3,6 +3,7 @@ import type { Context } from "hono";
 import type { AppDeps, AppEnv } from "../http/context.ts";
 import { recordAction } from "../http/audit.ts";
 import { consumeQuota } from "../core/quota.ts";
+import { etagMatches, weakEtag } from "../http/etag.ts";
 import { loadScript } from "../core/script-service.ts";
 import { SHARED_SLUG } from "../core/bookmarklet-token.ts";
 import {
@@ -20,12 +21,22 @@ function validationError(c: Context, error: unknown) {
   throw error;
 }
 
+const TAG_VOCABULARY_BODY = JSON.stringify(tagVocabulary());
+let tagVocabularyEtagPromise: Promise<string> | null = null;
+const tagVocabularyEtag = () => (tagVocabularyEtagPromise ??= weakEtag(TAG_VOCABULARY_BODY));
+
 /** GET /api/tags/vocabulary:标签词表(前端不写死)。 */
 export function tagRoutes(_deps: AppDeps): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
-  app.get("/vocabulary", (c) => {
+  app.get("/vocabulary", async (c) => {
+    const etag = await tagVocabularyEtag();
     c.header("cache-control", "private, max-age=300");
-    return c.json(tagVocabulary());
+    c.header("etag", etag);
+    c.header("vary", "Accept-Encoding");
+    if (etagMatches(c.req.header("if-none-match"), etag)) {
+      return c.body(null, 304);
+    }
+    return c.body(TAG_VOCABULARY_BODY, 200, { "content-type": "application/json; charset=utf-8" });
   });
   return app;
 }

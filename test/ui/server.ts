@@ -2,7 +2,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { writeCover } from "../../apps/server/src/core/covers.ts";
+import { addToLibrary } from "../../apps/server/src/core/library.ts";
 import { completeOnboarding } from "../../apps/server/src/core/onboarding.ts";
+import { ingestPage } from "../../apps/server/src/core/script-service.ts";
 import { saveSettings } from "../../apps/server/src/core/settings.ts";
 import { createUser } from "../../apps/server/src/core/users.ts";
 import { FsStore } from "../../apps/server/src/storage/fs-store.ts";
@@ -21,6 +24,26 @@ const reader = await createUser(store, {
 });
 if ("error" in reader) throw new Error(reader.error);
 await completeOnboarding(store, reader.slug);
+
+const shelfReader = await createUser(store, {
+  name: "书架读者",
+  password: "shelf-test-only",
+  isAdmin: false,
+  dailyLimit: null,
+});
+if ("error" in shelfReader) throw new Error(shelfReader.error);
+await completeOnboarding(store, shelfReader.slug);
+for (let idx = 0; idx < 45; idx++) {
+  const id = String(810001 + idx);
+  await ingestPage(store, {
+    id,
+    source: "public-fetch",
+    fullHtml: `<title>首页压测本 ${idx + 1}</title><div class="xj-article"><p class="xj-paragraph" type="conversation" label="林夏">林夏：第 ${idx + 1} 本开场台词。</p></div>`,
+  });
+  await writeCover(store, id, `https://static.aipiaxi.com/test/cover-${idx + 1}.jpg`);
+  await addToLibrary(store, shelfReader.slug, id);
+}
+
 await saveSettings(store, {
   providers: [
     {

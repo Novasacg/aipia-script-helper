@@ -78,6 +78,7 @@
   --font: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
   /* 全局宋体(衬线):数字/字母单独处理,普通标点和中文落到宋体 */
   --font-serif: "PiaFigure", "PiaLatin", "Noto Serif SC", "PiaSong", "Songti SC", "Source Han Serif SC", "Source Han Serif CN", "Noto Serif CJK SC", "STSong", "SimSun", serif;
+  --font-shelf-serif: "PiaFigure", "PiaLatin", "PiaSong", "Songti SC", "Source Han Serif SC", "Source Han Serif CN", "Noto Serif CJK SC", "STSong", "SimSun", serif;
   --font-serif-weight: 500;
 }
 :root[data-theme="light"] { color-scheme: light; }

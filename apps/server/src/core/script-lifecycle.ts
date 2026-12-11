@@ -1,9 +1,37 @@
-import { getJson, type KVStore } from "../storage/types.ts";
+import { type KVStore } from "../storage/types.ts";
 import type { ScriptDoc } from "../types.ts";
 import { ScopedSerialLock } from "./serial-lock.ts";
 
 const lifecycleLocks = new ScopedSerialLock<KVStore, string>();
 const lifecycleEpochs = new WeakMap<KVStore, Map<string, number>>();
+const SCRIPT_DOC_MEMO_MAX = 500;
+const parsedScriptDocMemo = new WeakMap<KVStore, Map<string, { raw: string; doc: ScriptDoc }>>();
+
+/** 按底层存储返回的同一字符串引用做 O(1) 复用,避免打开剧本时并发路由重复 JSON.parse 正文。 */
+export async function readCachedScriptDoc(store: KVStore, id: string): Promise<ScriptDoc | null> {
+  const raw = await store.get(`script:${id}`);
+  if (!raw) return null;
+  let byId = parsedScriptDocMemo.get(store);
+  const hit = byId?.get(id);
+  if (hit && hit.raw === raw) return hit.doc;
+  let doc: ScriptDoc | null;
+  try {
+    doc = JSON.parse(raw) as ScriptDoc;
+  } catch {
+    return null;
+  }
+  if (!doc || typeof doc !== "object") return null;
+  if (!byId) {
+    byId = new Map();
+    parsedScriptDocMemo.set(store, byId);
+  }
+  if (byId.size >= SCRIPT_DOC_MEMO_MAX) {
+    const oldest = byId.keys().next().value;
+    if (oldest !== undefined) byId.delete(oldest);
+  }
+  byId.set(id, { raw, doc });
+  return doc;
+}
 
 export class ScriptUnavailableError extends Error {
   constructor() {
@@ -94,12 +122,12 @@ export async function isCurrentScript(
   id: string,
   contentHash: string,
 ): Promise<boolean> {
-  const current = await getJson<ScriptDoc>(store, `script:${id}`);
+  const current = await readCachedScriptDoc(store, id);
   return current?.id === id && current.contentHash === contentHash;
 }
 
 export async function requireScript(store: KVStore, id: string): Promise<ScriptDoc> {
-  const current = await getJson<ScriptDoc>(store, `script:${id}`);
+  const current = await readCachedScriptDoc(store, id);
   if (!current || current.id !== id) throw new ScriptUnavailableError();
   return current;
 }

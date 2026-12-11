@@ -1,6 +1,8 @@
 const READER = "pia.token";
 const ADMIN = "pia.adminSession";
 const LEGACY_ADMIN = "pia.adminToken";
+const SHELF_CACHE = "pia.shelfCache.v1";
+const SHELF_CACHE_META = "pia.shelfCacheMeta";
 
 function read(key) {
   try { return localStorage.getItem(key) || ""; }
@@ -61,5 +63,5 @@ export async function logoutAllSessions() {
 }
 
 export function clearAllSessions() {
-  for (const key of [READER, ADMIN, LEGACY_ADMIN]) write(key, "");
+  for (const key of [READER, ADMIN, LEGACY_ADMIN, SHELF_CACHE, SHELF_CACHE_META]) write(key, "");
 }

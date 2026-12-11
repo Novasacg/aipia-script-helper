@@ -10,8 +10,8 @@ export const IMG_HOSTS = ["https://static.aipiaxi.com", "https://img.baidu.com"]
 export const AIPIAXI_API_ORIGIN = "https://api.aipiaxi.com";
 export const THEME_IIFE_HASH = "Vr7ElRvTd10/5qooDW3NyLgk+nzPlSj/ch9ocPh5XC0=";
 
-// 首页在首屏按本机是否有会话选择入口，API 仍负责身份校验。
-const SHELF_BOOT_HASH = "C4/mkHN7wYgyF9sVf5snUONuyTXvSakcwAHWws75PcE=";
+// 首页在首屏按本机是否有会话选择入口并立即预取首屏接口，API 仍负责身份校验。
+const SHELF_BOOT_HASH = "5gkqzgf77EDVpfMrOxAZ6xNsmkeD1Pj8s8uwbLTQmAI=";
 
 export function buildCsp({ fontOrigins = [] }: { fontOrigins?: string[] } = {}): string {
   return [

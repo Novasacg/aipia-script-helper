@@ -7,40 +7,43 @@ export function clearFailedCovers() {
   failed.clear();
 }
 
-function safeCoverSrc(raw) {
+function safeCoverSrc(raw, { mini = false } = {}) {
   const value = String(raw ?? "").trim();
   if (!value) return "";
   try {
     const url = new URL(value, location.href);
     if (url.origin === location.origin && !url.pathname.startsWith("/api/")) return value;
     if (url.protocol !== "https:") return "";
+    const width = mini ? 120 : 360;
     return /^https:\/\/static\.aipiaxi\.com\//i.test(value) && !/[?#]/.test(value)
-      ? value + "?imageView2/2/w/360/format/webp/q/80" : value;
+      ? `${value}?imageView2/2/w/${width}/format/webp/q/80` : value;
   } catch {
     return "";
   }
 }
 
-export function updateCover(face, item) {
+export function updateCover(face, item, { mini = false, eager = false, highPriority = false } = {}) {
   if (!face || item.source === "upload" || !item.cover) return;
-  const src = safeCoverSrc(item.cover);
+  const src = safeCoverSrc(item.cover, { mini });
   if (!src) return;
   const failedAt = failed.get(src);
   if (failedAt && Date.now() - failedAt < FAIL_COOLDOWN_MS) return;
   if (face.querySelector("img")?.src === src) return;
   const img = document.createElement("img");
   img.referrerPolicy = "no-referrer";
-  img.loading = "lazy";
+  img.loading = eager ? "eager" : "lazy";
+  if (highPriority) img.fetchPriority = "high";
   img.decoding = "async";
   img.alt = "";
   img.classList.toggle("loaded", loaded.has(src));
-  img.onload = () => {
+  const markLoaded = () => {
     failed.delete(src);
     loaded.add(src);
     if (loaded.size > MAX_TRACKED) loaded.delete(loaded.values().next().value);
     img.classList.add("loaded");
     face.classList.remove("plain");
   };
+  img.onload = markLoaded;
   img.onerror = () => {
     failed.set(src, Date.now());
     if (failed.size > MAX_TRACKED) failed.delete(failed.keys().next().value);
@@ -49,6 +52,8 @@ export function updateCover(face, item) {
   };
   face.append(img);
   img.src = src;
+  // 命中浏览器缓存时立即展示,省去 250ms 淡入等待
+  if (img.complete && img.naturalWidth > 0) markLoaded();
 }
 
 export function appendStatusBadges(parent, item, compact = false) {
@@ -67,7 +72,7 @@ export function appendStatusBadges(parent, item, compact = false) {
   }
 }
 
-export function bookFace(item, { mini = false, progress = 0 } = {}) {
+export function bookFace(item, { mini = false, progress = 0, eager = false, highPriority = false } = {}) {
   let hash = 0;
   for (const ch of String(item.id)) hash += ch.codePointAt(0);
   const face = document.createElement("span");
@@ -93,6 +98,6 @@ export function bookFace(item, { mini = false, progress = 0 } = {}) {
       face.append(bar);
     }
   }
-  updateCover(face, item);
+  updateCover(face, item, { mini, eager, highPriority });
   return face;
 }

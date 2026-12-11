@@ -9,31 +9,35 @@
 <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=1">
 <script>(function(){try{var t=localStorage.getItem('pia.theme')||'auto';var d=t==='dark'||(t==='auto'&&matchMedia('(prefers-color-scheme: dark)').matches);var m=document.querySelector('meta[name="color-scheme"]');if(m)m.content=t==='light'||t==='dark'?t:'light dark';document.documentElement.setAttribute('data-theme',d?'dark':'light');}catch(e){}})();</script>
 <template id="shelf-assets">
-<link id="site-fonts" rel="stylesheet" href="/css/font-assets.css?v=2">
-<link rel="stylesheet" href="/css/base.css?v=7">
-<link rel="stylesheet" href="/css/app.css?v=126">
-<link rel="stylesheet" href="/css/shelf.css?v=6">
-<link rel="modulepreload" href="/js/analysis-panel.js?v=13">
-<link rel="modulepreload" href="/js/outline-dialog.js?v=5">
-<link rel="modulepreload" href="/js/book-cover.js?v=4">
-<link rel="modulepreload" href="/js/cover-sync.js?v=2">
-<link rel="modulepreload" href="/js/shelf.js?v=13">
-<link rel="modulepreload" href="/js/dialog.js?v=5">
-<link rel="modulepreload" href="/js/main.js?v=167">
-<link rel="modulepreload" href="/js/api.js?v=37">
-<link rel="modulepreload" href="/js/settings.js?v=8">
-<link rel="modulepreload" href="/js/reader.js?v=18">
-<link rel="modulepreload" href="/js/annotations.js?v=22">
-<link rel="modulepreload" href="/js/library-filter.js?v=4">
-<link rel="modulepreload" href="/js/roles.js?v=4">
+<link rel="preconnect" href="https://static.aipiaxi.com">
+<link rel="dns-prefetch" href="https://static.aipiaxi.com">
+<link rel="stylesheet" href="/css/base.css?v=8">
+<link rel="stylesheet" href="/css/app.css?v=127">
+<link rel="stylesheet" href="/css/shelf.css?v=7">
+<link rel="modulepreload" href="/js/main.js?v=170">
+<link rel="modulepreload" href="/js/shelf.js?v=16">
+<link rel="modulepreload" href="/js/api.js?v=40">
+<link rel="modulepreload" href="/js/book-cover.js?v=5">
+<link rel="modulepreload" href="/js/library-filter.js?v=5">
+<link rel="modulepreload" href="/js/settings.js?v=9">
 <link rel="modulepreload" href="/js/theme.js?v=7">
-<link rel="modulepreload" href="/js/reader-font.js?v=6">
 <link rel="modulepreload" href="/js/request-scope.js?v=1">
-<link rel="modulepreload" href="/js/tts.js?v=33">
-<link rel="modulepreload" href="/js/bgm.js?v=4">
 <link rel="modulepreload" href="/js/http.js?v=1">
-<link rel="modulepreload" href="/js/session.js?v=2">
-<script type="module" src="/js/main.js?v=167"></script>
+<link rel="modulepreload" href="/js/session.js?v=3">
+<script type="module" src="/js/main.js?v=170"></script>
+</template>
+<template id="reader-assets">
+<link id="reader-css" rel="stylesheet" href="/css/reader.css?v=1">
+<link id="site-fonts" rel="stylesheet" href="/css/font-assets.css?v=2" media="print">
+<link rel="modulepreload" href="/js/reader-controller.js?v=2">
+<link rel="modulepreload" href="/js/analysis-panel.js?v=16">
+<link rel="modulepreload" href="/js/reader.js?v=18">
+<link rel="modulepreload" href="/js/annotations.js?v=23">
+<link rel="modulepreload" href="/js/roles.js?v=4">
+<link rel="modulepreload" href="/js/reader-font.js?v=6">
+<link rel="modulepreload" href="/js/tts.js?v=36">
+<link rel="modulepreload" href="/js/bgm.js?v=4">
+<link rel="modulepreload" href="/js/dialog.js?v=5">
 </template>
 <script>(function () {
   var token;
@@ -43,17 +47,64 @@
     location.replace('/login.html' + location.search + location.hash);
     return;
   }
-  document.documentElement.dataset.view = location.hash.length > 1 ? 'reader' : 'library';
+  var rawHash = (location.hash || '').slice(1);
+  var isReader = rawHash.length > 0;
+  document.documentElement.dataset.view = isReader ? 'reader' : 'library';
+  var sig = 2166136261;
+  for (var i = 0; i < token.length; i++) { sig ^= token.charCodeAt(i); sig = Math.imul(sig, 16777619); }
+  var tokenSig = (sig >>> 0).toString(36);
+  var h = { authorization: 'Bearer ' + token };
+  var sh = { authorization: 'Bearer ' + token };
+  var cachedEtag = '';
+  try {
+    var meta = JSON.parse(localStorage.getItem('pia.shelfCacheMeta') || 'null');
+    if (meta && meta.sig === tokenSig && typeof meta.etag === 'string' && meta.etag) {
+      cachedEtag = meta.etag;
+      sh['if-none-match'] = cachedEtag;
+    }
+  } catch {}
+  var q = function (p) { p.catch(function () {}); return p; };
+  var boot = {
+    token: token,
+    sig: tokenSig,
+    scriptsEtag: cachedEtag,
+    me: q(fetch('/api/me', { headers: h })),
+    scripts: q(fetch('/api/scripts', { headers: sh })),
+    vocab: q(fetch('/api/tags/vocabulary', { headers: h, priority: 'low' })),
+  };
+  if (rawHash && /^[\w-]+$/.test(rawHash)) {
+    var id = encodeURIComponent(rawHash);
+    boot.scriptId = rawHash;
+    boot.script = q(fetch('/api/scripts/' + id, { headers: h }));
+    boot.annotations = q(fetch('/api/annotations/' + id, { headers: h }));
+    boot.analysis = q(fetch('/api/analysis/' + id, { headers: h }));
+  }
+  window.__piaBoot = boot;
   var assets = document.getElementById('shelf-assets').content;
   var entry = assets.querySelector('script');
   entry.remove();
   document.head.append(assets);
-  document.addEventListener('DOMContentLoaded', function () {
-    var script = document.createElement('script');
-    script.type = 'module';
-    script.src = entry.src;
-    document.head.append(script);
-  });
+  if (isReader) {
+    var readerAssets = document.getElementById('reader-assets');
+    if (readerAssets) {
+      var rc = readerAssets.content;
+      var rcss = rc.getElementById('reader-css');
+      if (rcss) {
+        rcss.addEventListener('load', function () { rcss.dataset.state = 'loaded'; }, { once: true });
+        rcss.addEventListener('error', function () { rcss.dataset.state = 'error'; }, { once: true });
+      }
+      var fonts = rc.getElementById('site-fonts');
+      if (fonts) fonts.addEventListener('load', function () { fonts.media = 'all'; });
+      document.head.append(rc);
+      if (rcss && rcss.sheet) rcss.dataset.state = 'loaded';
+      if (fonts && fonts.sheet) fonts.media = 'all';
+    }
+  }
+  var script = document.createElement('script');
+  script.type = 'module';
+  script.src = entry.src;
+  script.fetchPriority = 'high';
+  document.head.append(script);
 })();</script>
 </head>
 <body>
