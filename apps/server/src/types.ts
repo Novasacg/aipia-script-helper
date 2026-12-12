@@ -15,7 +15,7 @@ export type ParagraphType =
 
 export type ScriptSource = "public-fetch" | "cookie-fetch" | "bookmarklet" | "upload";
 
-/** 原文提示在正文中的 UTF-16 区间，[start, end)，仅用于排版。 */
+/** 原文提示在正文中的 UTF-16 区间，[start, end)，用于排版和提取朗读提示。 */
 export interface InlineCue {
   start: number;
   end: number;

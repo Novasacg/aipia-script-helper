@@ -4,7 +4,7 @@ import type { AppDeps, AppEnv } from "../http/context.ts";
 import { createRateLimitChecker, modelRateLimiter, rateLimitedResponse } from "../http/rate-limit.ts";
 import { annotationCacheIdentity, loadAnnotationCache } from "../core/annotation-cache.ts";
 import type { AnnotationJobRegistry } from "../core/annotation-jobs.ts";
-import { consumeQuota, getUsedToday, refundQuota } from "../core/quota.ts";
+import { consumeQuota, refundQuota } from "../core/quota.ts";
 import { loadScript } from "../core/script-service.ts";
 import { captureScriptGeneration, assertScriptGenerationCurrent, isCurrentScriptGeneration, ScriptUnavailableError, withCurrentScriptGeneration } from "../core/script-lifecycle.ts";
 import { ScopedSerialLock } from "../core/serial-lock.ts";
@@ -18,6 +18,7 @@ import {
   openSpeechStream,
   resolveLineSpeed,
   saveTtsAudio,
+  splitStageCues,
   TTS_MAX_AUDIO_BYTES,
   TTS_SPEEDS,
   TTS_MAX_TEXT_CHARS,
@@ -29,11 +30,12 @@ import {
   type TtsAudio,
   type TtsRequest,
 } from "../core/tts.ts";
-import { openGatedSpeech, ttsConcurrency, type TtsGate } from "../core/tts-gate.ts";
-import { relayTtsTakes, TtsJobRegistry, type TtsJob } from "../core/tts-jobs.ts";
-import { chooseSteadiestTake } from "../core/tts-select.ts";
+import { openGatedSpeech, ttsPlaybackConcurrency, type TtsGate } from "../core/tts-gate.ts";
+import { relayTtsAudio, relayTtsTakes, TtsJobRegistry, type TtsJob } from "../core/tts-jobs.ts";
+import { avoidDamagedTake, chooseSteadiestTake, type SpeechFeatures } from "../core/tts-select.ts";
 import { fallbackVoiceId, isAllowedVoice, resolveLineVoice } from "../core/voice-library.ts";
-import { directedSpeed, directedTtsRequest, type Entry, type VoiceDirector } from "../core/voice-director.ts";
+import { openingEntry, exchangeAt, performanceText } from "../core/tts-performance.ts";
+import { directedSpeed, directedTtsRequest, type Entry, type LineDirection, type VoiceDirector } from "../core/voice-director.ts";
 import type { KVStore } from "../storage/types.ts";
 
 /** 连读时一句一请求(短句一两秒一句),命中缓存的也算;花钱的总量由每日配额管 */
@@ -42,8 +44,14 @@ export const TTS_RATE_LIMIT = { windowMs: 60_000, perUser: 60, perIp: 120 };
 export const TTS_SAMPLE_RATE_LIMIT = { windowMs: 60_000, perUser: 40, perIp: 80 };
 
 /** 同一句的「查任务/查缓存/扣配额/发起合成」串行:后到者加入进行中的任务或直接命中缓存,不重复扣配额 */
+const lineLocks = new ScopedSerialLock<KVStore, string>();
 const ttsLocks = new ScopedSerialLock<KVStore, string>();
 
+interface Reading {
+  request: TtsRequest;
+  key: string;
+  pacing?: { entry: Entry; gap: number };
+}
 type LineAudio = { audio: TtsAudio } | { job: TtsJob };
 
 class TtsQuotaError extends Error {}
@@ -73,6 +81,7 @@ export function ttsRoutes(
   const checkTtsRateLimit = createRateLimitChecker(TTS_RATE_LIMIT);
   const sampleLimiter = modelRateLimiter("tts-sample", TTS_SAMPLE_RATE_LIMIT);
   let sampleBytes = 0;
+  const refinements = new Set<string>();
   const pendingSamples = new Map<string, Promise<TtsAudio | null>>();
   const sampleCache = new Map<string, { audio: TtsAudio; at: number }>();
 
@@ -172,125 +181,197 @@ export function ttsRoutes(
     const roleSpeed = resolveLineSpeed(choice.speed);
     const priority = choice.prefetch === true ? "prefetch" : "play";
 
-    // 文本与指导都取服务端存档,不接受前端传入,免得接口被拿去合成任意文字。
-    // 朗读导演开着:按场说戏(这场第一次读要等导演排完,约一分钟);没排出来就按标注读
+    // 只读剧本、标注及已完成的说戏；命中音频时绝不发模型请求。
+    const text = performanceText(paragraph);
     const directConfig = resolveTaskConfig(config, settings, "direct");
-    const cachedDirection = ttsConfig.ttsDirector
-      ? await director.forLine(doc, paragraph.index, directConfig, { generation, cachedOnly: true }) : null;
-    const directed = cachedDirection && directedTtsRequest(paragraph.text, paragraph.role, cachedDirection.line, cachedDirection.beat);
-    let request: TtsRequest;
-    let pacing: { entry: Entry; gap: number } | null = null;
-    if (directed) {
-      request = { ...directed.request, speed: directedSpeed(roleSpeed, directed.request.text, directed.pace) };
-      pacing = { entry: directed.entry, gap: directed.gap };
-    } else {
-      const identityForAnn = await annotationCacheIdentity(doc);
-      const { key: annKey, doc: ann } = await loadAnnotationCache(store, doc.id, identityForAnn);
+    const annotated = async (): Promise<Reading | null> => {
+      const annId = await annotationCacheIdentity(doc);
+      const { key: annKey, doc: ann } = await loadAnnotationCache(store, doc.id, annId);
       const item = annotationJobs.get(annKey)?.item(pid) ?? ann?.items[pid] ?? null;
-      const built = buildTtsRequest(paragraph.text, item);
-      if (!built) return c.json({ error: "这句没有可朗读的文字" }, 422);
-      request = { ...built, speed: lineSpeed(roleSpeed, built.text) };
+      const previous = doc.paragraphs[doc.paragraphs.indexOf(paragraph) - 1];
+      const built = buildTtsRequest(text, item, exchangeAt(paragraph, previous));
+      if (!built) return null;
+      const request = { ...built, speed: lineSpeed(roleSpeed, built.text) };
+      const entry = openingEntry(text) ?? item?.entry;
+      // 两处相同的「好」也可能有截然相反的潜台词。首版只给原句兜底，导演版仍按实际合成参数共享。
+      const repeated = ttsConfig.ttsDirector && doc.paragraphs.some(p =>
+        p.id !== pid && p.type === "dialogue" && p.text === paragraph.text);
+      const key = await ttsCacheKey(doc.id, lineConfig, request, repeated ? pid : undefined);
+      return { request, key, pacing: entry ? { entry, gap: 1 } : undefined };
+    };
+    const directed = async (d: LineDirection | null): Promise<Reading | null> => {
+      const take = d && directedTtsRequest(text, paragraph.role, d.line, d.beat);
+      if (!take || Array.from(take.request.text).length > TTS_MAX_TEXT_CHARS) return null;
+      const request = { ...take.request, speed: directedSpeed(roleSpeed, take.request.text, take.pace) };
+      return { request, key: await ttsCacheKey(doc.id, lineConfig, request), pacing: { entry: take.entry, gap: take.gap } };
+    };
+    const quick = await annotated();
+    if (!quick) return c.json({ error: "这句没有可朗读的文字" }, 422);
+    if (Array.from(quick.request.text).length > TTS_MAX_TEXT_CHARS) {
+      return c.json({ error: "这句台词太长,无法朗读", code: "tts_text_too_long" }, 422);
     }
-    const tooLong = () => c.json({ error: "这句台词太长,无法朗读", code: "tts_text_too_long" }, 422);
-    if (Array.from(request.text).length > TTS_MAX_TEXT_CHARS) return tooLong();
     const identity = c.get("identity");
     const limit = identity.isAdmin ? 0 : ttsConfig.dailyTtsLimit;
-    let key = await ttsCacheKey(doc.id, lineConfig, request);
-    const lookup = async (): Promise<LineAudio | null> => {
+    const lookup = async (key: string): Promise<LineAudio | null> => {
       checkGeneration();
       const running = ttsJobs.running(store, key);
       if (running) return { job: running };
       const cached = ttsJobs.fallback(store, key) ?? await loadTtsAudio(store, key);
       return cached ? { audio: cached } : null;
     };
-    let rateChecked = false;
-    const checkRate = () => {
-      if (rateChecked) return;
-      const waitMs = checkTtsRateLimit(c);
-      if (waitMs) throw new TtsRateLimitError(waitMs);
-      rateChecked = true;
-    };
-    let line: LineAudio;
-    try {
-      // 导演尚未排到这句时，先尝试已有的标注版。只读命中不预排下一场。
-      const cold = ttsConfig.ttsDirector && !cachedDirection;
-      const free = cold ? await lookup() : null;
-      if (cold && !free) {
-        checkRate();
-        if (limit > 0 && await getUsedToday(store, identity.slug, "tts") >= limit) {
-          throw new TtsQuotaError(`今日示范朗读已达上限(${limit} 句),明天再来`);
-        }
-        checkGeneration();
-        const d = await director.forLine(doc, paragraph.index, directConfig, { generation, prefetch: false });
-        const next = d && directedTtsRequest(paragraph.text, paragraph.role, d.line, d.beat);
-        if (next) {
-          request = { ...next.request, speed: directedSpeed(roleSpeed, next.request.text, next.pace) };
-          if (Array.from(request.text).length > TTS_MAX_TEXT_CHARS) return tooLong();
-          pacing = { entry: next.entry, gap: next.gap };
-          key = await ttsCacheKey(doc.id, lineConfig, request);
+    const save = async (key: string, audio: TtsAudio): Promise<boolean> => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          await withCurrentScriptGeneration(store, generation, () => saveTtsAudio(store, key, lineConfig, audio));
+          return true;
+        } catch (error) {
+          if (error instanceof ScriptUnavailableError) return false;
         }
       }
-      line = free ?? await ttsLocks.run(store, key, async (): Promise<LineAudio> => {
-        const hit = await lookup();
-        if (hit) return hit;
+      console.warn("[tts] 缓存落盘失败，尝试短时内存交付", doc.id, pid);
+      return ttsJobs.remember(generation, key, audio);
+    };
+    const open = (request: TtsRequest) => (signal: AbortSignal) => {
+      checkGeneration();
+      return openSpeechStream(lineConfig, request, deps.ttsFetch, signal);
+    };
+
+    // 只有普通对白才把突然出现的混响、电话滤镜当作瑕疵。
+    const checkAmbience = (request: TtsRequest) => !request.crying &&
+      !/电话|广播|混响|回声|对讲机|画外|远处|隔着|耳语|气声|音效/u.test(request.instructions + splitStageCues(text).cues.join("，"));
+
+    // 冷场只把原有候选中的一遍留给导演。首版成功、排戏完成且有空位才补录；
+    // 两版各有内容键，绝不改写已发出去的票据，也不追加扣费或挤占最后一路。
+    const refine = async (planned: Promise<Reading | null>, original: SpeechFeatures) => {
+      const take = await planned;
+      if (!take || take.key === quick.key || !isCurrentScriptGeneration(store, generation)) return;
+      // 每场常有好几句同时排完。两路套餐可依次补录；排队时不占用内容锁，点播仍能先走。
+      const lanes = await ttsPlaybackConcurrency(lineConfig, deps.ttsFetch);
+      if (lanes < 2) return;
+      const controller = new AbortController();
+      const release = await ttsGate.acquire(lanes, "refine", undefined, undefined, controller);
+      try {
+        if (ttsLocks.has(store, take.key)) return;
+        await ttsLocks.run(store, take.key, async () => {
+          if (await lookup(take.key)) return;
+          const current = resolveTtsConfig(config, await getSettings(store));
+          if (!current.ttsDirector || current.ttsCandidates < 2 || current.breezeApiKey !== lineConfig.breezeApiKey ||
+            current.ttsModel !== lineConfig.ttsModel || !isAllowedVoice(current, lineConfig.ttsVoiceId)) return;
+          controller.signal.throwIfAborted();
+          const upstream = await open(take.request)(controller.signal);
+          if (!isCurrentScriptGeneration(store, generation)) {
+            void upstream.body.cancel().catch(() => {});
+            return;
+          }
+          const job = relayTtsAudio(upstream.contentType, upstream.body, TTS_MAX_AUDIO_BYTES, async (audio) => {
+            if (!audio || avoidDamagedTake(take.request.text, upstream.features(), original, checkAmbience(take.request))) return;
+            await save(take.key, audio);
+          });
+          // 补录完成并保存前，播放器只能看到已经可用的首版。
+          await job.done;
+        });
+      } finally {
+        release();
+      }
+    };
+
+    const signal = c.req.raw.signal;
+    const refinementId = generation.epoch + "|" + quick.key;
+    let reading = quick;
+    const start = async (ready: Reading | null): Promise<LineAudio> => {
+      checkGeneration();
+      signal.throwIfAborted();
+      const waitMs = checkTtsRateLimit(c);
+      if (waitMs) throw new TtsRateLimitError(waitMs);
+
+      // 必须先原子地占到额度再发起任何付费任务，包括后台排戏。任务接手前出错或命中缓存都退回。
+      const quota = await consumeQuota(store, identity.slug, "tts", limit);
+      if (!quota.ok) throw new TtsQuotaError(`今日示范朗读已达上限(${quota.limit} 句),明天再来`);
+      const refund = async () => {
+        if (quota.charged) await refundQuota(store, identity.slug, "tts", quota.day);
+      };
+      let handedOff = false;
+      try {
         checkGeneration();
-        checkRate();
-        const quota = await consumeQuota(store, identity.slug, "tts", limit);
-        if (!quota.ok) throw new TtsQuotaError(`今日示范朗读已达上限(${quota.limit} 句),明天再来`);
-        const refund = async () => {
-          if (quota.charged) await refundQuota(store, identity.slug, "tts", quota.day);
-        };
-        let upstream: Awaited<ReturnType<typeof openSpeechStream>>;
-        let lanes: number;
-        const open = (signal: AbortSignal) => {
+        signal.throwIfAborted();
+        let plan: Promise<Reading | null> | undefined;
+        if (ttsConfig.ttsDirector && !ready) {
+          plan = director.forLine(doc, paragraph.index, directConfig, { generation, prefetch: false, live: true })
+            .then(directed).catch(error => {
+              if (!(error instanceof ScriptUnavailableError)) console.warn("[tts] 预排失败", doc.id, pid);
+              return null;
+            });
+          // 排戏可能恰好已完成。只让出一轮事件循环，不等网络。
+          const immediate = await Promise.race([plan, new Promise<undefined>(resolve => setTimeout(resolve, 0))]);
+          if (immediate !== undefined) {
+            reading = immediate ?? quick;
+            plan = undefined;
+          }
+        }
+        const { key, request } = reading;
+        const synthesize = async (): Promise<LineAudio> => {
           checkGeneration();
-          return openSpeechStream(lineConfig, request, deps.ttsFetch, signal);
-        };
-        try {
-          checkGeneration();
-          lanes = await ttsConcurrency(lineConfig, deps.ttsFetch);
-          upstream = await openGatedSpeech(ttsGate, lanes, priority, open, undefined, c.req.raw.signal);
+          signal.throwIfAborted();
+          const lanes = await ttsPlaybackConcurrency(lineConfig, deps.ttsFetch);
+          const upstream = await openGatedSpeech(ttsGate, lanes, priority, open(request), undefined, signal);
           if (!isCurrentScriptGeneration(store, generation)) {
             void upstream.body.cancel().catch(() => {});
             throw new ScriptUnavailableError();
           }
-        } catch (error) {
-          await refund();
-          throw error;
-        }
-        // 第一遍响应头对了再发其余几遍:第一遍边合成边播,其余几遍只用来挑,缓存里存最稳的那遍;
-        // 其余几遍排在最后,一时没空位就不发了。配额按句扣一次;几遍全失败才退。
-        // 要哭的台词只合成一遍:哭出来的那遍离声音常态远,挑稳会把它换成没哭的
-        const spares = request.crying ? 0 : ttsConfig.ttsCandidates - 1;
-        const more = Array.from({ length: spares }, () => openGatedSpeech(ttsGate, lanes, "spare", open));
-        const choose = (takes: Parameters<typeof chooseSteadiestTake>[3]) => chooseSteadiestTake(store, lineConfig.ttsVoiceId, request.text, takes, request.speed);
-        // 合成在后台跑完:听的人走了也照常落缓存;中途失败退额度、不落缓存
-        const job = relayTtsTakes(upstream, more, TTS_MAX_AUDIO_BYTES, choose, async (audio, error) => {
-          if (!audio) {
-            console.warn(`[tts] ${doc.id}/${pid} ${error instanceof Error ? error.message : String(error)}`);
-            await refund();
-            return;
+          const spares = request.crying ? 0 : ttsConfig.ttsCandidates - 1;
+          const reserved = plan && spares > 0 ? plan : undefined;
+          const more = Array.from({ length: spares - (reserved ? 1 : 0) }, () => openGatedSpeech(ttsGate, lanes, "spare", open(request)));
+          const choose = (takes: SpeechFeatures[]) =>
+            chooseSteadiestTake(store, lineConfig.ttsVoiceId, request.text, takes, request.speed, checkAmbience(request));
+          let original: SpeechFeatures | undefined;
+          const job = relayTtsTakes(upstream, more, TTS_MAX_AUDIO_BYTES, choose, async (audio, error, selected) => {
+            if (!audio) console.warn(`[tts] ${doc.id}/${pid} ${error instanceof Error ? error.message : String(error)}`);
+            if (!audio || !await save(key, audio)) await refund();
+            else if (reserved) original = selected?.features();
+          });
+          ttsJobs.track(store, key, job);
+          handedOff = true;
+          if (reserved) {
+            refinements.add(refinementId);
+            void job.done.then(() => original ? refine(reserved, original) : undefined)
+              .catch(() => {}) // 可选的一遍失败不影响已交付的整句
+              .finally(() => refinements.delete(refinementId));
           }
-          for (let attempt = 0; attempt < 3; attempt++) {
-            try {
-              await withCurrentScriptGeneration(store, generation, () => saveTtsAudio(store, key, lineConfig, audio));
-              return;
-            } catch (error) {
-              if (error instanceof ScriptUnavailableError) break;
-              if (attempt === 2) {
-                console.warn("[tts] 缓存落盘失败，尝试短时内存交付", doc.id, pid);
-                if (ttsJobs.remember(generation, key, audio)) return;
-              }
-            }
+          if (reading !== quick && (!quota.charged || quota.used < quota.limit)) {
+            director.prefetchNext(doc, paragraph.index, directConfig, generation);
           }
-          await refund();
-        });
-        ttsJobs.track(store, key, job);
-        if (pacing && (!quota.charged || quota.used < quota.limit)) {
-          director.prefetchNext(doc, paragraph.index, directConfig, generation);
+          return { job };
+        };
+        // 只有刚赶上本轮排戏的请求会在扣额后换键。重查新键，复用其他句子的合成。
+        if (!ready && reading !== quick) {
+          return await ttsLocks.run(store, key, async () => (await lookup(key)) ?? synthesize(), { signal });
         }
-        return { job };
-      });
+        return await synthesize();
+      } finally {
+        if (!handedOff) await refund();
+      }
+    };
+
+    let line: LineAudio;
+    try {
+      // 在句锁内读导演状态。相同台词的首版和导演版共用这把锁，内容相同的导演版另按音频键去重。
+      line = await lineLocks.run(store, refinementId, async () => {
+        const ready = ttsConfig.ttsDirector
+          ? await director.forLine(doc, paragraph.index, directConfig, { generation, cachedOnly: true, live: true }).then(directed)
+          : null;
+        if (ready) {
+          const hit = await lookup(ready.key);
+          if (hit) {
+            reading = ready;
+            return hit;
+          }
+        }
+        const fallback = await lookup(quick.key);
+        if (fallback) return fallback;
+        if (!ready) return start(null);
+        reading = ready;
+        return ttsLocks.run(store, ready.key, async () => (await lookup(ready.key)) ?? start(ready), { signal });
+      }, { signal });
     } catch (error) {
       if (error instanceof TtsRateLimitError) return rateLimitedResponse(c, "tts", error.waitMs);
       if (error instanceof TtsQuotaError) return c.json({ error: error.message, code: "quota_exceeded" }, 429);
@@ -307,7 +388,10 @@ export function ttsRoutes(
     // 新播放器要 JSON:换一张播放票据,交给 <audio src> 边下边播;老页面直接收音频
     if ((c.req.header("accept") ?? "").includes("application/json")) {
       // entry/gap:导演给的接话方式和段落停顿倍数,前端连读按它定句间停顿
-      return c.json({ src: `/api/tts/play/${ttsJobs.issueTicket(store, key, Date.now(), generation)}`, cached: "audio" in line, ...pacing });
+      return c.json({
+        src: `/api/tts/play/${ttsJobs.issueTicket(store, reading.key, Date.now(), generation)}`,
+        cached: "audio" in line, streaming: "job" in line, refining: reading === quick && refinements.has(refinementId), ...reading.pacing,
+      });
     }
     if ("audio" in line) return audioResponse(c, line.audio);
     return c.body(line.job.open(), 200, { "content-type": line.job.contentType, "cache-control": "no-store" });

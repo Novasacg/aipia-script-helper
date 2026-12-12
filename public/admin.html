@@ -135,7 +135,7 @@
         <div class="save-bar"><span id="tuning-save-state" class="save-state" role="status">所有参数已保存</span><button type="button" id="btn-save-tuning">保存标注参数</button></div>
       </div>
       <div class="ai-view settings-stack" data-ai-panel="tts" id="tts-settings" hidden>
-        <div class="card"><div class="card-head"><div><h2>示范朗读 · Breeze TTS 2 <span id="tts-active" class="badge"></span></h2><p class="hint">阅读器「演」标注旁的 ▶:按这句的表演指导和潜台词,用 BreezeBlue 的语音模型把台词读一遍。每句只合成一次,之后所有人重听都走缓存。</p></div></div>
+        <div class="card"><div class="card-head"><div><h2>示范朗读 · Breeze TTS 2 <span id="tts-active" class="badge"></span></h2><p class="hint">在阅读器点 ▶ 就能听台词。已有读法时直接用，标注和导演都没准备好时，先按原文的动作、语气和上下句开口。同样的台词、指导、音色和语速可以复用音频。</p></div></div>
           <label class="setting-toggle" for="tts-enabled"><span><span class="setting-title">开启示范朗读</span><span class="setting-desc">需要 API Key,以及默认声音或音色库里至少一个声音。关掉后阅读器不再显示 ▶,已合成的音频保留。</span></span><input type="checkbox" id="tts-enabled"></label>
           <div class="grid2">
             <label>API Key<input id="tts-apikey" type="password" autocomplete="new-password" spellcheck="false"></label>
@@ -157,11 +157,11 @@
           <div id="tts-library" class="voice-library"></div>
           <div class="card-actions"><button id="btn-tts-library-add" type="button" class="ghost" disabled>＋ 从声音库添加…</button><span id="tts-library-status" class="probe-result" role="status"></span></div>
         </div>
-        <div class="card"><h2>每句合成几遍</h2><p class="hint">语音模型每次读法都有随机性:同一句这遍尖、那遍沉,连读起来就忽快忽慢、情绪忽高忽低。每句合成两遍,缓存里留和这个声音平时最接近的那遍;第一遍边合成边播,点了不会变慢,连读时提前合成好的句子直接播挑好的那遍。额度按遍数花(2 遍 = 2 倍),每日上限仍按句计。留空 = 服务器默认。</p>
-          <div class="grid3"><label>每句合成<select id="tts-candidates"><option value="">服务器默认</option><option value="1">1 遍(最省)</option><option value="2">2 遍(推荐)</option><option value="3">3 遍(更稳,3 倍额度)</option></select></label></div>
+        <div class="card"><h2>每句合成几遍</h2><p class="hint">第一遍边合成边播。有空位时再合成备选，检查截断、削波、异常混响和声音稳定性。导演还在排戏时，预留其中一遍，等读法就绪且有空位后补录，供之后重听。哭戏只合成一遍。Breeze 按实际遍数计费，每日上限仍按句计。留空沿用服务器默认值。</p>
+          <div class="grid3"><label>每句合成<select id="tts-candidates"><option value="">服务器默认</option><option value="1">1 遍(最省)</option><option value="2">2 遍(推荐)</option><option value="3">最多 3 遍</option></select></label></div>
         </div>
         <div class="card"><h2>朗读导演</h2>
-          <label class="setting-toggle" for="tts-director"><span><span class="setting-title">按场排读法</span><span class="setting-desc">示范朗读不再逐句照标注里的朗读指导读:先通读一场,分成几段,每段两人共用一档情绪强度(收着 / 露出来 / 当面冲突),再给每句写意图和情绪边界;强度换成语速、响度和句间停顿,一段之内不忽高忽低。每场第一次读要先等它排完(约一分钟),之后所有人走缓存;用「AI 模型」里「朗读导演」任务的模型(没单独分配就跟台词标注一样),每场多一次整本请求的用量。关掉 = 按标注里的朗读指导读。</span></span><input type="checkbox" id="tts-director"></label>
+          <label class="setting-toggle" for="tts-director"><span><span class="setting-title">按场排读法</span><span class="setting-desc">首次点播时在后台通读剧本，按场安排角色语气、重音、接话和停顿。每句排好即可用于后续合成，正在播放的台词不会切换。使用「AI 模型」中的「朗读导演」，未指定时沿用台词标注的模型。每场会产生模型用量，排好的读法可共享。关闭后按已有标注和原文朗读。</span></span><input type="checkbox" id="tts-director"></label>
         </div>
         <div class="card"><h2>每日上限</h2><p class="hint">每人每天最多合成多少句新台词;命中缓存的不算,管理员不限。留空 = 服务器默认;填「不限」或 0 = 不限次数。费用参考:中文每字约 0.2 额度,Starter 套餐 $9 = 3 万额度。</p>
           <div class="grid3"><label>示范朗读(句 / 人 / 天)<input id="tts-daily" class="limit-input" type="text" inputmode="numeric" autocomplete="off"></label></div>

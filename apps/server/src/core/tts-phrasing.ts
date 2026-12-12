@@ -7,7 +7,7 @@
  * - 断「//」:明显断开、留出空当 → 换成省略号(Breeze 省略号处的停顿中位 0.9 秒,逗号 0.57 秒;
  *   原文已是句号、问号、叹号、省略号、破折号这类重停顿就不动)。
  * 句号、问号、叹号、省略号、破折号带着语气,标注删了也不认,照原文保留。
- * 字必须和原文一字不差(只比字母、数字、汉字和 [笑] 这类声音事件),对不上就整条不用,照原文念。
+ * 字必须和原文一字不差(只比字母、数字、汉字，发声动作始终以原文为准),对不上就整条不用,照原文念。
  * 停连稿只抄了前半句(字和原文开头对得上)时,前半句照停连、后半句照原文:
  * 分组请求曾只列每句台词的前 24 个字,模型有时照着那段抄,长句约两成因此作废。
  */
@@ -22,7 +22,7 @@ const PAUSE_RE = /[，,、；;：:。！？!?…—]/u;
 const STRONG_RE = /[。！？!?…—]/u;
 /** 引号书名号不管停连,判断「这里的标点删没删」时不算 */
 const QUOTE_RE = /[“”‘’「」『』《》"'\s]/gu;
-/** 一个「字」:汉字/字母/数字,或 Breeze 的方括号声音事件 [笑] 整个算一个 */
+/** 一个「字」:汉字/字母/数字。[笑] 等事件整体跳过，留在原文的间隙里 */
 const UNIT_RE = /\[[^[\]]*\]|[\p{L}\p{N}]/gu;
 
 type Mark = "keep" | "link" | "pause" | "break";
@@ -33,6 +33,7 @@ function split(text: string): { units: string[]; gaps: string[] } {
   const gaps: string[] = [];
   let last = 0;
   for (const match of text.matchAll(UNIT_RE)) {
+    if (match[0].startsWith("[")) continue;
     gaps.push(text.slice(last, match.index));
     units.push(match[0]);
     last = match.index + match[0].length;
@@ -44,6 +45,7 @@ function split(text: string): { units: string[]; gaps: string[] } {
 const sameUnit = (a: string, b: string) => a.normalize("NFKC").toLowerCase() === b.normalize("NFKC").toLowerCase();
 
 function markOf(original: string, marked: string): Mark {
+  if (original.includes("[") || /[./]/u.test(original)) return "keep";
   if (marked.includes("//")) return "break";
   if (marked.includes("/")) return "pause";
   if (!marked.replace(QUOTE_RE, "") && original.search(LINKABLE_RE) >= 0) return "link";
@@ -75,7 +77,10 @@ export function applyPhrasing(spoken: string, phrasing: string | undefined, stri
     out += source.units[i];
     const gap = source.gaps[i + 1];
     // 只改停连稿抄到的字与字之间;句尾、稿子没抄到的后半句(连同交界处的标点)照原文
-    out += i + 1 < covered ? rewriteGap(gap, markOf(gap, target.gaps[i + 1])) : gap;
+    // 保护数字里的分隔符、时间和英文单词，避免 12:30 变 1230、GPT 变 G，PT。
+    const inToken = i + 1 < covered && /^[\p{Script=Latin}\p{N}]{2}$/u.test(source.units[i] + source.units[i + 1]) &&
+      (!gap || /^[.,:：，]$/u.test(gap) && /^\p{N}{2}$/u.test(source.units[i] + source.units[i + 1]));
+    out += !inToken && i + 1 < covered ? rewriteGap(gap, markOf(gap, target.gaps[i + 1])) : gap;
   }
   return Array.from(out).length > TTS_MAX_TEXT_CHARS && Array.from(spoken).length <= TTS_MAX_TEXT_CHARS ? spoken : out;
 }

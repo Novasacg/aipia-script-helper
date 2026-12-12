@@ -6,7 +6,7 @@ import { Mp3Encoder } from "@breezystack/lamejs";
  * 不给任何指导也有近 20 dB 起伏(模型自己从文字里猜情绪),连读起来忽大忽小。
  * 这里对每句的 PCM 做因果处理,所以能边合成边播:
  *   1. 估计这句话的说话响度(只看有声的块,停顿不算),拉到目标响度;
- *   2. 预读 LOOKAHEAD_MS,句首第一个字就用上对的增益,不会先响一下再压下去;
+ *   2. 预读少量音频估计首字增益,不会先响一下再压下去;
  *   3. 峰值限幅,放大后的句子不爆音;
  *   4. 有声部分满 2 秒后锁定这句的基准电平,之后不再跟着每一小段调,段内的渐强渐弱留下来(见 SETTLE_BLOCKS)。
  * 喊和耳语的音色还在,只是音量不再差几十 dB——广播剧对白混音也是这么做的。
@@ -17,17 +17,24 @@ export const LEVEL_SAMPLE_RATE = 24000;
 /** 输出 MP3 码率:24kHz 单声道人声,96kbps 足够(Breeze 自己的 mp3 是 128kbps) */
 const MP3_KBPS = 96;
 const BLOCK = 240; // 10ms
-const LOOKAHEAD_BLOCKS = 30; // 300ms
+const LOOKAHEAD_BLOCKS = 12; // 120ms,够看清第一个字的起音,再留一块给限幅
 /** 低于这个电平的块当停顿,不参与响度估计 */
 const GATE_DB = -50;
+/** 说话后按实际音量升高门限,避免把底噪和尾音越抬越响 */
+const RELATIVE_GATE_DB = 22;
 /** 攒够这么多有声块(100ms)才开始估计,单个 10ms 块太抖 */
 const INIT_BLOCKS = 10;
+/** 开头 300ms 语音累积均方,边发边修正首字估计,不用等这段攒满 */
+const ONSET_BLOCKS = 30;
+/** 只有很低的底噪或极轻的起音时多等一点,避免前导底噪放大后又骤然消失 */
+const QUIET_ONSET_DB = -32;
+const QUIET_LOOKAHEAD_BLOCKS = 25;
 /**
  * 响度估计变大跟得快(喊出来要马上压),变小跟得慢(句尾放轻不该被立刻抬上去)。
  * 试过 0.5/2s、1/3s:句子大多一两秒,估计跟不上,句间反而更不齐。
  */
 const RISE_ALPHA = 1 - Math.exp(-0.01 / 0.3);
-const FALL_ALPHA = 1 - Math.exp(-0.01 / 1.0);
+const FALL_ALPHA = 1 - Math.exp(-0.01 / 0.7);
 /**
  * 长句保留起伏:有声部分攒满这么多块(2 秒)后,把这段的平均电平定为这句的基准,增益从此跟着基准走——
  * 短时电平离基准 HOLD_DB 以内原样保留(越说越响、越说越轻都在),超出的部分按 HOLD_RATIO 压,再交给限幅。
@@ -61,11 +68,11 @@ export class SpeechLeveler {
   private carry = new Float32Array(BLOCK);
   private used = 0;
   private samples = 0;
+  private hasSignal = false;
   private oddByte: number | null = null;
   /** 待输出的块(延迟线) */
   private queue: Float32Array[] = [];
   private estimateDb: number | null = null;
-  private warmup: number[] = []; // 估计前攒的有声块均方
   private voiced = 0; // 已见的有声块数
   private settleSum = 0; // 锁定基准前有声块均方之和
   private anchorDb: number | null = null; // 这句的基准电平
@@ -80,11 +87,12 @@ export class SpeechLeveler {
     this.opts = opts;
   }
 
-  /** 喂入 s16le PCM 字节(任意切分),返回已处理好的样本(比输入晚约 LOOKAHEAD_MS) */
+  /** 喂入 s16le PCM 字节(任意切分),返回已处理好的样本 */
   push(bytes: Uint8Array): Int16Array {
     const out: Float32Array[] = [];
     const append = (sample: number) => {
       this.samples++;
+      if (sample !== 0) this.hasSignal = true;
       this.carry[this.used++] = sample;
       if (this.used === BLOCK) {
         this.enqueue(this.carry, out);
@@ -106,6 +114,7 @@ export class SpeechLeveler {
   assertComplete(): void {
     if (this.oddByte !== null) throw new TtsUpstreamError(200, "PCM 末尾样本截断");
     if (!this.samples) throw new TtsUpstreamError(200, "语音服务返回了空 PCM");
+    if (!this.hasSignal && this.samples >= LEVEL_SAMPLE_RATE / 2) throw new TtsUpstreamError(200, "语音服务返回了整段静音");
   }
 
   /** 输入结束:把延迟线里剩下的都吐出来 */
@@ -113,6 +122,8 @@ export class SpeechLeveler {
     const out: Float32Array[] = [];
     if (this.used) this.enqueue(this.carry.slice(0, this.used), out);
     this.used = 0;
+    // 整句不到 100ms 有声:只在已确认结束时使用不足一窗的估计,否则很容易把句首底噪抬高 20dB。
+    if (this.estimateDb === null && this.voiced) this.estimateDb = 10 * Math.log10(this.settleSum / this.voiced);
     while (this.queue.length) this.release(this.queue.shift()!, out);
     if (this.pending) this.emit(this.pending, null, out);
     this.pending = null;
@@ -122,7 +133,9 @@ export class SpeechLeveler {
   private enqueue(block: Float32Array, out: Float32Array[]): void {
     this.detect(block);
     this.queue.push(block);
-    if (this.queue.length > LOOKAHEAD_BLOCKS) this.release(this.queue.shift()!, out);
+    const quiet = this.voiced <= ONSET_BLOCKS && this.estimateDb !== null && this.estimateDb < QUIET_ONSET_DB;
+    const keep = quiet ? QUIET_LOOKAHEAD_BLOCKS : LOOKAHEAD_BLOCKS;
+    while (this.queue.length > keep) this.release(this.queue.shift()!, out);
   }
 
   /** 检测电平(去掉 100Hz 以下)并更新这句话的响度估计 */
@@ -137,19 +150,19 @@ export class SpeechLeveler {
     }
     const ms = sum / block.length;
     const db = 10 * Math.log10(ms + 1e-12);
-    if (db >= GATE_DB) {
-      if (this.estimateDb === null) {
-        this.warmup.push(ms);
-        if (this.warmup.length >= INIT_BLOCKS) {
-          this.estimateDb = 10 * Math.log10(this.warmup.reduce((s, v) => s + v, 0) / this.warmup.length);
-        }
-      } else {
-        this.estimateDb += (db - this.estimateDb) * (db > this.estimateDb ? RISE_ALPHA : FALL_ALPHA);
-      }
+    if (db >= GATE_DB && (this.estimateDb === null || db >= this.estimateDb - RELATIVE_GATE_DB)) {
       this.voiced++;
       if (this.anchorDb === null) {
         this.settleSum += ms;
         if (this.voiced >= SETTLE_BLOCKS) this.anchorDb = 10 * Math.log10(this.settleSum / this.voiced);
+      }
+      if (this.estimateDb === null || this.voiced <= ONSET_BLOCKS) {
+        if (this.voiced >= INIT_BLOCKS) this.estimateDb = 10 * Math.log10(this.settleSum / this.voiced);
+      } else if (db > this.estimateDb) {
+        // 弱辅音接强元音时按能量跟进,在短预读内就能收住增益。直接平均分贝会一直被开头的弱音拖住。
+        this.estimateDb = 10 * Math.log10((1 - RISE_ALPHA) * 10 ** (this.estimateDb / 10) + RISE_ALPHA * ms);
+      } else {
+        this.estimateDb += (db - this.estimateDb) * FALL_ALPHA;
       }
     }
     if (this.anchorDb === null || this.estimateDb === null) return;
@@ -161,19 +174,17 @@ export class SpeechLeveler {
   }
 
   private targetGain(): number {
-    let est = this.holdDb ?? this.estimateDb;
-    // 整句不到 100ms 有声:用攒到的那点估计
-    if (est === null && this.warmup.length) est = 10 * Math.log10(this.warmup.reduce((s, v) => s + v, 0) / this.warmup.length);
+    const est = this.holdDb ?? this.estimateDb;
     if (est === null) return this.gain;
     const { targetDb, strength, maxBoostDb, maxCutDb } = this.opts;
     const db = Math.max(-maxCutDb, Math.min(maxBoostDb, (targetDb - est) * strength));
     return 10 ** (db / 20);
   }
 
-  /** 块离开延迟线:按此刻(已预读 300ms)的估计拉平,增益在块内线性过渡 */
+  /** 块离开延迟线:按此刻的估计拉平,增益在块内线性过渡 */
   private release(block: Float32Array, out: Float32Array[]): void {
-    const from = this.gain;
     const to = this.targetGain();
+    const from = this.pending ? this.gain : to;
     const leveled = new Float32Array(block.length);
     for (let k = 0; k < block.length; k++) leveled[k] = block[k] * (from + ((to - from) * (k + 1)) / block.length);
     this.gain = to;
@@ -204,7 +215,7 @@ export class SpeechLeveler {
  * 只管两头和极端值:
  *   - 句首句尾的空白剪到固定长度:Breeze 句尾空白 0~1.67s 不等,不剪的话句与句之间停多久全看运气,
  *     剪齐了才由播放器按「抢话/正常接/过一拍」来定;
- *   - 句内超过 PAUSE_MAX_S 的静音掐掉中间:省略号偶尔停到 2.1s,听着像卡住了;
+ *   - 句内静音只剪超出上限的部分。普通对白的上限比省略号、作者指定的停顿短。
  *   - 句尾多出来的那口气剪掉:最后一个字说完、停了 BREATH_GAP_S 以上才冒出来、之后再没说话的一段声音,
  *     既没有浊音、也不比说话响,是 Breeze 自己添的呼气吸气(100 遍实验里 4 遍,《师父这是什么意思?》说完
  *     停 0.5–1.4 秒再来一口 0.7 秒的气)。句首句中的气声不动:后面还有话,是换气。
@@ -231,13 +242,15 @@ const HOLD_MAX_S = 1.5;
 const SPEECH_ABOVE_TARGET_DB = 3;
 /** 有浊音:40ms 窗(降到 8kHz)自相关的周期性超过这个值,且不比目标轻 VOICED_BELOW_TARGET_DB 以上 */
 const VOICED_CLARITY = 0.55;
-const VOICED_BELOW_TARGET_DB = 20;
+const VOICED_BELOW_TARGET_DB = 26;
 const VOICING_WINDOW = 320;
 /** 自相关找周期的范围:2–14ms(500–70Hz) */
 const VOICING_MIN_LAG = 16;
 const VOICING_MAX_LAG = 115;
 
 export interface TrimOptions {
+  /** 只缩短纯静音，保留换气、轻声、音节本身。 */
+  pauseMaxSec?: number;
   /** 句尾的气声留着:台词或说戏里写了叹气、喘、笑、哭 */
   keepTailBreath?: boolean;
 }
@@ -254,6 +267,7 @@ export class SilenceTrimmer {
   private readonly speechMs: number;
   private readonly voicedMinMs: number;
   private readonly trimTailBreath: boolean;
+  private readonly pauseBlocks: number;
   private carry = new Int16Array(BLOCK);
   private used = 0;
   /** 正在攒的一段静音(10ms 块) */
@@ -269,6 +283,7 @@ export class SilenceTrimmer {
     this.speechMs = 10 ** ((targetDb + SPEECH_ABOVE_TARGET_DB) / 10);
     this.voicedMinMs = 10 ** ((targetDb - VOICED_BELOW_TARGET_DB) / 10);
     this.trimTailBreath = !options.keepTailBreath;
+    this.pauseBlocks = Math.round(Math.max(BREATH_GAP_S, Math.min(options.pauseMaxSec ?? PAUSE_MAX_S, PAUSE_MAX_S)) * 100);
   }
 
   push(samples: Int16Array): Int16Array {
@@ -320,7 +335,7 @@ export class SilenceTrimmer {
     }
     if (entry.silent) {
       // 只保留接缝两端和一块交叉淡化余量，句首只需最近的窗口。
-      const keep = Math.round((this.started ? PAUSE_MAX_S : LEAD_KEEP_S) * 100);
+      const keep = this.started ? this.pauseBlocks : Math.round(LEAD_KEEP_S * 100);
       if (this.started && this.silent.length > keep) this.silent.splice(Math.ceil(keep / 2), 1);
       if (!this.started && this.silent.length === keep) this.silent.shift();
       this.silent.push(entry.block);
@@ -332,7 +347,7 @@ export class SilenceTrimmer {
     }
     if (this.silent.length) {
       // 句首只留紧挨着开口的那一点;句内太长的掐掉中间,留下停顿两头的余音和吸气
-      out.push(...(this.started ? capPause(this.silent) : this.silent.slice(-Math.round(LEAD_KEEP_S * 100))));
+      out.push(...(this.started ? capPause(this.silent, this.pauseBlocks) : this.silent.slice(-Math.round(LEAD_KEEP_S * 100))));
       this.silent = [];
     }
     this.started = true;
@@ -348,7 +363,7 @@ export class SilenceTrimmer {
   private release(out: Int16Array[]): void {
     const held = this.held;
     this.held = [];
-    out.push(...capPause(this.silent));
+    out.push(...capPause(this.silent, this.pauseBlocks));
     this.silent = [];
     for (const entry of held) this.place(entry, out);
   }
@@ -378,8 +393,7 @@ export class SilenceTrimmer {
   }
 }
 
-function capPause(blocks: Int16Array[]): Int16Array[] {
-  const keep = Math.round(PAUSE_MAX_S * 100);
+function capPause(blocks: Int16Array[], keep: number): Int16Array[] {
   if (blocks.length <= keep) return blocks;
   const head = blocks.slice(0, Math.ceil(keep / 2));
   const tail = blocks.slice(blocks.length - (keep - head.length) - 1);

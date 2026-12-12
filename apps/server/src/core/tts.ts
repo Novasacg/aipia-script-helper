@@ -4,15 +4,16 @@ import type { AnnotationDistance, AnnotationItem } from "../types.ts";
 import { sha256Hex } from "./hash.ts";
 import { TtsUpstreamError } from "./tts-error.ts";
 import { levelPcmToMp3 } from "./tts-level.ts";
-import { applyPhrasing } from "./tts-phrasing.ts";
+import { asksForCrying, connectSoftCall, cueDistance, isCryingCue, quickDirection, voiceEvent, type Exchange } from "./tts-performance.ts";
+import { applyPhrasing, TTS_MAX_TEXT_CHARS } from "./tts-phrasing.ts";
 import { SpeechAnalyzer, speechUnits, type SpeechFeatures } from "./tts-select.ts";
 import { fallbackVoiceId, VOICE_ID_RE } from "./voice-library.ts";
 
 /**
  * 台词示范朗读:BreezeBlue 托管 API(Breeze TTS 2)。
  * 标注里有 voice(PROMPT_VERSION 11 起)就整段用它当 instructions:那是标注模型读完整本、
- * 照着上下句情绪衔接专门写给语音模型的说戏(处境 + 承接 + 读法,括号动作已融进去),不再另拼距离和动作。
- * 旧标注没有 voice 时回落:该句的「景」(此刻的姿态动作)+「演」(怎么读)+ 声音距离写成一段话。
+ * 照着上下句情绪衔接专门写给语音模型的说戏。只补缺失的发声距离，不重复读法。
+ * 旧标注沿用「景」+「演」+距离。还没有标注时，从上下句、动作和标点直接构造一句简短的读法。
  * 景放最前面当情境:《宴行止》争执段每种写法合成 6 遍对比,模型不会把景读出来,读错率不变,
  * 相邻句语速差 27% → 20%、音高差不变,「膝行半步,急急望向她」「端坐着居高看他」这类句子的语速音高会跟着景走;
  * 景放在演后面则跳变次数和不加一样。
@@ -21,7 +22,7 @@ import { fallbackVoiceId, VOICE_ID_RE } from "./voice-library.ts";
  * 《宴行止》争执段实测同角色相邻句音高差 4.1 半音,去掉后 3.0;「演」本身已经写了情绪。
  * 指导写成一段话、不用「表演:/距离:」这种标签,标签式的读起来更像在念说明,句间起伏也更大。
  * guidance_scale 全剧固定,不按强度逐句调:逐句调会让相邻两句的语速和力度忽然跳变。
- * 唯一的例外是要哭的台词(原文括号里有哭类提示,或 voice 写了哭音/抽噎/忍着眼泪):调到 3,不然哭不出来。
+ * 唯一的例外是要哭的台词(原文括号里有哭类提示,或 voice 明确要哭音/抽噎，克制和否定除外):调到 3,不然哭不出来。
  * 语速默认 1.0,玩家可以在「角色音色」里给每个角色调(speed,保持音高变速),只认 TTS_SPEEDS 里的几档;
  * 长句再自动放慢一点(lineSpeed),Breeze 念长句比短句快一成多。
  * 停连(哪里停、哪里断、哪里连)按标注的 phrasing 改朗读文本的标点(tts-phrasing.ts):Breeze 逢标点就停,
@@ -33,7 +34,7 @@ import { fallbackVoiceId, VOICE_ID_RE } from "./voice-library.ts";
  */
 export const BREEZE_API_BASE = "https://api.breeze.blue";
 /** 改了文本处理、指导拼法或合成参数时升级,旧音频自然失效 */
-export const TTS_PIPELINE_VERSION = 11;
+export const TTS_PIPELINE_VERSION = 12;
 /** Breeze 单次请求的默认文本上限 */
 export { TTS_MAX_TEXT_CHARS } from "./tts-phrasing.ts";
 export const TTS_MAX_INSTRUCTION_CHARS = 500;
@@ -48,12 +49,6 @@ const TTS_GUIDANCE_WITH_INSTRUCTIONS = 2;
  * 用户试听 3 最好。3 在平常句子上会冲过头,所以只给要哭的台词。
  */
 const TTS_GUIDANCE_CRYING = 3;
-/** 原文括号提示里的哭:舞台提示写的都是说话人自己 */
-const CRYING_CUE_RE = /哭|泣|哽咽|呜咽|抽噎|泪/u;
-/** voice 里说话人在哭的说法;不认单个「哭」字,「对着哭泣的她」写的是别人 */
-const CRYING_VOICE_RE = /哭音|哭腔|哭出|哭着|哭起来|抽噎|抽泣|哽咽|呜咽|泪/u;
-/** 不算哭的说法:「哭笑不得」「没哭」「不带哭腔」「别掉泪」 */
-const NOT_CRYING_RE = /哭笑不得|[不没别未](?:要|带|再|会|能|有)?(?:哭|流泪|掉泪)/gu;
 /**
  * 写了这些的台词,句尾停过之后的气声是戏(叹气、喘、笑、哭),不剪(见 tts-level.ts 的 SilenceTrimmer)。
  * 括号提示是作者特意标的,沾边就留;voice 里的「笑」大多是「带着笑意」这类语气,只认笑出声的说法。
@@ -465,7 +460,8 @@ export async function readAudioBytes(body: ReadableStream<Uint8Array>): Promise<
   return bytes;
 }
 
-const STAGE_CUE_RE = /[(（【]([^()（）【】]*)[)）】]/g;
+const STAGE_CUE_RE = /[(（【]([^()（）【】]*)[)）】]|\[([^[\]\r\n]*)\]/g;
+const EVENT_RE = /\[(?:笑|叹气|咳嗽|清嗓子)\]/gu;
 /** 括号里只有拉丁字母:注音「钟繇(yáo)」或 OS/BGM 之类的记号,不是给演员的提示 */
 const PHONETIC_RE = /^[\p{Script=Latin}\d\s'’·-]+$/u;
 /** 括号里标声调:「首重(四声)」「涤(di二声)」「空(1声)」「(读第三声)」,前面可以带拼音或「读」 */
@@ -485,27 +481,39 @@ const CUE_GAP = "\u0000";
 const HAN_CUE_GAP_RE = /(?<=\p{Script=Han})\u0000+(?=\p{Script=Han})/gu;
 
 const isPronunciationNote = (cue: string) =>
-  PHONETIC_RE.test(cue) || TONE_RE.test(cue) || NEUTRAL_TONE_RE.test(cue) || READING_RE.test(cue);
+  (PHONETIC_RE.test(cue) && !/^o\.?s\.?$/iu.test(cue)) || TONE_RE.test(cue) || NEUTRAL_TONE_RE.test(cue) || READING_RE.test(cue);
 
 /**
- * 括号里的舞台提示「(冷笑)你来了」不该被读出来:从朗读文本里摘掉,并进表演指导。
- * 注音、声调括号直接去掉,不进指导。方括号 `[笑]` 保留——那是 Breeze 中文的声音事件写法。
- * 摘完只剩标点的,spoken 为空。
+ * 原文提示只进说戏，注音不进说戏。少数明确要求发声的动作可以在合成时还原到原位置。
+ * 原文的 Breeze 事件原样保留，只有动作而没有台词时不花额度。
  */
-export function splitStageCues(text: string): { spoken: string; cues: string[] } {
+function stageText(text: string, perform: boolean): { spoken: string; cues: string[] } {
   const cues: string[] = [];
-  const spoken = text.replace(STAGE_CUE_RE, (_, inner: string) => {
-    const cue = inner.trim();
+  const spoken = text.replace(STAGE_CUE_RE, (raw: string, round: string | undefined, square: string | undefined, at: number) => {
+    const cue = (round ?? square ?? "").trim();
+    if (square && /^\[(笑|叹气|咳嗽|清嗓子)\]$/u.test(raw)) return raw;
     if (isPronunciationNote(cue)) return "";
     if (cue) cues.push(cue);
+    if (perform) {
+      const event = voiceEvent(cue.split(/[，,、]/u, 1)[0].trim());
+      if (event) return event;
+      if (at > 0 && /[\p{L}\p{N}]/u.test(text[at - 1]) && /[\p{L}\p{N}]/u.test(text[at + raw.length] ?? "")) {
+        if (/^(?:顿|停|稍停|略停|停顿|停一下|停半拍|停一拍|换气)$/u.test(cue)) return "，";
+        if (/^(?:沉默|长停|沉默片刻|停顿片刻|停两秒)$/u.test(cue)) return "……";
+      }
+    }
     return CUE_GAP;
   }).replace(HAN_CUE_GAP_RE, "").replaceAll(CUE_GAP, " ").replace(/\s+/g, " ").trim();
-  return { spoken: READABLE_RE.test(spoken) ? spoken : "", cues };
+  return { spoken: READABLE_RE.test(spoken.replace(EVENT_RE, "")) ? spoken : "", cues };
+}
+
+export function splitStageCues(text: string): { spoken: string; cues: string[] } {
+  return stageText(text, false);
 }
 
 /** 标注 distance → 指导里的距离描述;正常对话距离不用特意说 */
 const DISTANCE_WORDS: Record<AnnotationDistance, string> = {
-  inner: "内心独白,不是对人说,贴近轻声",
+  inner: "像在心里自言自语，贴近轻声",
   whisper: "耳语,气声为主,音量很小",
   close: "近距离说话,放轻但要清楚",
   normal: "",
@@ -530,33 +538,40 @@ function asSentence(part: string): string {
   return !body || /[。！？!?…]$/u.test(body) ? body : `${body}。`;
 }
 
-/**
- * 由台词和该句标注拼出合成请求;没有可读文字时返回 null。
- * 有 phrasing 就按它改朗读文本的停连(字对不上则照原文)。
- * 有 voice 就用 voice;否则指导是一段话:「景」+「演」+ 距离 + 括号里的动作,
- * 如「她站在他面前,垂眼俯视。压着火气质问。近距离说话,放轻但要清楚。动作:冷笑。」
- */
+/** 不向上游传上一句正文。已有说戏优先，没有说戏时用本地接话和舞台提示。 */
 export function buildTtsRequest(
   text: string,
   annotation?: Pick<AnnotationItem, "performance" | "distance"> & Partial<Pick<AnnotationItem, "scene" | "voice" | "phrasing">> | null,
+  exchange?: Exchange,
 ): TtsRequest | null {
-  const { spoken, cues } = splitStageCues(text);
+  const { spoken, cues } = stageText(text, true);
   if (!spoken) return null;
-  const phrased = applyPhrasing(spoken, annotation?.phrasing, (marked) => splitStageCues(marked).spoken);
+  // 发声事件和停顿标点不能把本来可读的台词挤出供应商字数上限。
+  const base = spoken.length >= TTS_MAX_TEXT_CHARS && Array.from(spoken).length > TTS_MAX_TEXT_CHARS
+    ? splitStageCues(text).spoken : spoken;
+  const phrased = applyPhrasing(base, annotation?.phrasing, (marked) => splitStageCues(marked).spoken);
   const voice = asSentence(annotation?.voice ?? "");
-  const parts = voice ? [voice] : [
-    annotation?.scene ?? "",
-    annotation?.performance ?? "",
-    annotation?.distance ? DISTANCE_WORDS[annotation.distance] : "",
-    cues.length ? `动作:${cues.join(",")}` : "",
-  ].map(asSentence).filter(Boolean);
-  const notCrying = (s: string) => s.replace(NOT_CRYING_RE, "");
-  const crying = cues.some((cue) => CRYING_CUE_RE.test(notCrying(cue))) || CRYING_VOICE_RE.test(notCrying(voice));
-  const keepBreath = cues.some((cue) => BREATH_CUE_RE.test(cue)) || BREATH_VOICE_RE.test(voice);
+  const performance = annotation?.performance?.trim();
+  const distance = cueDistance(cues) ?? annotation?.distance ?? "normal";
+  const direction = voice || (performance
+    ? [annotation?.scene ?? "", performance].map(asSentence).join("")
+    : asSentence(quickDirection(base, cues, exchange)));
+  const canConnect = !voice && !performance && !annotation?.phrasing && distance === "close" &&
+    !/。\s*[(（【[]/u.test(text);
+  const space = distance === "normal" || distance === cueDistance([direction]) ? "" : asSentence(DISTANCE_WORDS[distance]);
+  const crying = cues.some(isCryingCue) || asksForCrying(voice || performance || "");
+  const keepBreath = distance === "whisper" || base.match(EVENT_RE) || cues.some((cue) => BREATH_CUE_RE.test(cue)) ||
+    BREATH_VOICE_RE.test(direction) || /耳语|气声/u.test(direction);
+  // 减少模型自行加入场景混响、电话滤镜和长空白。明确要求音效或情绪特殊的句子不套用。
+  const style = "自然连贯地对话，清晰的录音棚干声。";
+  const note = direction + space;
+  const dry = !crying && (distance === "normal" || distance === "close") &&
+    !/干声|电话|广播|混响|回声|对讲机|录音|画外|音效/u.test(note + cues.join("，")) &&
+    Array.from(style + note).length <= TTS_MAX_INSTRUCTION_CHARS;
   return {
-    text: phrased ?? spoken,
-    instructions: Array.from(parts.join("")).slice(0, TTS_MAX_INSTRUCTION_CHARS).join(""),
-    levelDb: annotation?.distance ? LEVEL_BY_DISTANCE[annotation.distance] : 0,
+    text: phrased ?? (canConnect ? connectSoftCall(base, cues) : base),
+    instructions: Array.from(dry ? style + note : note).slice(0, TTS_MAX_INSTRUCTION_CHARS).join(""),
+    levelDb: LEVEL_BY_DISTANCE[distance],
     ...(crying ? { crying: true } : {}),
     ...(keepBreath ? { keepBreath: true } : {}),
   };
@@ -568,7 +583,7 @@ function ttsGuidance(request: TtsRequest): number | undefined {
   return request.crying ? TTS_GUIDANCE_CRYING : TTS_GUIDANCE_WITH_INSTRUCTIONS;
 }
 
-export async function ttsCacheKey(scriptId: string, config: AppConfig, request: TtsRequest): Promise<string> {
+export async function ttsCacheKey(scriptId: string, config: AppConfig, request: TtsRequest, fallbackPid?: string): Promise<string> {
   const digest = await sha256Hex(JSON.stringify([
     TTS_PIPELINE_VERSION,
     config.ttsModel,
@@ -580,6 +595,7 @@ export async function ttsCacheKey(scriptId: string, config: AppConfig, request: 
     request.speed ?? 1,
     ttsGuidance(request) ?? 0,
     request.keepBreath ? 1 : 0,
+    fallbackPid,
   ]));
   return `tts:${scriptId}:${digest}`;
 }
@@ -607,6 +623,14 @@ export interface SpeechTake {
   contentType: string;
   body: ReadableStream<Uint8Array>;
   features(): SpeechFeatures;
+}
+
+/** 原文或停连稿明确要留白的句子允许长停。其余只剪掉过长停顿的中间一段。 */
+export function pauseLimit(request: TtsRequest): number {
+  if (request.crying || /沉默|长停|停顿片刻/u.test(request.instructions)) return 1.2;
+  if (/…|\.{3}|——/u.test(request.text)) return 0.95;
+  if (request.keepBreath || /[。！？!?][^。！？!?]*[\p{L}\p{N}]/u.test(request.text)) return 0.65;
+  return 0.46;
 }
 
 /**
@@ -651,10 +675,14 @@ async function requestSpeech(
   }
   if (!response.body) throw new TtsUpstreamError(response.status, "语音服务返回了空音频");
   const analyzer = new SpeechAnalyzer();
+  let measured: SpeechFeatures | undefined;
   return {
     contentType: TTS_CONTENT_TYPE,
-    body: boundedBody(response, TTS_MAX_PCM_BYTES).pipeThrough(analyzer.stream()).pipeThrough(levelPcmToMp3(request.levelDb ?? 0, { keepTailBreath: request.keepBreath })),
-    features: () => analyzer.finish(),
+    body: boundedBody(response, TTS_MAX_PCM_BYTES).pipeThrough(analyzer.stream()).pipeThrough(levelPcmToMp3(request.levelDb ?? 0, {
+      keepTailBreath: request.keepBreath,
+      pauseMaxSec: pauseLimit(request),
+    })),
+    features: () => measured ??= analyzer.finish(),
   };
 }
 

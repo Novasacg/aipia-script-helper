@@ -9,13 +9,13 @@ import { applyMyRoles, renderScript } from "./reader.js?v=20";
 import { renderRoleChips, roleColor } from "./roles.js?v=4";
 import { initReaderBold, initReaderFontSize } from "./reader-font.js?v=6";
 import { createAnalysisPanel } from "./analysis-panel.js?v=19";
-import { annotationsChanged, handleTtsKey, isSpeakable, playFrom, refreshLinePlayer, stopLineAudio, toggleLine } from "./tts.js?v=39";
+import { annotationsChanged, handleTtsKey, isSpeakable, playFrom, refreshLinePlayer, stopLineAudio, toggleLine } from "./tts.js?v=40";
 import { createBgmPlayer } from "./bgm.js?v=6";
 
 const loadPrintExport = () => import("./print-export.js?v=42");
 const loadPromptDialog = () => import("./prompt-dialog.js?v=9");
 const loadTagDialog = () => import("./tag-dialog.js?v=8");
-const loadVoices = () => import("./voices.js?v=40");
+const loadVoices = () => import("./voices.js?v=41");
 const loadOutlineDialog = () => import("./outline-dialog.js?v=7");
 
 // 按正文顺序找第一个满足条件的下标，未命中时返回长度。
@@ -58,7 +58,7 @@ export function createReaderController({
   const readerState = {
     current: null,
     annotationRun: null,
-    annotationReattach: null, // 断线等待重连期间,示范朗读仍等待标注。
+    annotationReattach: null, // 断线后重新接回后台标注任务。
     annotationRunSeq: 0,
     annotationProgressHideTimer: null,
     annStatus: "none",
@@ -749,7 +749,7 @@ export function createReaderController({
       readerState.current?.lineEls === run.lineEls;
   }
 
-  /** 这本正在标注(含断线后等着接回/轮询同步):示范朗读遇到还没标到的句子先等 */
+  /** 这本正在标注(含断线后等着接回/轮询同步):仅连读的提前预取参考标注进度 */
   function annotationLive(scriptId) {
     const run = readerState.annotationRun;
     if (run && isAnnotationRunCurrent(run) && run.terminal === "pending") return run.scriptId === scriptId;
@@ -1285,7 +1285,7 @@ export function createReaderController({
         annotationsChanged({ offline: true });
         renderAnnButtons();
         setAnnProgress("连接中断");
-        showStatus("暂时无法连接标注服务，网络恢复后会自动重连。若朗读已暂停，可点继续播放。", true);
+        showStatus("暂时无法连接标注服务，网络恢复后会自动重连。", true);
         return;
       }
       renderAnnButtons();
@@ -1381,12 +1381,32 @@ export function createReaderController({
   }
 
   /* ── 示范朗读 & BGM ── */
+  // 与服务端 performanceText 一致。有些原站的舞台提示只标了样式，没有括号。
+  function playbackText(p) {
+    let out = "";
+    let last = 0;
+    for (const { start, end, kind } of p.inlineCues) {
+      if (kind === "emphasis" || !Number.isInteger(start) || !Number.isInteger(end) ||
+        start < last || end <= start || end > p.text.length) continue;
+      const piece = p.text.slice(start, end);
+      out += p.text.slice(last, start);
+      // 只标记括号内部、整段有括号、文字夹着括号，三种写法均可。音效不触发演员的发声动作。
+      if (kind === "sound") out += " ";
+      else if (/[(（【[]/u.test(p.text[start - 1] ?? "") && /[)）】\]]/u.test(p.text[end] ?? "")) out += piece;
+      else if (/^[(（【[][^()（）【】[\]]*[)）】\]]$/u.test(piece)) out += piece;
+      else out += piece.split(/[()（）【】[\]]+/u).filter(Boolean).map(part => "（" + part + "）").join("");
+      last = end;
+    }
+    return out + p.text.slice(last);
+  }
+
   function indexPlayableLines({ doc, ttsLines, ttsIndexByPid }) {
     let between = false;
     for (const p of doc.paragraphs) {
-      if (p.type === "dialogue" && !p.voiceEffect && p.role && isSpeakable(p.text)) {
+      const text = p.inlineCues?.length ? playbackText(p) : p.text;
+      if (p.type === "dialogue" && !p.voiceEffect && p.role && isSpeakable(text)) {
         ttsIndexByPid.set(p.id, ttsLines.length);
-        ttsLines.push({ pid: p.id, index: p.index, role: p.role, text: p.text, beat: between && ttsLines.length > 0 });
+        ttsLines.push({ pid: p.id, index: p.index, role: p.role, text, beat: between && ttsLines.length > 0 });
         between = false;
       } else if (p.type !== "cast") between = true;
     }
@@ -1475,7 +1495,10 @@ export function createReaderController({
       if (!roles.some((role) => role.name === name)) roles.push({ name, color: "var(--muted)", lines });
     }
     const { openVoiceDialog } = await loadVoices();
-    if (isReaderCurrent(readerToken)) await openVoiceDialog({ scriptId: doc.id, roles, myRoles: currentRoles(), focusRole, onChange: refreshPreferences });
+    if (isReaderCurrent(readerToken)) await openVoiceDialog({
+      scriptId: doc.id, roles, myRoles: currentRoles(), focusRole, onChange: refreshPreferences,
+      cast: doc.paragraphs.filter(p => p.type === "cast"), lines: readerState.current.ttsLines,
+    });
   }
 
   function playLine(pid) {

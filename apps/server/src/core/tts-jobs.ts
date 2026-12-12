@@ -112,9 +112,10 @@ export function relayTtsTakes(
   more: Promise<SpeechTake>[],
   maxBytes: number,
   choose: (features: SpeechFeatures[]) => Promise<number>,
-  settle: (audio: TtsAudio | null, error: unknown) => Promise<void>,
+  settle: (audio: TtsAudio | null, error: unknown, selected: SpeechTake | null) => Promise<void>,
 ): TtsJob {
-  if (!more.length) return relayTtsAudio(first.contentType, first.body, maxBytes, settle);
+  if (!more.length) return relayTtsAudio(first.contentType, first.body, maxBytes, (audio, error) =>
+    settle(audio, error, audio ? first : null));
   interface Relayed { take: SpeechTake; job: TtsJob; failed: boolean }
   const relay = (take: SpeechTake): Relayed => {
     const entry: Relayed = { take, job: relayTtsAudio(take.contentType, take.body, maxBytes), failed: false };
@@ -153,7 +154,7 @@ export function relayTtsTakes(
     if (pick) chosen = pick.entry.job;
     const failure = pick ? null : results[0]!.status === "rejected" ? results[0]!.reason : null;
     try {
-      await settle(pick?.audio ?? null, failure);
+      await settle(pick?.audio ?? null, failure, pick?.entry.take ?? null);
     } catch (error) {
       console.warn("[tts] 合成任务收尾失败:", error);
     }

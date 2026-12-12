@@ -1,7 +1,7 @@
 import { closeModal, openModal, wireModalDialog } from "./dialog.js?v=6";
 import { api, fetchVoiceSample } from "./api.js?v=43";
 import { getRoleSpeeds, getRoleVoices, saveRoleSpeeds, saveRoleVoices } from "./settings.js?v=10";
-import { pauseLineAudio } from "./tts.js?v=39";
+import { pauseLineAudio } from "./tts.js?v=40";
 
 /**
  * 角色音色:玩家给每个角色挑一个声音(从后台的预设音色库里按男女挑)、调语速,只记在这台设备上。
@@ -28,6 +28,125 @@ function loadVoices() {
   });
   listCache = entry;
   return entry.promise;
+}
+
+// 只读明确的年龄和声线标签。普通人名、职业、性格都不给性别或年龄加分。
+function ageDigits(text) {
+  const digits = "零一二三四五六七八九";
+  return text.normalize("NFKC").replace(/两岁/gu, "2岁").replace(/([一二三四五六七八九]?十)?([一二三四五六七八九]?)岁/gu,
+    (match, high, low) => {
+      if (!high && !low) return match;
+      const tens = high ? (high === "十" ? 1 : digits.indexOf(high[0])) : 0;
+      return String(10 * tens + digits.indexOf(low)) + "岁";
+    });
+}
+
+function ageGroup(text) {
+  const years = Number(/(?:^|\D)(\d{1,2})\s*岁/u.exec(text)?.[1]);
+  if (Number.isFinite(years)) return years < 13 ? 0 : years < 40 ? 1 : years < 60 ? 2 : 3;
+  if (/儿童|孩童|幼[儿年童]|婴儿|童[声音年]|小孩|正太|萝莉|[男女][童孩]/u.test(text)) return 0;
+  if (/老[年人伯翁妪者太]|年迈|高龄|爷爷|奶奶|外婆|外公|阿婆/u.test(text)) return 3;
+  if (/中年|大[叔妈]|青叔/u.test(text)) return 2;
+  if (/青[年攻受]|年轻|少[男女年御]|御姐|成年|成人/u.test(text)) return 1;
+  return null;
+}
+
+// 音色的名称/备注里可以有修饰词。角色介绍只接受清楚标明的身份，避免把「设计机器人」当成机器人。
+function voiceKind(text) {
+  if (/机[器械]人|机械[音声]|电子[音声]|系统(?:提示|播报)?[音声]|人工智能|智能助手|\b(?:AI|robot)\b/iu.test(text)) return "machine";
+  if (/非人|人外|怪物|怪兽|妖兽|兽人|外星人/u.test(text)) return "creature";
+  return "human";
+}
+
+function roleTraits(name, intro = "") {
+  // 忽略关系和剧情里的其他人，如「有个八岁的女儿」「男主的朋友」。
+  const fields = ageDigits(name + "，" + intro.slice(0, 120)).split(/[\s,、。;·()[\]【】]+/u)
+    .map(t => t.replace(/^(?:性别|年龄|身份|声线)[:：]?/u, ""));
+  const tags = fields.filter(t => /^(?:\d{1,2}岁)?(?:幼[年儿童]|童[年声]|儿童|婴儿|青年|成年|中年|老年|年轻|少年|少女|老人|年迈|小)?(?:[男女](?:青年|性|声|童|孩|生|主|配|人|[一二三四五六七八九\d]+)?)?(?:\d{1,2}岁)?$/u.test(t));
+  const female = /(?:妈妈|母亲|奶奶|外婆|姐姐|妹妹|女儿|女士|小姐|妻子|老妪|老太太|老太婆|阿婆)$/u.test(name) || tags.some(t => t.includes("女"));
+  const male = /(?:爸爸|父亲|爷爷|外公|哥哥|弟弟|儿子|先生|丈夫|老伯|老翁)$/u.test(name) || tags.some(t => t.includes("男"));
+  const machine = fields.some(t => /^(?:智能|家用|服务|导航)?(?:机[器械]人|机械[音声]|电子[音声]|系统[音声]?|人工智能|智能助手|AI(?:助手)?|robot)[A-Z\d一二三四五六七八九]*$/iu.test(t));
+  const creature = fields.some(t => /^(?:非人|人外|怪物|怪兽|妖兽|兽人|外星人)[A-Z\d一二三四五六七八九]*$/iu.test(t));
+  return {
+    gender: female === male ? null : female ? "female" : "male",
+    age: ageGroup(tags.join(" ")) ?? ageGroup(name),
+    kind: machine ? "machine" : creature ? "creature" : "human",
+  };
+}
+
+function voiceTraits(v) {
+  const note = ageDigits(v.note || "");
+  const name = ageDigits(v.name || "");
+  const label = name + " " + note;
+  const age = ageGroup(note) ?? ageGroup(name);
+  const general = /通用|日常|百搭|自然对话/u.test(label);
+  return { ...v, age, kind: voiceKind(label), preference: general ? 0 : age === 1 ? 1 : 2 };
+}
+
+function candidates(voices, { gender, age, kind }) {
+  const pool = gender ? voices.filter(v => v.gender === gender) : voices;
+  // 先限定适用声线，再错开对话。没有合适的特殊音色时可回落普通人声，反过来不行。
+  if (kind !== "human" || age === 0 || age === 3) {
+    const exact = pool.filter(v => v.kind === kind && (kind !== "human" || v.age === age));
+    if (exact.length) return exact;
+  }
+  return pool.filter(v => v.kind === "human" && v.age !== 0 && v.age !== 3);
+}
+
+/** 利用已加载的音色和剧本。先排有明确要求的角色，音色不够时优先错开经常互相接话的两人。 */
+function assignVoices(roles, cast, lines, data, choices, manual) {
+  const intros = new Map(cast.map(p => [p.role, p.text]));
+  const voices = data.voices.map(voiceTraits);
+  const ids = new Set(voices.map(v => v.voiceId));
+  const fallback = data.default.voiceId;
+  if (!ids.has(fallback)) voices.push(voiceTraits(data.default));
+  const partners = new Map(roles.map(r => [r.name, new Map()]));
+  const connect = (a, b) => {
+    const others = partners.get(a);
+    if (others) others.set(b, (others.get(b) ?? 0) + 1);
+  };
+  for (let i = 1; i < lines.length; i++) {
+    const a = lines[i - 1].role, b = lines[i].role;
+    if (a === b || lines[i].beat) continue;
+    connect(a, b);
+    connect(b, a);
+  }
+
+  const assigned = new Map();
+  const uses = new Map();
+  const take = (name, id) => {
+    assigned.set(name, id);
+    uses.set(id, (uses.get(id) ?? 0) + 1);
+  };
+  const pending = [];
+  for (const { name, lines: count } of roles) {
+    if (manual.has(name) || Object.hasOwn(choices, name)) {
+      take(name, ids.has(choices[name]) ? choices[name] : fallback);
+      continue;
+    }
+    const traits = roleTraits(name, intros.get(name));
+    const pool = candidates(voices, traits);
+    if (!pool.length) take(name, fallback);
+    else pending.push({ name, count, age: traits.age, pool });
+  }
+  pending.sort((a, b) => a.pool.length - b.pool.length || Number(a.age === null) - Number(b.age === null) || b.count - a.count);
+  const changes = new Map();
+  for (const { name, pool, age } of pending) {
+    const conflicts = new Map();
+    for (const [other, weight] of partners.get(name)) {
+      const id = assigned.get(other);
+      if (id) conflicts.set(id, (conflicts.get(id) ?? 0) + weight);
+    }
+    // 无年龄信息时，先用未分配的普通人声，再按通用性择优。
+    const mismatch = v => age === null ? 0 : v.age === null ? 0.5 : Math.abs(v.age - age);
+    const [best] = pool.slice().sort((a, b) =>
+      (conflicts.get(a.voiceId) ?? 0) - (conflicts.get(b.voiceId) ?? 0) ||
+      mismatch(a) - mismatch(b) || (uses.get(a.voiceId) ?? 0) - (uses.get(b.voiceId) ?? 0) ||
+      a.preference - b.preference);
+    take(name, best.voiceId);
+    if (ids.has(best.voiceId)) changes.set(name, best.voiceId);
+  }
+  return { changes, shared: uses.size < assigned.size };
 }
 
 /* ── 样音:自己的 Audio,不打断台词朗读的播放条状态(只是先暂停) ── */
@@ -132,13 +251,15 @@ let seq = 0;
  * roles: [{ name, color, lines }](只含有可朗读台词的角色,按正文角色顺序)
  * focusRole: 打开时展开的角色(播放条上点「音色」时是正在读的那句的角色)
  */
-export function openVoiceDialog({ scriptId, roles, myRoles = [], focusRole = null, onChange }) {
+export function openVoiceDialog({ scriptId, roles, cast = [], lines = [], myRoles = [], focusRole = null, onChange }) {
   return new Promise((resolve) => {
     const id = `pia-voices-${++seq}`;
     const samples = createSamplePlayer();
     const mine = new Set(myRoles);
     let choices = getRoleVoices(scriptId);
     let speeds = getRoleSpeeds(scriptId);
+    const manual = new Set();
+    let assigned = new Map();
     let data = null;
     const dialog = document.createElement("dialog");
     dialog.className = "pia-modal-dialog voice-dialog";
@@ -150,12 +271,13 @@ export function openVoiceDialog({ scriptId, roles, myRoles = [], focusRole = nul
           <button class="pia-modal-x" type="button" title="关闭" aria-label="关闭" data-close>✕</button>
         </div>
         <div class="pia-modal-body">
-          <p class="pia-hint pia-hint-top" data-desc>正在加载声音…</p>
+          <p class="pia-hint pia-hint-top" data-desc role="status">正在加载声音…</p>
           <div class="vc-roles" data-roles></div>
           <p class="vc-error" data-error role="alert" hidden></p>
         </div>
         <div class="pia-modal-foot">
-          <button class="pia-btn-ghost" type="button" data-reset hidden>全部用默认</button>
+          <button class="pia-btn-ghost" type="button" data-reset title="全部用默认音色和语速" hidden>重置</button>
+          <button class="pia-btn-ghost" type="button" data-assign hidden>自动分配</button>
           <button class="pia-btn-go" type="submit">完成</button>
         </div>
       </form>`;
@@ -163,6 +285,7 @@ export function openVoiceDialog({ scriptId, roles, myRoles = [], focusRole = nul
     const list = dialog.querySelector("[data-roles]");
     const errorEl = dialog.querySelector("[data-error]");
     const resetBtn = dialog.querySelector("[data-reset]");
+    const assignBtn = dialog.querySelector("[data-assign]");
 
     const showError = (error) => {
       errorEl.textContent = error instanceof Error ? error.message : String(error);
@@ -287,6 +410,8 @@ export function openVoiceDialog({ scriptId, roles, myRoles = [], focusRole = nul
         body.addEventListener("change", (e) => {
           const input = e.target;
           if (input.name !== group) return;
+          manual.add(role.name);
+          assigned.delete(role.name);
           if (input.value) choices = { ...choices, [role.name]: input.value };
           else {
             const { [role.name]: _removed, ...rest } = choices;
@@ -295,7 +420,7 @@ export function openVoiceDialog({ scriptId, roles, myRoles = [], focusRole = nul
           saveRoleVoices(scriptId, choices);
           onChange?.();
           current.textContent = summaryText(role.name);
-          syncReset();
+          syncActions();
         });
         details.append(body);
       };
@@ -342,26 +467,31 @@ export function openVoiceDialog({ scriptId, roles, myRoles = [], focusRole = nul
         saveRoleSpeeds(scriptId, speeds);
         onChange?.();
         current.textContent = summaryText(role.name);
-        syncReset();
+        syncActions();
       });
       row.append(label, seg);
       return row;
     };
 
-    const syncReset = () => {
+    const syncActions = () => {
       resetBtn.hidden = !roles.some((role) => chosenVoice(role.name) || speedOf(role.name) !== 1);
+      assignBtn.hidden = roles.length < 2 || !data.voices.some(v => v.voiceId !== data.default.voiceId) ||
+        (!assigned.size && roles.every(r => manual.has(r.name) || Object.hasOwn(choices, r.name)));
+      assignBtn.textContent = assigned.size ? "撤销分配" : "自动分配";
+      assignBtn.title = assigned.size ? "撤销本次分配，保留之后的手动修改" : "只分配未选的音色，保留手选和语速";
+      if (data.voices.length) desc.textContent = assigned.size
+        ? `已分配 ${assigned.size} 个角色。撤销时保留手选。`
+        : `点 ▶ 试听，设置保存在本机。未选时用「${data.default.name}」。${assignBtn.hidden ? "" : "自动分配只补未选音色，保留手选和语速。"}`;
     };
 
-    const render = () => {
+    const render = (expanded = focusRole ?? roles[0]?.name) => {
       list.textContent = "";
       const canSpeed = speedOptions().length > 0;
-      desc.textContent = data.voices.length
-        ? `给每个角色挑一个音色${canSpeed ? "、调语速" : ""},只记在这台设备上;没挑的角色用默认音色「${data.default.name}」。点 ▶ 试听。`
-        : `管理员还没往音色库里放音色,所有角色都用默认音色「${data.default.name}」${canSpeed ? ";可以给每个角色调语速" : ""}。`;
+      syncActions();
+      if (!data.voices.length) desc.textContent = `管理员还没往音色库里放音色,所有角色都用默认音色「${data.default.name}」${canSpeed ? ";可以给每个角色调语速" : ""}。`;
       if (!data.voices.length && !canSpeed) return;
       roles.forEach((role, index) => list.append(renderRole(role, index)));
-      syncReset();
-      const open = list.querySelector(`details[data-role="${CSS.escape(focusRole ?? roles[0]?.name ?? "")}"]`);
+      const open = list.querySelector(`details[data-role="${CSS.escape(expanded ?? "")}"]`);
       if (open) {
         open.open = true;
         // 只把角色那一行滚进来:整块展开后比窗口高,滚整块会把顶上的说明顶出去
@@ -369,8 +499,39 @@ export function openVoiceDialog({ scriptId, roles, myRoles = [], focusRole = nul
       }
     };
 
+    assignBtn.addEventListener("click", () => {
+      const expanded = list.querySelector("details[open]")?.dataset.role ?? null;
+      choices = getRoleVoices(scriptId);
+      speeds = getRoleSpeeds(scriptId);
+      let shared = false;
+      if (assigned.size) {
+        // 只撤销本轮且至今未被改过的选择，包括其他标签页同时改音色的情况。
+        for (const [name, voiceId] of assigned) {
+          if (choices[name] === voiceId) delete choices[name];
+        }
+        assigned.clear();
+      } else {
+        const result = assignVoices(roles, cast, lines, data, choices, manual);
+        if (!result.changes.size) {
+          desc.textContent = "暂时没有可匹配的音色，已保留原来的选择。";
+          return;
+        }
+        assigned = result.changes;
+        shared = result.shared;
+        choices = { ...choices, ...Object.fromEntries(assigned) };
+      }
+      samples.stopSample();
+      errorEl.hidden = true;
+      saveRoleVoices(scriptId, choices);
+      onChange?.();
+      render(expanded);
+      if (shared) desc.textContent += "部分角色共用音色。";
+    });
+
     resetBtn.addEventListener("click", () => {
       samples.stopSample();
+      manual.clear();
+      assigned.clear();
       choices = {};
       speeds = {};
       saveRoleVoices(scriptId, choices);

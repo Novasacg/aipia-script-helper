@@ -1,29 +1,32 @@
 import { requestLineAudio } from "./api.js?v=43";
+import { openMp3Stream } from "./tts-stream.js?v=1";
 
 /**
  * 台词示范朗读播放器。点「演」标注行尾的 ▶ 开始,正文栏底部浮出播放条:上一句/暂停/下一句、连读、对戏、语速。
- * 音频走服务端的播放票据,交给 <audio src> 边下边播(约 1 秒出声);连读时预取下一句。
+ * 音频走服务端的播放票据,交给 <audio src> 边下边播;连读时预取接下来的台词。
  * 对戏:选了「我演」的角色后,连读到自己的台词就停下,自己读完点「继续」接着往下。
  * 每个角色用玩家在「角色音色」里挑的声音(ctx.voiceFor)和语速(ctx.speedFor),没挑的用默认声音、1 倍速。
- * 标注进行中:还没标到的句子先等(ctx.awaitsAnnotation),标到了由 annotationsChanged 接着读带指导的版本。
+ * 标注进行中，当前句照常播放，下一句短暂等待新标注后即可预取。
  */
 const RATES = [0.8, 1, 1.25, 1.5];
 /** 单句最大合成长度(和服务端一致),连读遇到超长段自动跳过 */
 const MAX_TTS_CHARS = 1000;
 /** 服务端票据 30 分钟有效;留点余量,过了就重新换 */
 const SRC_TTL_MS = 25 * 60_000;
+/** 后台还在排戏时,离开这句再回来可较早拿到导演版。预取、暂停和播放中的票据不受影响。 */
+const REFINING_TTL_MS = 30_000;
 const MAX_SOURCES = 200;
 /**
- * 连读时句与句之间停多久。服务端已把每句首尾的空白剪齐(tts-level.ts),句间停顿全由这里定,
+ * 连读时两句之间额外停多久。服务端剪齐后首尾仍会保留约 50/100ms 空白(tts-level.ts),
  * 按标注的 entry(这句怎么接上一句)取:抢话/打断紧咬着接,正常接话留个气口,过了一拍再开口多停。
  * 旧标注没有 entry 时按括号提示和段落猜:上一句被打断或以破折号收尾、这句是抢话 → 紧接;
  * 中间隔着旁白、音效、换场这类不朗读的段落 → 多停一拍。
  */
-const GAP_MS = { cut: 80, follow: 400, beat: 900 };
-/** 朗读导演开着时,一场第一次读要等它通读整场排好读法(约一分钟):生成超过这么久就在播放条上说一声 */
-const SLOW_LOADING_MS = 8000;
+const GAP_MS = { cut: 20, follow: 260, beat: 750 };
 /** 连读时提前合成几句(见 prefetchAfter) */
 const PREFETCH_AHEAD = 2;
+// 有标注在生成时，给下一句一点等说戏的时间。过了这个窗口先保连读，更远的一句仍等标注。
+const ANNOTATION_GRACE_MS = 600;
 /**
  * 语音服务忙(服务端排队超时,或 Breeze 同时合成的路数满了):隔一会儿自动再要,几次都忙才报错停下。
  * 服务端已经排过队,走到这里多半是同时听的人多,等两三秒通常就有空位。
@@ -32,11 +35,16 @@ const BUSY_RETRIES = 2;
 const BUSY_RETRY_MS = 2500;
 /** 0 采样的 WAV:首次点击时同步播一下,给共用的 <audio> "解锁"(iOS Safari 不许异步拿到地址后才首次 play) */
 const SILENT_WAV = "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=";
-const STAGE_CUE_RE = /[(（【]([^()（）【】]*)[)）】]/g;
+const STAGE_CUE_RE = /[(（【]([^()（）【】]*)[)）】]|\[([^[\]\r\n]*)\]/g;
+const SOUND_EVENT = /^\[(笑|叹气|咳嗽|清嗓子)\]$/;
 // 与服务端 splitStageCues 一致。注音直接去掉，只有舞台提示产生的汉字间隙需要合并。
 const PRONUNCIATION = /^(?:[\p{Script=Latin}\d\s'’·-]+|(?:[读念]作?)?[\p{Script=Latin}\s'’-]*第?[一二三四1-4]声调?|(?:[读念]作?\s*[\p{Script=Latin}'’-]*|(?!os)\p{Ll}+)轻声)$|^(?:读音|音译|音)[:：]/u;
 function spokenText(text) {
-  return String(text ?? "").replace(STAGE_CUE_RE, (_, cue) => PRONUNCIATION.test(cue.trim()) ? "" : "\u0000")
+  return String(text ?? "").replace(STAGE_CUE_RE, (raw, cue, bracket) => {
+    if (SOUND_EVENT.test(raw)) return raw;
+    const inner = (cue ?? bracket).trim();
+    return PRONUNCIATION.test(inner) && !/^o\.?s\.?$/iu.test(inner) ? "" : "\u0000";
+  })
     // oxlint-disable-next-line no-control-regex -- 与服务端一致，只合并汉字之间的 NUL 舞台提示占位符。
     .replace(/(?<=\p{Script=Han})\u0000+(?=\p{Script=Han})/gu, "").replaceAll("\u0000", " ").replace(/\s+/g, " ").trim();
 }
@@ -58,19 +66,18 @@ export function isSpeakable(text) {
   return /[\p{L}\p{N}]/u.test(String(text ?? "").replace(STAGE_CUE_RE, " "));
 }
 
-const cuesOf = (text) => [...String(text ?? "").matchAll(STAGE_CUE_RE)].map((m) => m[1]).join(" ");
+const cuesOf = (text) => [...String(text ?? "").matchAll(STAGE_CUE_RE)].map((m) => m[1] ?? m[2]).join(" ");
 
 /** 连读接到第 at 句之前停多久(毫秒) */
-function gapBefore(at) {
+function gapBefore(at, ticket) {
   const prev = ctx.lines[at - 1];
   const line = ctx.lines[at];
   // 朗读导演:接话方式 × 段落强度给的停顿倍数(高段句间停顿缩到七成)
-  const paced = pacing.get(lineKey(line));
-  if (paced && GAP_MS[paced.entry]) return Math.round(GAP_MS[paced.entry] * paced.gap);
+  if (Object.hasOwn(GAP_MS, ticket.entry)) return GAP_MS[ticket.entry] * (Number(ticket.gap) > 0 ? Number(ticket.gap) : 1);
   const entry = ctx.entryOf?.(line.pid);
-  if (entry && GAP_MS[entry]) return GAP_MS[entry];
+  if (Object.hasOwn(GAP_MS, entry)) return GAP_MS[entry];
   const prevSpoken = String(prev?.text ?? "").replace(STAGE_CUE_RE, "").trim();
-  if (/打断/.test(cuesOf(prev?.text)) || /[—–-]$/.test(prevSpoken) || /打断|抢/.test(cuesOf(line?.text))) return GAP_MS.cut;
+  if (/被打断/.test(cuesOf(prev?.text)) || /[—–-]$/.test(prevSpoken) || /打断|抢话|抢白|紧接/.test(cuesOf(line?.text))) return GAP_MS.cut;
   return line?.beat ? GAP_MS.beat : GAP_MS.follow;
 }
 
@@ -100,35 +107,61 @@ let chainPlayback = false;
 let autoLine = false; // 暂停后恢复取票或重试时沿用原来的单句/自动连读语义
 // 播放条里手动关过连读，本次会话点对手的 ▶ 也只试听一句。
 let manualChainOff = false;
-/** 换到的播放地址:`剧本:段落:声音:语速:指导` → { promise, at } */
+/** 按文字、声音、语速和指导缓存票据。接话方式随票据一起用,避免换音色、重标后套用旧的停顿。 */
 const sources = new Map();
-/** 朗读导演给的接话方式和段落停顿倍数:`剧本:段落` → { entry, gap };有它就不按标注猜句间停顿 */
-const pacing = new Map();
-/** 最近一次换地址时服务端用的是不是朗读导演(回了 entry);一开始按开着算,线上默认开 */
-let directed = true;
-/** 这次进入「生成中」的时刻 */
-let loadingSince = 0;
+/** 每张即时合成的票据只有首次播放值得手动缓冲;预取、缓存、重试和重播交给原生播放器。 */
+const freshStreams = new WeakSet();
 let audio = null;
-// 取票和等标注期间，audio.src 可能仍属于上一句。只有本句已赋值才能原位续播。
+let stream = null;
+// 取票期间，audio.src 可能仍属于上一句。只有本句已赋值才能原位续播。
 let hasLineSource = false;
 let unlocked = false;
 let bar = null;
 /** 当前剧本:{ scriptId, title, lines: [{pid, role, text}], lineEl(pid), myRoles(), annotationOf(pid), awaitsAnnotation(pid), voiceFor(role), speedFor(role), openVoices(role), onError } */
 let ctx = null;
 let index = -1;
-/** idle | waiting(等这句标注) | loading | playing | paused | cue(轮到我) | ended */
+/** idle | loading | playing | paused | cue(轮到我) | ended */
 let phase = "idle";
-/** 等标注的那句:{ token, at, auto, gap, since } */
-let waiting = null;
 /** 切句令牌:异步取地址/play() 回来时已经换句了就作罢 */
 let run = 0;
 /** 本句已因播放出错重新换过一次地址 */
 let retried = false;
 let litLine = null;
 let mediaBound = false;
-/** 进行中的网络取票请求:按缓存键跟踪,切句或停止时中止不再需要的合成,避免白耗并发路数与额度 */
-const inFlightControllers = new Map();
+/** 当前句和已预取的后两句。窗口内沿用已经发起的合成,中途标注刷新不多扣一次;换声音/语速仍即时生效。 */
+const queued = new Map();
 let activeSourceKey = null;
+
+function closeStream() {
+  if (!stream) return;
+  stream.close();
+  stream = null;
+  hasLineSource = false;
+  audio.removeAttribute("src");
+  audio.load();
+}
+
+/** MSE 不可用时先用本张票据原生播放，不额外触发合成。原生仍失败才按过期票据处理。 */
+function fallbackStream() {
+  if (!stream) return;
+  const token = ++run;
+  const { src } = stream;
+  closeStream();
+  audio.src = src;
+  hasLineSource = true;
+  if (isPlaybackActive()) void playCurrentAudio(token);
+}
+
+// WebKit 可能先拒绝 play()，Chromium 可能先派发 error。统一处理，换源时 run 和
+// hasLineSource 会同步更新，随后到达的旧事件不会再换一张票。
+function recoverPlayback() {
+  if (!hasLineSource) return;
+  if (stream) return fallbackStream();
+  if (!isPlaybackActive()) return;
+  if (retried) return fail(new Error("音频播放失败"));
+  retried = true;
+  void playAt(index, { auto: autoLine, refresh: true, keepRetry: true });
+}
 
 function sharedAudio() {
   if (audio) return audio;
@@ -137,18 +170,11 @@ function sharedAudio() {
   audio.addEventListener("ended", () => {
     if (!ctx || !hasLineSource || !audio.ended || !["playing", "loading", "paused"].includes(phase)) return;
     run++;
-    if (chainPlayback && index + 1 < ctx.lines.length) void playAt(index + 1, { auto: true, gap: gapBefore(index + 1) });
+    if (chainPlayback && index + 1 < ctx.lines.length) void playAt(index + 1, { auto: true, join: true });
     else setPhase("ended");
   });
   audio.addEventListener("error", () => {
-    if (!hasLineSource || !audio.error || (phase !== "loading" && phase !== "playing")) return;
-    // 多半是票据过期(服务重启):换一次地址重放;再不行就报错
-    if (!retried) {
-      retried = true;
-      void playAt(index, { auto: autoLine, refresh: true, keepRetry: true });
-      return;
-    }
-    fail(new Error("音频播放失败"));
+    if (audio.error) recoverPlayback();
   });
   audio.addEventListener("pause", () => {
     // 切句排队的 pause 可能在新句 play() 后才到，只认当前音源确实暂停的事件。
@@ -176,7 +202,7 @@ function unlock() {
 function guidanceKey(pid) {
   const item = ctx.annotationOf?.(pid);
   if (!item) return "-";
-  const text = [item.voice, item.phrasing, item.performance, item.scene, item.distance].map((v) => v ?? "").join("\u0001");
+  const text = [item.voice, item.phrasing, item.performance, item.scene, item.distance, item.entry].map((v) => v ?? "").join("\u0001");
   return digest(text);
 }
 
@@ -186,62 +212,54 @@ function digest(text) {
   return (hash >>> 0).toString(36);
 }
 
-function lineKey(line) {
-  return `${ctx.scriptId}:${line.pid}:${digest(line.text)}:${line.role}`;
-}
-
 function sourceKey(line) {
   const voiceId = ctx.voiceFor?.(line.role) ?? "";
   const speed = ctx.speedFor?.(line.role) ?? 1;
-  return { voiceId, speed, key: `${lineKey(line)}:${voiceId}:${speed}:${guidanceKey(line.pid)}` };
+  return { voiceId, speed, key: `${ctx.scriptId}:${line.pid}:${digest(line.text)}:${line.role}:${voiceId}:${speed}` };
 }
 
-function abortInFlight(keepKeys = null) {
-  for (const [key, controller] of inFlightControllers) {
+function trimQueue(keepKeys = null) {
+  for (const [key, entry] of queued) {
     if (keepKeys?.has(key)) continue;
-    inFlightControllers.delete(key);
-    sources.delete(key);
-    controller.abort();
+    queued.delete(key);
+    entry.controller?.abort();
   }
 }
 
 function source(line, { refresh = false, prefetch = false } = {}) {
   const { voiceId, speed, key } = sourceKey(line);
-  const hit = sources.get(key);
-  if (hit && !refresh && Date.now() - hit.at < SRC_TTL_MS) return hit.promise;
-  if (refresh) {
-    const existing = inFlightControllers.get(key);
-    if (existing) {
-      inFlightControllers.delete(key);
-      existing.abort();
-    }
+  const current = queued.get(key);
+  // 预取失败只在真正轮到这句时再试,避免每条新标注都触发一轮重试。
+  if (current && !refresh && (!current.failed || prefetch) && Date.now() - current.at < SRC_TTL_MS) return current.promise;
+  current?.controller?.abort();
+  const cacheKey = `${key}:${guidanceKey(line.pid)}`;
+  const hit = sources.get(cacheKey);
+  if (hit && !refresh && Date.now() < hit.cacheUntil) {
+    queued.set(key, hit);
+    return hit.promise;
   }
   const controller = new AbortController();
-  inFlightControllers.set(key, controller);
-  const paceKey = lineKey(line);
   const entry = {
+    controller,
+    at: Date.now(),
     promise: requestLineAudio(ctx.scriptId, line.pid, {
       voiceId,
       speed,
       prefetch,
       signal: controller.signal,
-    }).then((r) => {
+    }).then((ticket) => {
       controller.signal.throwIfAborted();
-      directed = typeof r.entry === "string";
-      if (directed) pacing.set(paceKey, { entry: r.entry, gap: Number(r.gap) > 0 ? Number(r.gap) : 1 });
-      while (pacing.size > MAX_SOURCES) pacing.delete(pacing.keys().next().value);
-      return r.src;
-    }).finally(() => {
-      if (inFlightControllers.get(key) === controller) inFlightControllers.delete(key);
+      entry.controller = null;
+      entry.cacheUntil = entry.at + (ticket.refining ? REFINING_TTL_MS : SRC_TTL_MS);
+      if (!prefetch && ticket.streaming === true && !ticket.cached) freshStreams.add(ticket);
+      sources.set(cacheKey, entry);
+      while (sources.size > MAX_SOURCES) sources.delete(sources.keys().next().value);
+      return ticket;
     }),
-    at: Date.now(),
   };
-  sources.delete(key);
-  sources.set(key, entry);
-  entry.promise.catch(() => {
-    if (sources.get(key) === entry) sources.delete(key);
-  });
-  while (sources.size > MAX_SOURCES) sources.delete(sources.keys().next().value);
+  sources.delete(cacheKey);
+  queued.set(key, entry);
+  entry.promise.catch(() => { entry.failed = true; });
   return entry.promise;
 }
 
@@ -257,11 +275,11 @@ function upcoming(from) {
 }
 
 /**
- * 连读时预取接下来两句(对戏时跳过我的台词)。服务端每句合成两遍、挑稳的那遍存缓存,
+ * 连读时预取接下来两句(对戏时跳过我的台词)。服务端可在有空位时生成候选，
  * 提前两句开始合成,轮到播的时候多半已经挑好;只提前一句往往还在合成,播的就是没挑过的第一遍。
- * 标注进行中还没标到的不预取,标到了 annotationsChanged 会再预取一次,那时带指导。
+ * 优先预取有标注的台词。标注延迟时只允许紧接着要播的那一句先合成。
  */
-function prefetchAfter(at) {
+function prefetchAfter(at, { trimOnly = false, due = false } = {}) {
   if (!ctx || !chainPlayback) return;
   const keep = new Set(activeSourceKey ? [activeSourceKey] : []);
   const targets = [];
@@ -269,30 +287,35 @@ function prefetchAfter(at) {
     next = upcoming(next);
     if (next < 0) break;
     const line = ctx.lines[next];
-    if (tooLong(line) || ctx.awaitsAnnotation?.(line.pid)) continue;
-    keep.add(sourceKey(line).key);
+    const { key } = sourceKey(line);
+    if (tooLong(line) || (!(due && i === 0) && !queued.has(key) && ctx.awaitsAnnotation?.(line.pid))) continue;
+    keep.add(key);
     targets.push(line);
   }
-  abortInFlight(keep);
+  trimQueue(keep);
+  // 改音色、语速或角色只取消过时的预取。选声音期间标注也可能陆续到达，
+  // 不为每次临时选择合成一遍；下一句真正开播时按最终选择取票。
+  if (trimOnly || document.querySelector("dialog.voice-dialog[open]")) return;
   for (const line of targets) {
     source(line, { prefetch: true }).catch(() => {}); // 失败等真播到这句时再报
   }
 }
 
-/** gap:连读换句时先停这么多毫秒(和取地址同时进行);busy:这句已因语音服务忙重试过几次 */
-async function playAt(at, { auto = false, gap = 0, refresh = false, keepRetry = false, busy = 0 } = {}) {
+/** join:上一句自然结束后连读,按本句的接话方式留气口;busy:已因语音服务忙重试过几次 */
+async function playAt(at, { auto = false, join = false, refresh = false, keepRetry = false, busy = 0 } = {}) {
   if (!ctx || at < 0 || at >= ctx.lines.length) return;
+  const started = performance.now();
   const token = ++run;
+  closeStream();
   hasLineSource = false;
-  waiting = null;
   if (!keepRetry) retried = false;
   index = at;
   autoLine = auto;
   const line = ctx.lines[at];
-  const nextKey = sourceKey(line).key;
-  activeSourceKey = nextKey;
+  const cue = auto && rehearsing() && isMine(line);
+  activeSourceKey = cue ? null : sourceKey(line).key;
   // 切到新句时取消不再需要的在途合成;若正好命中已在预取的本句或即将预取的窗口则保留复用
-  const keep = new Set([nextKey]);
+  const keep = new Set([activeSourceKey]);
   if (chainPlayback) {
     for (let i = 0, next = at; i < PREFETCH_AHEAD; i++) {
       next = upcoming(next);
@@ -300,29 +323,22 @@ async function playAt(at, { auto = false, gap = 0, refresh = false, keepRetry = 
       keep.add(sourceKey(ctx.lines[next]).key);
     }
   }
-  abortInFlight(keep);
+  trimQueue(keep);
   const el = sharedAudio();
   if (!el.paused) el.pause();
+  // 在高亮、滚动等同步布局工作之前就发请求。当前句即使还没标到也可以用已有指导开口。
+  const request = cue || tooLong(line) ? null : source(line, { refresh });
   showLine(line);
-  if (auto && rehearsing() && isMine(line)) {
+  if (cue) {
     setPhase("cue");
     prefetchAfter(at);
     return;
   }
-  if (tooLong(line)) return handleLongLine(line, at, auto);
-  // 标注进行中、这句还没标到:先等着,不合成没指导的版本;标到了(或标注结束)由 annotationsChanged 接着读
-  if (ctx.awaitsAnnotation?.(line.pid)) {
-    waiting = { token, at, auto, gap, since: Date.now() };
-    setPhase("waiting");
-    return;
-  }
+  if (!request) return handleLongLine(line, at, auto);
   setPhase("loading");
-  let src;
+  let ticket;
   try {
-    [src] = await Promise.all([
-      source(line, { refresh }),
-      gap ? new Promise((resolve) => setTimeout(resolve, gap)) : null,
-    ]);
+    ticket = await request;
   } catch (error) {
     if (token !== run) return;
     if (error?.code === "tts_text_too_long") return handleLongLine(line, at, auto);
@@ -337,10 +353,19 @@ async function playAt(at, { auto = false, gap = 0, refresh = false, keepRetry = 
     return;
   }
   if (token !== run) return;
-  el.src = src;
+  // 一拿到地址就让浏览器缓冲。即使预取晚到,也按这张票的停顿减掉取票已用时间。
+  if (freshStreams.delete(ticket) && !retried) stream = openMp3Stream(el, ticket.src, fallbackStream);
+  if (!stream) el.src = ticket.src;
   el.defaultPlaybackRate = prefs.rate;
   el.playbackRate = prefs.rate;
   hasLineSource = true;
+  if (join) {
+    const remaining = gapBefore(at, ticket) / prefs.rate - (performance.now() - started);
+    if (remaining > 0) {
+      await new Promise((resolve) => setTimeout(resolve, remaining));
+      if (token !== run) return;
+    }
+  }
   await playCurrentAudio(token);
 }
 
@@ -350,16 +375,21 @@ function handleLongLine(line, at, auto) {
   if (at + 1 >= ctx.lines.length) return setPhase("ended");
   const token = run;
   queueMicrotask(() => {
-    if (token === run) void playAt(at + 1, { auto: true, gap: GAP_MS.follow });
+    if (token === run) void playAt(at + 1, { auto: true, join: true });
   });
 }
 
 async function playCurrentAudio(token) {
   setPhase("loading");
+  if (stream) {
+    await stream.ready;
+    if (token !== run) return;
+  }
   try {
     await audio.play();
   } catch (error) {
     if (token !== run) return;
+    if (error?.name === "NotSupportedError") return recoverPlayback();
     if (error?.name === "NotAllowedError") {
       unlocked = false;
       hasLineSource = false;
@@ -372,6 +402,14 @@ async function playCurrentAudio(token) {
   unlocked = true;
   setPhase("playing");
   prefetchAfter(index);
+  const next = chainPlayback ? upcoming(index) : -1;
+  if (next >= 0 && ctx.awaitsAnnotation?.(ctx.lines[next].pid)) {
+    const nextKey = sourceKey(ctx.lines[next]).key;
+    setTimeout(() => {
+      if (token !== run || phase !== "playing" || !chainPlayback || upcoming(index) !== next) return;
+      if (sourceKey(ctx.lines[next]).key === nextKey) prefetchAfter(index, { due: true });
+    }, ANNOTATION_GRACE_MS);
+  }
 }
 
 function fail(error) {
@@ -413,13 +451,14 @@ function ensureBar() {
       manualChainOff = !chainPlayback;
       if (chainPlayback && phase === "playing") prefetchAfter(index);
       if (!chainPlayback) {
-        abortInFlight(activeSourceKey ? new Set([activeSourceKey]) : null);
+        trimQueue(activeSourceKey ? new Set([activeSourceKey]) : null);
         if (phase === "cue") setPhase("ended");
       }
     } else if (act === "rehearse") {
       prefs.rehearse = !prefs.rehearse;
       savePrefs();
       if (!prefs.rehearse && phase === "cue") setPhase("ended");
+      if (phase === "playing") prefetchAfter(index);
     } else if (act === "rate") {
       prefs.rate = RATES[(RATES.indexOf(prefs.rate) + 1) % RATES.length];
       savePrefs();
@@ -445,7 +484,7 @@ function ensureBar() {
 }
 
 function isPlaybackActive() {
-  return phase === "playing" || phase === "loading" || phase === "waiting";
+  return phase === "playing" || phase === "loading";
 }
 
 function resumePlayback() {
@@ -477,12 +516,10 @@ function renderBar() {
   bar.querySelector(".tts-role").textContent = line?.role ?? "";
   bar.querySelector(".tts-text").textContent = spokenText(line?.text);
   const state = bar.querySelector(".tts-state");
-  const slow = phase === "loading" && !hasLineSource && directed && Date.now() - loadingSince >= SLOW_LOADING_MS;
-  const nextState = phase === "loading" && hasLineSource ? "缓冲中…" : slow ? "先排这场读法…" : phase === "loading" ? "生成中…" : phase === "waiting" ? "等这句标注…" : phase === "cue" ? "轮到你了" : phase === "paused" ? "已暂停" : "";
+  const nextState = phase === "loading" ? (hasLineSource ? "缓冲中…" : "生成中…") : phase === "cue" ? "轮到你了" : phase === "paused" ? "已暂停" : "";
   if (state.textContent !== nextState) state.textContent = nextState;
-  state.title = slow ? "这一场第一次读,要先通读整场排好读法,约一分钟" : "";
   bar.classList.toggle("cue", phase === "cue");
-  bar.classList.toggle("loading", phase === "loading" || phase === "waiting");
+  bar.classList.toggle("loading", phase === "loading");
 
   const main = bar.querySelector(".tts-main");
   const label = isPlaybackActive() ? "暂停" : phase === "cue" ? "继续" : phase === "paused" ? "继续播放" : "播放这句";
@@ -508,11 +545,9 @@ function renderBar() {
 }
 
 function setPhase(next) {
-  if (next === "loading" && phase !== "loading") {
-    const since = loadingSince = Date.now();
-    setTimeout(() => {
-      if (phase === "loading" && loadingSince === since) renderBar();
-    }, SLOW_LOADING_MS);
+  if (next === "ended") {
+    closeStream();
+    trimQueue();
   }
   phase = next;
   syncLineButton();
@@ -556,7 +591,7 @@ function resetButton(el) {
 
 function syncLineButton() {
   const button = lineButton(litLine);
-  if (button) setButtonState(button, phase === "playing" ? "playing" : phase === "loading" || phase === "waiting" ? "loading" : phase === "paused" ? "paused" : "idle");
+  if (button) setButtonState(button, phase === "playing" ? "playing" : phase === "loading" ? "loading" : phase === "paused" ? "paused" : "idle");
 }
 
 function setButtonState(button, state) {
@@ -665,11 +700,11 @@ export function handleTtsKey(event) {
 export function stopLineAudio() {
   manualChainOff = false;
   run++;
-  waiting = null;
   hasLineSource = false;
   activeSourceKey = null;
-  abortInFlight();
-  if (audio) {
+  trimQueue();
+  if (stream) closeStream();
+  else if (audio) {
     audio.pause();
     audio.removeAttribute("src");
     audio.load();
@@ -690,9 +725,8 @@ export function stopLineAudio() {
 export function pauseLineAudio() {
   if (!isPlaybackActive()) return;
   run++;
-  waiting = null;
   if (!hasLineSource) {
-    abortInFlight(activeSourceKey ? new Set([activeSourceKey]) : null);
+    trimQueue(activeSourceKey ? new Set([activeSourceKey]) : null);
   }
   audio?.pause();
   setPhase("paused");
@@ -704,24 +738,12 @@ export function refreshLinePlayer() {
     setPhase("ended");
     return;
   }
+  if (phase === "playing" || phase === "cue") prefetchAfter(index, { trimOnly: true });
   syncLineButton();
   renderBar();
 }
 
-/**
- * 标注有变化(逐条上屏、标注结束/暂停/失败):等着的那句标到了就接着读,标注停了也不再等、照常读;
- * 正在读时把刚标到的后面几句预取上(之前没标到的没预取)。
- */
+/** 标注有变化时补预取刚标到的后面几句,不影响已经开播或在途的请求。 */
 export function annotationsChanged({ offline = false } = {}) {
-  if (!ctx) return;
-  if (offline) {
-    if (phase === "waiting") pauseLineAudio();
-    return;
-  }
-  if (phase === "waiting") {
-    if (waiting?.token !== run || ctx.awaitsAnnotation?.(ctx.lines[waiting.at].pid)) return;
-    const { at, auto, gap, since } = waiting;
-    waiting = null;
-    void playAt(at, { auto, gap: Math.max(0, gap - (Date.now() - since)) });
-  } else if (phase === "playing" || phase === "cue") prefetchAfter(index);
+  if (ctx && !offline && (phase === "playing" || phase === "cue")) prefetchAfter(index);
 }

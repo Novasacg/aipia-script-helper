@@ -20,6 +20,7 @@ import {
   ttsCacheKey,
   type TtsRequest,
 } from "./tts.ts";
+import { exchangeAt, openingEntry, performanceText } from "./tts-performance.ts";
 import type { TtsGate } from "./tts-gate.ts";
 import { speechRate, type SpeechFeatures } from "./tts-select.ts";
 import { resolveLineVoice, VOICE_ID_RE } from "./voice-library.ts";
@@ -254,7 +255,7 @@ export function studioStructure(doc: ScriptDoc): { scenes: StudioScene[]; lines:
       scene = { id: p.id, title: breakTitle, lines: [] };
       breakTitle = "";
     }
-    const speakable = p.type === "dialogue" && !p.voiceEffect && Boolean(p.role) && Boolean(splitStageCues(p.text).spoken);
+    const speakable = p.type === "dialogue" && !p.voiceEffect && Boolean(p.role) && Boolean(splitStageCues(performanceText(p)).spoken);
     if (!speakable) {
       if (p.type !== "cast") between = true;
       continue;
@@ -771,7 +772,8 @@ export async function resolveLine(
 async function resolveOne(ctx: StudioContext, sl: SpeakableLine, line: StudioLine | null, direction: LineDirection | null): Promise<EffectiveLine | LineProblem> {
   const o = line?.overrides ?? {};
   const params = layeredParams(ctx.project, sl.sceneId, sl.pid, o, ctx.indexes);
-  const text = o.text ?? sl.text;
+  const p = ctx.doc.paragraphs[sl.index];
+  const text = o.text ?? (p?.id === sl.pid ? performanceText(p) : sl.text);
   let request: TtsRequest | null = null;
   let pace = 1;
   let gap = 1;
@@ -817,8 +819,8 @@ async function resolveOne(ctx: StudioContext, sl: SpeakableLine, line: StudioLin
     const annotation = item || o.voice !== undefined || o.phrasing !== undefined
       ? { performance: item?.performance ?? "", distance: item?.distance, scene: item?.scene, voice: o.voice ?? item?.voice, phrasing: o.phrasing ?? item?.phrasing }
       : null;
-    request = buildTtsRequest(text, annotation);
-    entry = item?.entry ?? null;
+    request = buildTtsRequest(text, annotation, p?.id === sl.pid ? exchangeAt(p, ctx.doc.paragraphs[sl.index - 1]) : undefined);
+    entry = openingEntry(text) ?? item?.entry ?? null;
     voice = annotation?.voice ?? "";
     phrasing = annotation?.phrasing ?? "";
     // 按标注读的底稿不带段落强度;风格节点或这句设了强度才按 ENERGY 表调
@@ -843,7 +845,7 @@ async function resolveOne(ctx: StudioContext, sl: SpeakableLine, line: StudioLin
   return {
     pid: sl.pid,
     request: full,
-    subtitleText: text,
+    subtitleText: o.text ?? sl.text,
     config,
     voiceId,
     key: await ttsCacheKey(ctx.doc.id, config, full),

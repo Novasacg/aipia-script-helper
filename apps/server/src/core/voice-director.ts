@@ -1,3 +1,4 @@
+import { JSONParser } from "@streamparser/json";
 import type { AppConfig } from "../config.ts";
 import type { ScriptDoc } from "../types.ts";
 import { getJson, putJson, type KVStore } from "../storage/types.ts";
@@ -20,68 +21,46 @@ import type { LlmClient, LlmUsage } from "./llm-types.ts";
 import { buildScriptContext, INJECTION_GUARD } from "./prompt.ts";
 import { isCurrentScriptGeneration, scriptSnapshotEpoch, ScriptUnavailableError, withCurrentScriptGeneration, type ScriptGenerationToken } from "./script-lifecycle.ts";
 import { buildTtsRequest, lineSpeed, splitStageCues, TTS_SPEEDS, type TtsRequest } from "./tts.ts";
+import { asksForCrying, cueDistance, openingEntry, isCryingCue, performanceText } from "./tts-performance.ts";
 
 /**
  * 朗读导演(后台「示范朗读」里的开关,默认开):示范朗读不再用标注里的 voice,改由一次按场的请求专门给语音模型说戏。
- * 标注的 voice 逐组生成,各组看不到前后,同一角色相邻句情绪一平一冲;导演先通读整场,把一场分 2–4 段,
- * 每段两个人共用一档强度(low/mid/high),各给一句底色,再逐句写意图和情绪边界。
+ * 标注的 voice 逐组生成,各组看不到前后,同一角色相邻句情绪一平一冲;导演先通读整场,把一场分 1–4 段,
+ * 每段各角色共用一档强度(low/mid/high),各给一句底色,再逐句写意图和情绪边界。
  *
  * 2026-10-28《棋握榆梅》#213–#279 三版试听定下的写法(v1 只写声音 → 情绪读错;v2 逐句推高压低 → 用力过猛、泄气句又慢又拖):
  * - 强度按段给,段里不逐句推;段落强度由代码换成语速、响度和句间停顿(ENERGY),不写进说戏;
  * - 说戏只写意图 + 情绪边界 + 至多一个处理,不写泄气状态词(懵/愣/发空/塌…,会被念得又慢又拖),加劲词只许高段用;
  * - 哭只在原文提示处,低中段只写嗓子发紧;高段的哭用 guidance 3,底色里的哭留给这一句;
  * - 说戏点名「从“某某”起」的转折处断成句号(语音模型一转情绪就冲过逗号)。
- * 改提示词或映射升 DIRECTOR_VERSION(进缓存键)。
+ * v2 保留已试听过的强度与停连规则。按角色区分收放，不把每场都导成冲突。
+ * 按 beats、lines 顺序解析，完整的一句可先给阅读器，下游不必等整场。
  */
-export const DIRECTOR_VERSION = 1;
+export const DIRECTOR_VERSION = 2;
+// 说戏结构兼容 v1。沿用同一缓存分组，旧本及制作台已排的行无需重新付费。
+const DIRECTOR_CACHE_FAMILY = 1;
 
-export const DIRECTOR_SYSTEM = `你是pia戏示范朗读的导演,要给语音模型逐句说戏。语音模型一句一句单独合成:看不到剧本,听不到上一句,只拿到这句台词和你的说戏。它分辨情绪靠的是"这句想干什么、带着什么情绪、情绪到什么为止";场景、站位、动作、剧情经过它演不出来。它还有两个毛病:说戏里写了什么状态就演到最满;写到泄气、发愣、说不出话的状态,就把这句念得又慢又拖。
+export const DIRECTOR_SYSTEM = `你是给 pia 戏演员说戏的导演。先通读完整剧本，再排指定的台词。语音模型一次只听到「这个角色的底色 + 这一句的说戏」，看不到剧本，也听不到搭档。让人听出角色在跟谁说、想让对方有什么反应。按以下顺序输出。
 
-你会拿到完整剧本和这一场要排的台词。先通读整场,再按下面的顺序写。
+一、arc 用一句话写清本场关系的变化，转折用行号定位，最多 50 字。独白可以是说服自己的过程。日常闲聊可以没有转折，不安排虚构的高潮。
 
-一、arc(不超过 150 字):这场两人之间在发生什么;分几段、在哪几句转;全场唯一的顶点在哪一句。
+二、beats 只在态度或话题真正转向时分段，1–4 段。from 用这一段第一句指定台词的行号。energy 管整段的节奏和音量。low 是家常、试探、情绪藏得住，mid 是玩笑、恳求、摊开说、冷冷回绝，high 只留给当面激烈冲突或情感顶点。相邻段通常只差一档。叹号、问号都不等于喊叫。
+tones 给这段实际开口的每个角色各写一个 14 字内的底色，写情绪和分寸。即使同在 high 段，一人可以“气得发颤，逼他认账”，另一人可以“冷淡，故意不接招”。同一角色隔几句再开口，要接住他自己上次的情绪和对方刚给的反应。独白、多人戏逐人判断。角色只知道当时已经发生的事。底色里不写哭、泪、哽咽和单句动作。
 
-二、beats(分段):一场分 2–4 段(不到 8 句的短场可以只有 1 段),新的一段只从真正的转折开始(一方的态度变了:从客气变成摊牌、从质问变成崩溃)。情绪强度按段给,段里每一句都在这一档,不逐句推高、压低。每段写:
-  from:这段第一句台词的行号;
-  energy:这段两个人共用的强度 low / mid / high。low 情绪收在里面:客气、应付、公事公办、压着的难过,听上去平常;mid 情绪露出来一点,但不争不吵:摊开心里话、试探、恳求、冷冷回绝;high 当面冲突:质问、揭穿、喝止、崩溃。两个人在同一档,对话是两人一起把气氛推上去或压下来。没有当面冲突的场,整场留在 low 和 mid,不给 high;相邻两段至多差一档,只有真正翻脸的一下(推翻棋盘、当面揭穿)才能从 low 直接到 high。
-  tones:这段里每个开口角色的底色,一个短语(不超过 14 字),写情绪和它的边界,强度要和这一段相符:low 写"客气,心里难过但不露""公事公办,平平的";mid 写"摊开心里话,难过但撑着""冷,但不凶";high 写"恨,当面逼问""冷硬地顶回去"。底色会自动放在这段里该角色每一句说戏的前面,所以要能管住整段,不写只属于某一句的东西。底色里不写哭、泪、哽咽。
+三、lines 每句一项，按指定顺序逐句给出。无论返回次序如何，情绪、意图和接话始终依据剧本原顺序。
+voice 是此句的意图，加至多一个听得见的处理，不复述底色。照顾括号提示在句首、句中或句尾的位置。先辨反话、掩饰、欲言又止，再找一个能传出潜台词的声音细节。原文没有的叹气、笑声、哭声不要添。明确的叹气、笑声、咳嗽会自动放回原位，voice 只写说话的口气，不要让模型再笑一声。问话分清真要答案、反问、质疑和确认，收尾各不相同。短应答只写意图，12 字以内。普通台词不超过 30 字。
+同一句“行啊”，答应朋友邀约可以写“带笑应下，尾音轻扬”，识破谎言可以写“假意应下，尾音收冷”。“我没事，你先走吧。”可以是「装得轻松宽他的心，重音落在“先”上」。同一场里避免每句都重读、句句上挑。重音、转折只引用本句原词，用中文双引号。
+四十字以上的长台词整段一次合成。用 150 字以内写开口意图和整段走向，至多两处转折，写成「从“可是”起冷下来」，“可是”须在本句标点后。high 段长台词如有顶点只能有一个。往外放可写“一句比一句高、一句比一句重，到‘……’最高”，往里收可写“一句比一句冷、一句比一句硬，到‘……’最重，音量压着”。low 和 mid 不写最重、砸、狠、顶回去或往外放。
+语音模型容易把状态演过头。失神、泄气只写意图，如“像在问自己”，不写懵、愣、发空、塌、气接不上、没力气、发虚、发软。不写失控、歇斯底里、压不住、爆发、厉声。底色和 voice 都不写剧情、场景、表情、动作经过、台词复述、比刚才、比上一句、字段标签。快慢由 energy 管，停连另标。避免慢慢、急促、一口气、一字一顿、拖长、停顿等节奏指令。
 
-三、lines(逐句):
-voice:这一句自己的说戏,接在底色后面,不重复底色。只写:
-  1. 意图——这句想对对方干什么:应付、搪塞、试探、岔开话题、交代公事、安抚、求他、追问、逼问、刺他、挑衅、喝止、赶他走、认下、反问自己……平常的应答也有意图,"很好。"写"敷衍地应一句,不想多谈"。
-  2. 情绪和它的边界,强度不超过本段:"难过,但不哭""冷,但不凶""恨,但不喊"。
-  3. 至多一个听得见的处理:一个重音(重音落在“骗”上),或开口先一声冷笑/苦笑/叹气。
-  情绪往下掉的句子(说不下去、自问、发愣),只写意图——"追问一句""像在问自己""把这两个字重复一遍"——音量由代码压低一点,节奏照常往下接。不写这些状态词:懵、愣、发空、空了、声音落着、落下来、塌、泄气、咽、压实、每个字、字字、气接不上、没了力气、有气无力、发虚、发软。
-  加劲的说法只许 high 段用:一句比一句重、一句比一句高、一句比一句狠、最重、往外放、砸、顶回去、堵死、不留余地、狠。low 和 mid 段一个都不写。
-  两三个字的短台词(很好。未曾。说吧。我知道了。)voice 不超过 12 字,只写意图,例如"应一句,不多说。""简短地回绝。",不写状态、不写重音。
-  同一角色相邻几句不要用一模一样的说法。
-  不写:场景、站位、动作、表情、剧情经过和来由("想起……""因为……""听到……之后""掀了棋盘后");不转述台词;不写"比刚才""比上一句"。
-  不写快慢和停顿:快、慢、急、缓、赶、促、一字一顿、一字一字、慢慢、缓缓、一口气、拖长、脱口、停顿、顿住都不出现——快慢由段落强度管,停连由 phrasing 管。底色里也一样。
-  不写到顶的词:压不住、爆发、失控、歇斯底里、嘶吼、猛然、厉声、怒极。不写"边界是……""意图:"这类说明字眼。
-  字数:四十字以内的台词不超过 30 字。四十字以上的长台词整段一次合成,写整段走向,不超过 150 字:先写开口的意图和情绪,再用台词原词当路标标出至多两处转折,转折一律写成"从“某某”起……",某某是台词里紧跟在标点后面的那几个字(句子从那里起头),代码会在那里断开。high 段的长台词点名全段唯一的顶点——往外放的写"一句比一句高、一句比一句重,到“……”最高";往里收的写"一句比一句冷、一句比一句硬,到“……”最重,音量压着"。low 和 mid 段的长台词不写顶点,只写转折,情绪始终收在里面。
-
-cry:none / tears / sob。只有原文括号里写了哭、泣、哽咽、落泪、带泪,或台词明摆着哭出来(大哭、哭喊)的句子才给 tears 或 sob,其余一律 none,也不在 voice 里写任何哭泪字眼。low 和 mid 段至多给 tears,voice 只写"嗓子发紧",不写眼泪、哭音。high 段给了 tears 的,在开始哭的位置用原词当路标写"忍着眼泪,嗓子发紧,话里带着哭音"。sob 是哭出声,不写"忍着眼泪":原文的哭在句首(括号提示在开头)的,从开口就哭,写"一开口就哭着喊……,话里带着哭音",不用"从“…”起";哭在句中的,才在那里用原词当路标。再写"说着说着抽噎起来,一直哭着往上推"。哭着往外放的长台词,顶点前一定写"一句比一句高、一句比一句重,到“……”最高"——只写"高"不写"重",后半段会越哭越轻。
-
-distance(按站位定,不按身份定):inner 心里话、自言自语;whisper 耳语;close 贴近、压低;normal 正常对话;far 隔远喊、冲着走远的人。
-
-phrasing(停连):把这句台词要念出来的字原样抄一遍(括号里的提示不抄),一个字都不改、不增、不删,只标哪里停、哪里断、哪里连。语音模型逢标点就停,没有标点就一口气念下去:
-  "/" 停:换口气、稍顿。只加在原文没有标点、但意思上该顿开的地方(长句里意群的分界、要强调的词之前);
-  "//" 断:明显断开——话被噎住、欲言又止、重话出口前的沉默。一句至多一处,多数句子没有;
-  连:原文的逗号、顿号、分号、冒号处若该一口气连下去(话赶话、短促的口头语和称呼),把那个标点删掉;
-  句号、问号、叹号、省略号、破折号照抄,不删也不改。
-  短句多半原样照抄;二十字以上的长句通常有一两处该处理:十来个字连着没有标点的一长串,在意群分界处补一个"/"。一句里补"/"一般不超过两处,删逗号至多一两处。
-
-entry(接话):这句和前一句有声台词怎么接:cut 抢话、打断、紧咬着上一句;follow 正常接话;beat 过了一拍再开口——中间写了动作或时间流逝、换场、听完一句重话愣住。多数是 follow。
-
-格式示例(只示范写法,不可套用剧情):
-low 段底色"公事公办,平平的" + "很好。" → voice:"敷衍地应一句。"
-mid 段底色"摊开心里话,难过但撑着" + "(拉住他的袖子)你别走，回来。" → voice:"求他留下,难过但不哭,重音落在“回来”上。"
-high 段底色"恨,当面逼问" + "(冷笑)你以为我还会信你？" → voice:"开口先一声冷笑,刺他,冷,但不凶。" entry:cut
-high 段底色"恨,当面逼问" + "你什么意思？" → voice:"追问一句,不让他躲。"(反例:"懵住,气接不上,声音落下来"——会被念得又慢又拖)
+cry 默认 none。只在作者明确提示说话人此处有哭、泣、落泪或哽咽时才标。别人的眼泪、劝人别哭、强忍没哭、哭笑不得都不算。low 和 mid 至多 tears，voice 只写“嗓子发紧”。high 的 tears 写“忍着眼泪，嗓子发紧，话里带着哭音”。sob 是已哭出声，开头就哭可写“一开口就哭着喊，话里带着哭音，说着说着抽噎起来”，句中才哭要从紧跟提示的原词标起。哭喊上扬的长句写清顶点。
+distance 按原文和站位判断。inner 是心声、自语，whisper 是耳语，close 是贴近、压低，normal 是普通对话，far 是隔远呼喊。
+phrasing 决定句内停连。照原标点读时直接填空字符串。需要调整才照抄整句要念的字，去掉括号提示，其余字不增删改。话赶话、短促的称呼后可删一两处逗号、顿号、分号或冒号。十几个字连着没有标点时在意群交界补 /，如“我这辈子最后悔的/就是认识了你”，每句至多两处。欲言又止或重话出口前可用 // 断开，至多一处。句号、问号、叹号、省略号、破折号都保留。
+entry 管上一句到这一句。通常 follow，cut 只给抢话、打断，beat 只在动作、沉默、转场或听完重话后停一拍。全本第一句用 follow。
 ${INJECTION_GUARD}`;
 
 export const DIRECTOR_JSON_NOTE =
-  `输出严格 JSON,不要输出任何其他内容,格式:{"arc":"本场走向","beats":[{"from":行号,"energy":"low|mid|high","tones":[{"role":"角色名","tone":"底色"}]}],"lines":[{"index":行号数字,"voice":"...","distance":"inner|whisper|close|normal|far","cry":"none|tears|sob","phrasing":"照抄本句台词并标停连","entry":"cut|follow|beat"}]},beats 按顺序、第一段从本场第一句开始,每段给出该段里所有开口角色的底色;lines 按正文顺序覆盖指定的每一句。`;
+  `只输出严格 JSON，先写 arc 和 beats，再写 lines。格式为 {"arc":"本场走向","beats":[{"from":行号,"energy":"low|mid|high","tones":[{"role":"角色名","tone":"底色"}]}],"lines":[{"index":行号数字,"voice":"...","distance":"inner|whisper|close|normal|far","cry":"none|tears|sob","phrasing":"需要调整停连的整句或空字符串","entry":"cut|follow|beat"}]}。第一段从本场第一句开始，lines 依次覆盖指定的每一句。`;
 
 export const DIRECTOR_SCHEMA = {
   type: "object",
@@ -169,13 +148,11 @@ interface StoredDirection {
 
 /** 换场(换 BGM、报幕、分幕、唱段):导演按场排 */
 const SCENE_BREAK = new Set(["bgm", "announce", "prelude", "heading", "lyrics"]);
-const STAGE_CUE_RE = /[(（【][^()（）【】]*[)）】]/gu;
-const READABLE_RE = /[\p{L}\p{N}]/u;
-/** 一块至多几句:22 句的一场约一分钟;再长的场均分成几块,首句等得太久 */
+/** 长场均分成几块，控制模型单次输出长度 */
 export const DIRECTOR_MAX_BLOCK_LINES = 24;
 
 function isDirected(p: ScriptDoc["paragraphs"][number]): boolean {
-  return p.type === "dialogue" && !p.voiceEffect && READABLE_RE.test(p.text.replace(STAGE_CUE_RE, ""));
+  return p.type === "dialogue" && !p.voiceEffect && !!splitStageCues(performanceText(p)).spoken;
 }
 
 export function directorBlocks(doc: ScriptDoc): DirectorBlock[] {
@@ -220,7 +197,12 @@ function buildIndex(doc: ScriptDoc) {
   const blocks = directorBlocks(doc);
   const blockByIndex = new Map<number, number>();
   blocks.forEach((block, at) => block.lines.forEach(i => blockByIndex.set(i, at)));
-  return { blocks, blockByIndex, byIndex: new Map(doc.paragraphs.map(p => [p.index, p])) };
+  let promptKey: Promise<string> | undefined;
+  return {
+    blocks, blockByIndex, byIndex: new Map(doc.paragraphs.map(p => [p.index, p])),
+    // 只读查询不生成全文。后台各场共享前缀摘要，索引随文档快照一起释放。
+    cacheKey: () => promptKey ??= sha256Hex(buildScriptContext(doc)).then(digest => promptCacheKey("dir", digest)),
+  };
 }
 
 export function directorIndex(doc: ScriptDoc) {
@@ -241,10 +223,19 @@ export function buildBlockInstruction(
   block: DirectorBlock,
   carry: Carry | null,
   retry?: { missing: number[]; arc: string; beats: Beat[] },
+  playFrom?: number,
 ): string {
   const { byIndex } = directorIndex(doc);
   const wanted = retry?.missing ?? block.lines;
-  const lines = wanted.map((i) => `#${i} ${byIndex.get(i)?.role ?? "?"}:${byIndex.get(i)?.text.trim() ?? ""}`);
+  // 始终按原顺序展示正文和上下文，只调整模型返回 lines 的顺序。
+  const lines = wanted.map((i) => {
+    const p = byIndex.get(i);
+    return `#${i} ${p?.role ?? "?"}:${p ? performanceText(p).trim() : ""}`.replace(/\s+/gu, " ");
+  });
+  const start = playFrom === undefined ? 0 : wanted.findIndex(i => i >= playFrom);
+  const order = start > 0
+    ? `播放从 #${wanted[start]} 开始。arc 和 beats 仍按正文顺序从 #${block.lines[0]} 开始。仅调整 lines 输出顺序，依次给出行号 ${[...wanted.slice(start), ...wanted.slice(0, start)].join("、")}，每句仍接原剧本的上一句。`
+    : `先给 arc 和 beats，再按原编号依次给下列 ${lines.length} 句的 lines。`;
   const where = block.part
     ? `这一场是剧本 #${block.part.sceneFrom}–#${block.part.sceneTo},太长,分 ${block.part.of} 次排,这次排第 ${block.part.n} 部分 #${block.from}–#${block.to}(arc 和 beats 只写这一部分)`
     : `这一场是剧本 #${block.from}–#${block.to}`;
@@ -252,10 +243,12 @@ export function buildBlockInstruction(
   const carryText = !tones.length ? "" : carry!.sameScene
     ? `\n\n同一场上一部分结尾那段的强度和底色(紧接着往下,不要重新起):\n${tones.join("\n")}`
     : `\n\n上一场结尾那段的强度和底色(只供衔接参考;换场、隔了时间可以重新起):\n${tones.join("\n")}`;
-  const retryText = retry
-    ? `\n\n上次这些句子没有返回合格的说戏,本次只写这几句;arc 和 beats 照上次的写:${retry.arc}\n${JSON.stringify(retry.beats)}`
+  const retryText = retry?.beats.length
+    ? `\n\n本次只补漏句，延续上一轮的 arc 和 beats。\n${retry.arc}\n${JSON.stringify(retry.beats)}`
     : "";
-  return `${where}(上方剧本里能看到这一场的旁白、音效和原生提示)。请先写 arc 和 beats,再为下列 ${lines.length} 句台词逐句写说戏(index 与编号完全一致,按顺序每句一项;phrasing 照下面的整句抄到句尾):\n${lines.join("\n")}${carryText}${retryText}`;
+  // 和完整剧本一样包在素材边界内，防止台词、角色名或模型写的承接信息变成新指令。
+  const material = (lines.join("\n") + carryText + retryText).replace(/&/gu, "&amp;").replace(/</gu, "&lt;").replace(/>/gu, "&gt;");
+  return `${where}。联系上下场的旁白、音效和原生提示。${order}原样念时 phrasing 填空字符串，调整停连才抄到句尾。\n<script_text>\n${material}\n</script_text>`;
 }
 
 const pick = <T extends string>(value: unknown, allowed: readonly T[], fallback: T): T =>
@@ -265,40 +258,101 @@ const record = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === "object" && !Array.isArray(value);
 const safeIndex = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value);
 
-export function parseDirection(text: string | null, wanted: number[]): { arc: string; beats: Beat[]; lines: Map<number, DirectedLine> } {
-  const lines = new Map<number, DirectedLine>();
-  if (!text) return { arc: "", beats: [], lines };
+interface DirectionDraft {
+  arc: string;
+  beats: Beat[];
+  lines: Map<number, DirectedLine>;
+}
+
+function plainText(value: unknown, max: number): string {
+  if (typeof value !== "string" || value.length > 2 * max) return "";
+  const text = value.replace(/\s+/gu, " ").trim();
+  if (Array.from(text).length > max || !/[\p{L}\p{N}]/u.test(text) || /^(?:同上|无|暂无|略|null|none|n\/?a)[。.]?$/iu.test(text)) return "";
+  return text;
+}
+
+function readLine(raw: Record<string, unknown>): DirectedLine | null {
+  const body = plainText(raw.voice, 220).replace(/^(?:(?:voice|意图|说戏|表演指导)\s*[：:]\s*)+/iu, "");
+  const voice = plainText(body, 220);
+  if (!voice) return null;
+  return {
+    voice,
+    distance: pick(raw.distance, ["inner", "whisper", "close", "normal", "far"], "normal"),
+    cry: pick(raw.cry, ["none", "tears", "sob"], "none"),
+    phrasing: plainText(raw.phrasing, 1500),
+    entry: pick(raw.entry, ["cut", "follow", "beat"], "follow"),
+  };
+}
+
+/** 首条合格结果胜出。流式可见的行不得被尾包里的同号行或补句结果改写。 */
+function acceptLine(draft: DirectionDraft, entry: unknown, wanted: Set<number>): void {
+  if (!record(entry) || !safeIndex(entry.index) || !wanted.has(entry.index) || draft.lines.has(entry.index)) return;
+  const line = readLine(entry);
+  if (line) draft.lines.set(entry.index, line);
+}
+
+function readBeats(input: unknown, wanted?: Set<number>): Beat[] {
+  const beats = new Map<number, Beat>();
+  for (const beat of Array.isArray(input) ? input : []) {
+    if (!record(beat) || !safeIndex(beat.from) || (wanted && !wanted.has(beat.from)) || beats.has(beat.from)) continue;
+    const tones: Record<string, string> = Object.create(null);
+    // 上游返回数组，落盘时按角色名索引。
+    const items = record(beat.tones) ? Object.entries(beat.tones).map(([role, tone]) => ({ role, tone })) : beat.tones;
+    for (const item of Array.isArray(items) ? items : []) {
+      if (!record(item) || typeof item.role !== "string") continue;
+      const role = item.role.trim();
+      const tone = plainText(item.tone, 50);
+      if (tone && role && role.length <= 150 && !/[\r\n]/u.test(role)) tones[role] = tone;
+    }
+    beats.set(beat.from, { from: beat.from, energy: pick(beat.energy, ["low", "mid", "high"], "mid"), tones });
+  }
+  return [...beats.values()].sort((a, b) => a.from - b.from);
+}
+
+export function parseDirection(text: string | null, wanted: number[], blockLines = wanted): DirectionDraft {
+  const draft: DirectionDraft = { arc: "", beats: [], lines: new Map() };
+  if (!text) return draft;
   let value: unknown;
   try {
     value = parseJsonValue(text);
   } catch {
-    return { arc: "", beats: [], lines };
+    return draft;
   }
-  if (!record(value)) return { arc: "", beats: [], lines };
+  if (!record(value)) return draft;
   const want = new Set(wanted);
-  for (const entry of Array.isArray(value?.lines) ? value.lines : []) {
-    if (!record(entry) || !safeIndex(entry.index)) continue;
-    const index = entry.index;
-    if (!want.has(index) || lines.has(index) || typeof entry.voice !== "string" || !entry.voice.trim()) continue;
-    lines.set(index, {
-      voice: entry.voice.trim(),
-      distance: pick(entry.distance, ["inner", "whisper", "close", "normal", "far"], "normal"),
-      cry: pick(entry.cry, ["none", "tears", "sob"], "none"),
-      phrasing: typeof entry.phrasing === "string" ? entry.phrasing.trim() : "",
-      entry: pick(entry.entry, ["cut", "follow", "beat"], "follow"),
-    });
-  }
-  const beats: Beat[] = [];
-  for (const beat of Array.isArray(value.beats) ? value.beats : []) {
-    if (!record(beat) || !safeIndex(beat.from)) continue;
-    const tones: Record<string, string> = Object.create(null);
-    for (const item of Array.isArray(beat.tones) ? beat.tones : []) {
-      if (record(item) && typeof item.role === "string" && typeof item.tone === "string") tones[item.role.trim()] = item.tone.trim();
+  for (const entry of Array.isArray(value.lines) ? value.lines : []) acceptLine(draft, entry, want);
+  draft.arc = plainText(value.arc, 220);
+  draft.beats = readBeats(value.beats, new Set(blockLines));
+  return draft;
+}
+
+/**
+ * 只接收顶层已闭合的 beats 和完整的单行对象。无流、代码围栏、非标准 JSON 和
+ * 先写 lines 的模型仍走最终解析。保留已验证的前半场，截断时只补缺行。
+ */
+function directionStream(draft: DirectionDraft, missing: number[], block: DirectorBlock): (delta: string) => void {
+  const parser = new JSONParser({ paths: ["$.arc", "$.beats", "$.lines.*"], keepStack: false });
+  const wanted = new Set(missing);
+  let invalid = false;
+  let pending = "";
+  parser.onError = () => { invalid = true; };
+  parser.onValue = ({ key, value, stack }) => {
+    if (stack.length === 1 && key === "arc" && !draft.arc) draft.arc = plainText(value, 220);
+    if (stack.length === 1 && key === "beats" && !draft.beats.length) {
+      draft.beats = readBeats(value, new Set(block.lines));
     }
-    beats.push({ from: beat.from, energy: pick(beat.energy, ["low", "mid", "high"], "mid"), tones });
-  }
-  beats.sort((a, b) => a.from - b.from);
-  return { arc: typeof value?.arc === "string" ? value.arc.trim() : "", beats, lines };
+    if (stack[1]?.key === "lines" && typeof key === "number" && draft.beats[0]?.from === block.lines[0]) {
+      acceptLine(draft, value, wanted);
+    }
+  };
+  return (delta) => {
+    if (invalid || parser.isEnded) return;
+    // 上游可能在 UTF-16 代理对中间分包，逐包编码前先接回去。
+    delta = pending + delta;
+    pending = /[\uD800-\uDBFF]$/.test(delta) ? delta.slice(-1) : "";
+    if (pending) delta = delta.slice(0, -1);
+    if (delta) parser.write(delta);
+  };
 }
 
 /**
@@ -314,25 +368,25 @@ export const ENERGY: Record<Energy, { speed: number; db: number; gap: number }> 
 export const SHOUT_DB = 2;
 /** 哭着往上推的句子少提速:v2 #279 0.97 一路推到顶,v3 高段 ×1.12 → 1.01 后半段反而往回落 */
 export const CRY_SPEED = 1.08;
-const CRY_CUE_RE = /哭|泣|哽咽|呜咽|抽噎|泪/u;
-const TONE_CRY_RE = /哭|泪|哽咽/u;
-const TONE_NOT_CRY_RE = /不哭|不落泪|不流泪|没哭/u;
+const TONE_CRY_RE = /哭|泣|泪|哽咽|呜咽|抽噎/u;
 const MAX_SPEED = Math.max(...TTS_SPEEDS);
 
 export function beatOf(beats: Beat[], index: number): Beat {
-  let hit: Beat = beats[0] ?? { from: index, energy: "mid", tones: {} };
+  let hit: Beat = { from: index, energy: "mid", tones: {} };
   for (const b of beats) if (b.from <= index) hit = b;
   return hit;
 }
 
 export function joinInstructions(tone: string | undefined, voice: string): string {
   const head = (tone ?? "").trim().replace(/[，,。；;、\s]+$/u, "");
-  return head ? `${head}。${voice}` : voice;
+  if (!head || (voice.startsWith(head) && (voice.length === head.length || /[，,。；;、\s]/u.test(voice[head.length])))) return voice;
+  return `${head}。${voice}`;
 }
 
 /** 底色管整段,写了哭会让段里每句都哭(导演仍会写「恨到底，哭喊着撂狠话」);去掉正面写哭的小句,「不哭」这类边界留着 */
 export function cleanTone(tone: string | undefined): string {
-  return (tone ?? "").split(/[，,]/u).filter((c) => !TONE_CRY_RE.test(c) || TONE_NOT_CRY_RE.test(c)).join("，");
+  if (!tone || !TONE_CRY_RE.test(tone)) return tone ?? "";
+  return tone.split(/[，,。;；]/u).filter(c => c && !isCryingCue(c) && !/(?:含|忍|带|噙)[着住]?(?:眼)?泪/u.test(c)).join("，");
 }
 
 /**
@@ -341,10 +395,14 @@ export function cleanTone(tone: string | undefined): string {
  */
 export function breakAtTurns(text: string, voice: string): string {
   let out = text;
-  for (const m of voice.matchAll(/从“([^”]{1,12})”起/gu)) {
-    const at = out.indexOf(m[1]);
-    if (at <= 0 || !/[，,、；;：:]/u.test(out[at - 1])) continue;
-    out = `${out.slice(0, at - 1)}。${out.slice(at)}`;
+  let remaining = 2;
+  for (const m of voice.matchAll(/从[“"‘「『]([^”"’」』]{1,12})[”"’」』]起/gu)) {
+    // 同一个词可在句首、词中和转折处各出现一次，只在唯一匹配的软标点处断。
+    const marks = [...out.matchAll(/[，,、；;：:]/gu)].filter(mark => out.startsWith(m[1], mark.index + 1));
+    if (marks.length !== 1) continue;
+    const at = marks[0].index;
+    out = `${out.slice(0, at)}。${out.slice(at + 1)}`;
+    if (--remaining === 0) break;
   }
   return out;
 }
@@ -362,27 +420,43 @@ export interface DirectedSpeech {
 /** 导演说戏 → 合成请求:底色 + 这句说戏拼成指导,段落强度定语速和响度,只有高段的哭用 guidance 3 */
 export function directedTtsRequest(text: string, role: string | undefined, line: DirectedLine, beat: Beat): DirectedSpeech | null {
   const energy = ENERGY[beat.energy];
-  const crying = beat.energy === "high" && (line.cry !== "none" || CRY_CUE_RE.test(splitStageCues(text).cues.join("")));
+  const { spoken, cues } = splitStageCues(text);
+  // “别哭”“哭笑不得”和在场其他人的泪不能把整场导成哭戏。作者明确的距离优先。
+  const sourceCry = cues.some(isCryingCue);
+  const crying = beat.energy === "high" && sourceCry;
+  const distance = cueDistance(cues) ?? line.distance;
   const toneRaw = role && beat.tones && Object.hasOwn(beat.tones, role) && typeof beat.tones[role] === "string"
     ? beat.tones[role] : undefined;
   // 哭的那句自己留着底色里的哭(v3 #279 底色被删成「恨到底」,后半段越哭越轻)
   const tone = crying ? (toneRaw ?? "") : cleanTone(toneRaw);
-  const built = buildTtsRequest(text, { performance: "", distance: line.distance, voice: joinInstructions(tone, line.voice), phrasing: line.phrasing });
+  let voice = crying ? line.voice : cleanTone(line.voice);
+  // 漏写哭声或把哽咽写成了哭喊时，按作者提示和这一段的强度兜底。
+  if (crying && !asksForCrying(voice)) {
+    voice = joinInstructions(voice, line.cry === "sob" ? "说着抽噎起来，咬字仍然清楚" : "嗓子发紧，话里带着哭音");
+  } else if (sourceCry && !crying && !/(?:嗓子|喉头|嗓音).{0,3}紧/u.test(voice)) {
+    voice = joinInstructions(voice, "嗓子发紧");
+  }
+  const built = buildTtsRequest(text, { performance: "", distance, voice: joinInstructions(tone, voice), phrasing: line.phrasing });
   if (!built) return null;
-  const shout = /[！!]/u.test(text);
+  // 耳语、独白里的叹号常是情绪重音。保持作者给的距离，避免高强度和叹号叠加抬响。
+  const quiet = distance === "inner" || distance === "whisper" || distance === "close";
+  const shout = !quiet && /[！!]/u.test(spoken) && (beat.energy === "high" || distance === "far");
+  const energyDb = quiet ? Math.min(0, energy.db) : energy.db;
+  // 句中的「沉默」已经在句内停过，不能再给上一句和这一句之间补一个空拍。
+  const opening = openingEntry(text);
   return {
     request: {
       // 哭着往上推的长句不在转折处断句号:v3 #279「苟延残喘。可我不敢死」断开后顶点没起来
-      text: crying ? built.text : breakAtTurns(built.text, line.voice),
+      text: crying ? built.text : breakAtTurns(built.text, voice),
       instructions: built.instructions,
-      levelDb: (built.levelDb ?? 0) + energy.db + (shout ? SHOUT_DB : 0),
-      // guidance 只看导演给的哭:低中段原文写了哽咽也只嗓子发紧,guidance 2(v2 #247 给 3 情绪太高)
+      levelDb: (built.levelDb ?? 0) + energyDb + (shout ? SHOUT_DB : 0),
+      // 低中段原文写了哽咽也只嗓子发紧，guidance 2(v2 #247 给 3 情绪太高)
       ...(crying ? { crying: true } : {}),
       ...(built.keepBreath || crying ? { keepBreath: true } : {}),
     },
     pace: crying ? CRY_SPEED : energy.speed,
     gap: energy.gap,
-    entry: line.entry,
+    entry: opening ?? line.entry,
   };
 }
 
@@ -398,15 +472,25 @@ export function directorConfigFingerprint(config: AppConfig): string {
 }
 
 async function blockKey(doc: ScriptDoc, block: DirectorBlock, fingerprint: string): Promise<string> {
-  const digest = await sha256Hex(JSON.stringify([DIRECTOR_VERSION, fingerprint, doc.contentHash, block.from, block.to, block.lines]));
+  // 正文哈希不含 HTML 的行内提示。只在说戏输入确有变动时加入，纯文本旧缓存照常命中。
+  const { byIndex } = directorIndex(doc);
+  const changes = block.lines.filter(i => {
+    const p = byIndex.get(i);
+    return p?.inlineCues?.length && performanceText(p) !== p.text;
+  }).map(i => [i, byIndex.get(i)!.inlineCues]);
+  const digest = await sha256Hex(JSON.stringify([DIRECTOR_CACHE_FAMILY, fingerprint, doc.contentHash, block.from, block.to, block.lines, ...changes]));
   return `vdir:${doc.id}:${digest}`;
 }
 
 async function loadDirection(store: KVStore, key: string): Promise<StoredDirection | null> {
   const doc = await getJson<StoredDirection>(store, key);
-  if (!doc || doc.v !== DIRECTOR_VERSION || !record(doc.lines) || !Array.isArray(doc.beats)) return null;
+  if (!doc || (doc.v !== 1 && doc.v !== DIRECTOR_VERSION) || !record(doc.lines) || !Array.isArray(doc.beats)) return null;
+  doc.arc = plainText(doc.arc, 220);
+  doc.beats = readBeats(doc.beats);
   for (const [index, line] of Object.entries(doc.lines)) {
-    if (!line || typeof line.voice !== "string" || !line.voice.trim()) delete doc.lines[index];
+    const safe = record(line) ? readLine(line) : null;
+    if (safe) doc.lines[index] = safe;
+    else delete doc.lines[index];
   }
   return doc;
 }
@@ -432,10 +516,19 @@ export interface DirectProgress {
 /** 整本一块块排时连着失败几块就停:多半是模型配置或上游的问题,后面的也排不出来 */
 const DIRECT_ALL_MAX_FAILURES = 2;
 
+interface LineOptions {
+  waitMs?: number;
+  cachedOnly?: boolean;
+  /** 阅读器可复用当前流里已校验的整句。制作台默认只看已落盘的结果。 */
+  live?: boolean;
+  generation?: ScriptGenerationToken;
+  prefetch?: boolean;
+}
+
 export interface VoiceDirectorOptions {
   /** 同时跑几场导演请求 */
   concurrency?: number;
-  /** 朗读请求最多等导演多久,过了这句先按标注读,导演照常跑完落缓存 */
+  /** 后台补录最多等导演多久。首播只读已就绪的行，不受此超时影响 */
   waitMs?: number;
   /** 导演失败后多久内这块直接按标注读,不再每句都等一遍 */
   failMs?: number;
@@ -443,7 +536,7 @@ export interface VoiceDirectorOptions {
 }
 
 /**
- * 导演任务注册表:每块一份缓存(`vdir:{id}:{sha256}`,全站共享),同一块只跑一次,后来的朗读请求等同一个任务。
+ * 导演任务注册表:每块一份缓存(`vdir:{id}:{sha256}`,全站共享),同一块只跑一次,后来的请求共用同一个任务和流式进度。
  * 一块排好后顺手排下一块,连读到下一场时多半已排好。注册表在进程内存,多实例部署需改共享存储。
  */
 export class VoiceDirector {
@@ -463,6 +556,7 @@ export class VoiceDirector {
   }
 
   private readonly running = new Map<string, Promise<StoredDirection | null>>();
+  private readonly live = new Map<string, DirectionDraft>();
   private readonly failedUntil = new Map<string, number>();
   /** 整本排的任务,键 = 剧本 + 内容哈希 + 配置指纹 */
   private readonly chains = new Map<string, Promise<void>>();
@@ -491,7 +585,7 @@ export class VoiceDirector {
    * 这句的说戏和所在的段;没排出来(失败、超时、这句漏了)返回 null,调用方按标注读。
    * waitMs:这次最多等多久(制作台全本合成不设超时,传 Infinity)。
    */
-  async forLine(doc: ScriptDoc, index: number, config: AppConfig, options: { waitMs?: number; cachedOnly?: boolean; generation?: ScriptGenerationToken; prefetch?: boolean } = {}): Promise<LineDirection | null> {
+  async forLine(doc: ScriptDoc, index: number, config: AppConfig, options: LineOptions = {}): Promise<LineDirection | null> {
     const generation = options.generation ?? this.snapshot(doc);
     this.check(generation);
     const { blocks, blockByIndex } = directorIndex(doc);
@@ -499,11 +593,18 @@ export class VoiceDirector {
     if (at === undefined) return null;
     const fingerprint = directorConfigFingerprint(config);
     const key = await blockKey(doc, blocks[at], fingerprint);
+    const task = generation.epoch + "|" + key;
+    const draft = options.live && this.live.get(task);
+    const ready = draft && draft.beats[0]?.from === blocks[at].lines[0] && draft.lines.get(index);
+    if (ready) {
+      this.check(generation);
+      return { line: ready, beat: beatOf(draft.beats, index) };
+    }
     let direction = await loadDirection(this.store, key);
     if (!direction?.lines[index] && !options.cachedOnly) {
-      if ((this.failedUntil.get(generation.epoch + "|" + key) ?? 0) > Date.now()) return null;
+      if ((this.failedUntil.get(task) ?? 0) > Date.now()) return null;
       const waitMs = options.waitMs ?? this.waitMs;
-      const job = this.ensure(doc, blocks, at, key, fingerprint, config, generation);
+      const job = this.ensure(doc, blocks, at, key, fingerprint, config, generation, options.live ? index : undefined);
       if (Number.isFinite(waitMs)) {
         let timer: ReturnType<typeof setTimeout> | undefined;
         const timeout = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), waitMs); });
@@ -603,7 +704,7 @@ export class VoiceDirector {
     }
   }
 
-  private ensure(doc: ScriptDoc, blocks: DirectorBlock[], at: number, key: string, fingerprint: string, config: AppConfig, generation: ScriptGenerationToken): Promise<StoredDirection | null> {
+  private ensure(doc: ScriptDoc, blocks: DirectorBlock[], at: number, key: string, fingerprint: string, config: AppConfig, generation: ScriptGenerationToken, playFrom?: number): Promise<StoredDirection | null> {
     this.check(generation);
     const task = generation.epoch + "|" + key;
     const running = this.running.get(task);
@@ -616,7 +717,7 @@ export class VoiceDirector {
         const preCached = await loadDirection(this.store, key);
         if (!missingLines(blocks[at], preCached).length) return preCached;
         // 排队等待预热/并发名额时不长期持有整本正文字符串，只保留摘要后的缓存键。
-        const cacheKey = promptCacheKey("dir", await sha256Hex(buildScriptContext(doc)));
+        const cacheKey = await directorIndex(doc).cacheKey();
         warmKey = `${generation.epoch}|${cacheKey}|${fingerprint}`;
         const replay = supportsFirstChunkReplay(config);
         const warmed = () => replay ? !!this.warmAnchors.get(warmKey) : (this.warmedUntil.get(warmKey) ?? 0) > Date.now();
@@ -640,11 +741,13 @@ export class VoiceDirector {
         acquired = true;
         const cached = await loadDirection(this.store, key);
         if (!missingLines(blocks[at], cached).length) return cached;
-        const carry = await this.carryFor(doc, blocks, at, fingerprint);
+        const carry = await this.carryFor(doc, blocks, at, fingerprint, generation);
         const started = Date.now();
         const { direction, usage, replayed } = await this.direct(doc, blocks[at], carry, config, generation, cached, {
           cacheKey,
           warmKey,
+          task,
+          playFrom,
         });
         if (!replay && finishWarmup) {
           this.warmedUntil.delete(warmKey);
@@ -672,6 +775,7 @@ export class VoiceDirector {
           this.warmups.delete(warmKey);
           finishWarmup();
         }
+        this.live.delete(task);
         this.running.delete(task);
       }
     })();
@@ -680,9 +784,10 @@ export class VoiceDirector {
   }
 
   /** 上一块已排好就把它最后一段的强度和底色带过来;没排好不等 */
-  private async carryFor(doc: ScriptDoc, blocks: DirectorBlock[], at: number, fingerprint: string): Promise<Carry | null> {
+  private async carryFor(doc: ScriptDoc, blocks: DirectorBlock[], at: number, fingerprint: string, generation: ScriptGenerationToken): Promise<Carry | null> {
     if (at === 0) return null;
-    const prev = await loadDirection(this.store, await blockKey(doc, blocks[at - 1], fingerprint));
+    const key = await blockKey(doc, blocks[at - 1], fingerprint);
+    const prev = this.live.get(generation.epoch + "|" + key) ?? await loadDirection(this.store, key);
     const last = prev?.beats.at(-1);
     if (!last) return null;
     const sceneOf = (block: DirectorBlock) => block.part?.sceneFrom ?? block.from;
@@ -696,16 +801,16 @@ export class VoiceDirector {
     config: AppConfig,
     generation: ScriptGenerationToken,
     previous: StoredDirection | null,
-    cache: { cacheKey: string; warmKey: string },
+    cache: { cacheKey: string; warmKey: string; task: string; playFrom?: number },
   ): Promise<{ direction: StoredDirection; usage: LlmUsage; replayed: boolean }> {
     this.check(generation);
     const client = this.clientFor(config);
     const context = buildScriptContext(doc);
     const { cacheKey, warmKey } = cache;
     const { byIndex } = directorIndex(doc);
-    let arc = previous?.arc ?? "";
-    let beats: Beat[] = previous?.beats ?? [];
-    const got = new Map<number, DirectedLine>();
+    const draft: DirectionDraft = { arc: previous?.arc ?? "", beats: previous?.beats ?? [], lines: new Map() };
+    this.live.set(cache.task, draft);
+    const got = draft.lines;
     for (const i of block.lines) if (previous?.lines[i]) got.set(i, previous.lines[i]);
     const initial = got.size;
     const usage: LlmUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
@@ -715,7 +820,8 @@ export class VoiceDirector {
       if (!missing.length) break;
       // 四十字以上的长台词说戏写整段走向,多给一点预算
       const long = missing.filter((i) => Array.from(byIndex.get(i)?.text ?? "").length >= 40).length;
-      const instruction = buildBlockInstruction(doc, block, carry, attempt || initial ? { missing, arc, beats } : undefined);
+      const retry = attempt || initial ? { missing, arc: draft.arc, beats: draft.beats } : undefined;
+      const instruction = buildBlockInstruction(doc, block, carry, retry, cache.playFrom);
       const firstChunkInstruction = supportsFirstChunkReplay(config) ? this.warmAnchors.get(warmKey) : undefined;
       if (shouldReplayFirstChunk(config.model, { firstChunkInstruction, instruction })) replayed = true;
       this.check(generation);
@@ -725,6 +831,7 @@ export class VoiceDirector {
       active.add(controller);
       let result;
       try {
+        const feed = directionStream(draft, missing, block);
         result = await client.complete({
           signal: controller.signal,
           system: DIRECTOR_SYSTEM,
@@ -736,24 +843,26 @@ export class VoiceDirector {
           firstChunkInstruction,
           firstChunkReply: attempt > 0 ? REPAIR_FIRST_CHUNK_REPLY : DEFAULT_FIRST_CHUNK_REPLY,
           maxOutputTokens: reasoningOutputBudget(Math.max(2_500, missing.length * 280 + long * 200), config.openaiReasoningEffort ?? "high"),
+        }, delta => {
+          if (active.has(controller) && !controller.signal.aborted) feed(delta);
         });
       } catch (error) {
         this.check(generation);
         if (error instanceof ScriptUnavailableError || got.size === initial) throw error;
-        break; // 补句请求失败也保留本轮已得到的有效行
+        break; // 断流或补句请求失败也保留本轮已得到的有效行
       } finally {
         active.delete(controller);
         if (!active.size && this.requests.get(doc.id) === active) this.requests.delete(doc.id);
       }
       this.check(generation);
       addUsage(usage, result.usage);
-      const parsed = parseDirection(result.text, missing);
+      const parsed = parseDirection(result.text, missing, block.lines);
       if (supportsFirstChunkReplay(config) && !firstChunkInstruction && (result.usage.inputTokens > 0 || (!result.truncated && parsed.lines.size > 0))) {
         this.warmAnchors.set(warmKey, instruction);
       }
-      if (!arc) arc = parsed.arc;
-      if (!beats.length) beats = parsed.beats;
-      for (const [i, line] of parsed.lines) got.set(i, line);
+      if (!draft.arc) draft.arc = parsed.arc;
+      if (!draft.beats.length) draft.beats = parsed.beats;
+      for (const [i, line] of parsed.lines) if (!got.has(i)) got.set(i, line);
     }
     if (got.size === initial) throw new Error("没有返回可用的说戏");
     return {
@@ -761,8 +870,8 @@ export class VoiceDirector {
         v: DIRECTOR_VERSION,
         model: config.model,
         createdAt: new Date().toISOString(),
-        arc,
-        beats,
+        arc: draft.arc,
+        beats: draft.beats,
         lines: Object.fromEntries([...got].map(([i, line]) => [String(i), line])),
       },
       usage,

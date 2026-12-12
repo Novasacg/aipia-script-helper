@@ -6,7 +6,7 @@ import { initThemeSegments } from "./theme.js?v=7";
 import { createShelf, scriptRef } from "./shelf.js?v=20";
 
 // 非首屏模块(阅读器控制器、引导、书签与确认弹窗)按需懒加载,保持书架首屏轻量
-const loadReaderController = () => import("./reader-controller.js?v=7");
+const loadReaderController = () => import("./reader-controller.js?v=8");
 const loadOnboarding = () => import("./onboarding.js?v=5");
 const loadBookmarklet = () => import("./bookmarklet.js?v=8");
 const loadDialog = () => import("./dialog.js?v=6");

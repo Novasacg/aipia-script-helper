@@ -22,13 +22,19 @@ function scenes() {
   return doc;
 }
 
-test("等待导演期间硬删并同号重建，旧请求不预排、不合成、不写缓存", async () => {
+test("导演在排戏、首版尚未拿到合成空位时硬删并同号重建，旧请求不预排、不合成、不写缓存", async (t) => {
   const first = Promise.withResolvers<void>();
   const go = Promise.withResolvers<void>();
   const synth = vi.fn(async () => pcm());
   const complete = vi.fn(async () => { first.resolve(); await go.promise; return reply(0); });
   const { post, config, store, doc } = await fixture({ ttsFetch: synth, directorClient: () => ({ complete }) }, scenes());
   config.ttsDirector = true;
+  // 两个任务并行。人为占住语音槽位，精确控制删除发生在发出首个语音请求之前。
+  const queue = vi.spyOn(TtsGate.prototype, "acquire").mockImplementationOnce(async () => {
+    await go.promise;
+    return () => {};
+  });
+  t.onTestFinished(() => { go.resolve(); queue.mockRestore(); });
   const pending = post();
   await first.promise;
   await deleteScript(store, doc.id);
@@ -37,6 +43,7 @@ test("等待导演期间硬删并同号重建，旧请求不预排、不合成�
   assert.equal((await pending).status, 404);
   assert.equal(complete.mock.calls.length, 1);
   assert.equal(synth.mock.calls.length, 0);
+  assert.equal(await getUsedToday(store, "__shared__", "tts"), 0);
   assert.deepEqual(await store.list("tts:"), []);
   assert.deepEqual(await store.list("vdir:"), []);
 });
