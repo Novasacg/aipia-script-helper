@@ -111,7 +111,7 @@ export const api = {
   setScriptTags: (id, body, { signal } = {}) => req(`/api/admin/scripts/${encodeURIComponent(id)}/tags`, { method: "PUT", body, signal }),
   addScript: (url, opts = {}) => req("/api/scripts", { method: "POST", body: { url, ...opts } }),
   // 服务器没有这个本时(addScript 回 code fetch_in_browser):把浏览器取到的详情交给服务器入库
-  addScriptFromBrowser: (url, detail) => req("/api/scripts/from-browser", { method: "POST", body: { url, detail } }),
+  addScriptFromBrowser: (url, detail, opts = {}) => req("/api/scripts/from-browser", { method: "POST", body: { url, detail, ...opts } }),
   getScript: (id, opts = {}) => req(`/api/scripts/${encodeURIComponent(id)}`, opts),
   async fetchAipiaxiMeta(id, signal) {
     const res = await fetchAipiaxiResponse(id, signal, { priority: "low" });

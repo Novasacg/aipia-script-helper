@@ -1,4 +1,4 @@
-import { requestLineAudio } from "./api.js?v=43";
+import { requestLineAudio } from "./api.js?v=44";
 import { openMp3Stream } from "./tts-stream.js?v=1";
 
 /**

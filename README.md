@@ -60,7 +60,7 @@ pnpm run dev
 - **即时吊销与防爆破**：停用账号、重置密码或删除账号会立即吊销该用户所有会话与书签凭据；登录接口按账号（连错 8 次）与 IP（连错 20 次）双维度限速锁定 15 分钟。
 - **书签独立凭据**：书签导入使用与主会话隔离的专属凭据（90 天有效，可单独重新生成或停用），通过 `x-pia-bookmarklet-token` 请求头鉴权且严格限制 `Origin` 为 `aipiaxi.com`。
 - **共享口令兼容**：`.env` 的 `ACCESS_TOKEN` 仍可作为共享身份的 Bearer 直连口令，但管理后台与制作台接口只接受管理员账号会话。
-- **响应安全头**：服务端默认仅监听 `127.0.0.1`（经反向代理对外），统一输出 CSP、HSTS、`X-Content-Type-Options: nosniff`，HTML 使用 `no-cache` + 弱 ETag 304 与 Gzip 压缩。
+- **响应安全头**：服务端默认仅监听 `127.0.0.1`（经反向代理对外），统一输出 CSP、HSTS、`X-Content-Type-Options: nosniff`，HTML 使用 `no-cache` + 弱 ETag 304，并按浏览器支持情况返回 Brotli、Gzip 或原文。
 
 ## 管理后台（`/admin.html`）
 
@@ -113,6 +113,9 @@ pnpm run dev
 
 ## 缓存、成本与性能设计
 
+- **生产版首页按会话选择登录或书架入口**。访客直接显示登录表单，保留地址参数和剧本编号。直达阅读器时优先请求正文，后台复用在途的书架请求。添加剧本时可请求摘要，完整正文只在打开时传输。
+- **静态资源在构建时压缩**。生产版在启动时读入 HTML 和带内容哈希的 JS、CSS 及其预压缩副本。HTML 每次校验，哈希资源缓存一年，发布时保留上一版资源以供已打开的页面使用。屏幕优先使用本机宋体，缺字时回退到自托管或 CDN 上的思源宋体。PDF 排版仍使用原字体。
+
 - **完整正文前缀 + 多模型提示缓存复用**：标注与朗读导演每组请求都携带同一份稳定完整的剧本正文前缀，充分命中 Anthropic / OpenAI / Gemini / 中转 Prompt Cache（对 GPT-6.2 等隐式缓存模型自动启用首块指令复放与进程内暖锚点记忆），兼顾全局剧情理解与长本成本控制。
 - **流式分块与自适应断点落盘**：首组小块先出结果、后续分块并发预取；标注进度按 12 → 24 → 48 → 96 条自适应节流落盘（慢速生成最长 30 秒落盘一次），异常中断后可无缝续标。
 - **示范朗读首句与重播**：优先用已排好的读法。导演尚未排到当前句时，按已有标注或原文中的语气、动作和前一句的问答关系先合成，套餐查询与按场排戏并行。首次播放支持边收边播，连读提前准备后两句。音频流中途不会切换读法。
@@ -121,7 +124,7 @@ pnpm run dev
 
 ## 项目结构与文件说明
 
-项目采用 pnpm 工作区组织（Node + Hono + Vite+ + Playwright），前后端均采用原生 ESM，前端免构建直接由服务端托管。
+项目采用 pnpm 工作区组织（Node + Hono + Vite+ + Playwright），前后端均采用原生 ESM，开发时可以直接运行前端源码，生产构建会打包并预压缩页面资源。
 
 ```text
 .
@@ -171,7 +174,7 @@ pnpm run dev
 │   │   ├── storage/             # KVStore / BlobStore 接口与原子落盘文件系统实现（FsStore / CachedStore / FsBlobStore）
 │   │   └── cli/                 # 离线/定时批处理脚本：分类标签回填（backfill-tags.ts）与制作信息回填（backfill-clutter.ts）
 │   └── test/                    # Vitest 单元测试与脱敏 fixtures（解析、标注、流式 JSON、提示缓存、Ultrafast、鉴权、存储等）
-├── public/                      # 免构建原生前端资源
+├── public/                      # 原生前端源码和静态资源
 │   ├── index.html               # 书架与阅读器单页入口（按需加载阅读器资源与字体）
 │   ├── login.html               # 登录页与功能预览卡片
 │   ├── admin.html               # 管理后台页面（6 大分区）
@@ -182,6 +185,7 @@ pnpm run dev
 ├── test/ui/                     # Playwright 端到端浏览器测试（登录、缓存头、流式分析、标注断流恢复）
 ├── packages/config/             # 工作区共享 TypeScript 基础配置（base.json / node.json）
 ├── scripts/                     # 运维与评估脚本
+│   ├── build-web.ts             # 按页面打包前端、生成预加载清单和压缩副本
 │   ├── deploy.sh                # 打包校验、本地 --dry-run 预演与远程上传触发脚本
 │   ├── deploy-activate.sh       # 生产端暂存依赖安装、冷启动自检、备份、systemd 切换与冒烟回滚
 │   └── eval-ai-prob.ts          # AI 率评审校准脚本（对照脱敏校准样例验证阈值）
@@ -201,7 +205,8 @@ pnpm run typecheck                      # TypeScript 类型检查（根目录 + 
 pnpm test                               # 运行 apps/server/test Vitest 业务回归测试
 pnpm exec playwright install chromium   # 首次运行浏览器测试前安装 Chromium
 pnpm run test:ui                        # 运行 test/ui Playwright 端到端测试（临时数据目录）
-pnpm run build                          # 构建 apps/server/dist/index.mjs
+pnpm run build                          # 构建 apps/server/dist/index.mjs 和 apps/server/dist/web/
+PIA_TEST_BUILD=1 pnpm run test:ui       # 在本地用临时数据验证上一步的生产构建
 pnpm run ready                          # 格式、静态检查、类型检查、单元测试、构建与 UI 测试全套验证
 ```
 

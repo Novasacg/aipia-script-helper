@@ -1,6 +1,5 @@
-import { readFile, stat } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { gzipSync } from "node:zlib";
 import { serve } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { Hono } from "hono";
@@ -16,7 +15,7 @@ import { AutoTagger } from "./core/auto-tag.ts";
 import { consolidateGeneratedCaches } from "./core/cache-cleanup.ts";
 import { migrateLegacySessionKeys } from "./core/users.ts";
 import { buildCsp } from "./http/csp.ts";
-import { etagMatches, weakEtag } from "./http/etag.ts";
+import { registerWebAssets } from "./http/web-assets.ts";
 import { parseFontAssetBase, rewriteFontCss } from "./http/font-assets.ts";
 
 const config = loadConfig(process.env);
@@ -25,8 +24,6 @@ const fontCdn = parseFontAssetBase(process.env.FONT_ASSET_BASE);
 if (process.env.FONT_ASSET_BASE?.trim() && !fontCdn) console.warn("⚠ FONT_ASSET_BASE 不是合法的 https 地址,字体继续走本机 /fonts/");
 const notoSerifScCss = await readFile("public/css/fonts-noto-serif-sc.css", "utf8");
 const fontAssetsCss = fontCdn ? rewriteFontCss(notoSerifScCss, fontCdn.base) : notoSerifScCss;
-const fontAssetsCssGzip = gzipSync(fontAssetsCss);
-const fontAssetsEtag = await weakEtag(fontAssetsCss);
 const csp = buildCsp({ fontOrigins: fontCdn ? [fontCdn.origin] : [] });
 const pdfWorkerCsp = [
   "default-src 'none'", "script-src 'self'",
@@ -59,71 +56,8 @@ const apiApp = createApp({
   blobs: new FsBlobStore(join(config.dataDir, "_blobs")),
 });
 
-function acceptsGzip(header: string | undefined): boolean {
-  if (!header) return false;
-  let gzipQ: number | undefined;
-  let starQ: number | undefined;
-  for (const part of header.split(",")) {
-    const [rawEnc, ...params] = part.trim().toLowerCase().split(";");
-    const enc = rawEnc?.trim();
-    if (enc !== "gzip" && enc !== "*") continue;
-    const qParam = params.find((p) => p.trim().startsWith("q="));
-    const q = qParam ? Number(qParam.trim().slice(2)) : 1;
-    if (!Number.isFinite(q)) continue;
-    if (enc === "gzip") gzipQ = q;
-    else starQ = q;
-  }
-  if (gzipQ !== undefined) return gzipQ > 0;
-  return (starQ ?? 0) > 0;
-}
-
 const VERSIONED_QUERY_RE = /^[A-Za-z0-9._-]{1,32}$/;
-const HTML_ROUTES: ReadonlyArray<readonly [string, string]> = [
-  ["/", "public/index.html"],
-  ["/index.html", "public/index.html"],
-  ["/login.html", "public/login.html"],
-  ["/admin.html", "public/admin.html"],
-  ["/studio.html", "public/studio.html"],
-];
-
-interface CachedHtmlAsset {
-  mtimeMs: number;
-  size: number;
-  raw: string;
-  gzip: ReturnType<typeof gzipSync>;
-  etag: string;
-}
-const htmlAssetCache = new Map<string, CachedHtmlAsset>();
-
-const htmlRefreshes = new Map<string, Promise<CachedHtmlAsset>>();
-
-function readHtmlAsset(filePath: string): Promise<CachedHtmlAsset> {
-  const pending = htmlRefreshes.get(filePath);
-  if (pending) return pending;
-  const refresh = refreshHtmlAsset(filePath).finally(() => htmlRefreshes.delete(filePath));
-  htmlRefreshes.set(filePath, refresh);
-  return refresh;
-}
-
-async function refreshHtmlAsset(filePath: string): Promise<CachedHtmlAsset> {
-  const st = await stat(filePath);
-  const cached = htmlAssetCache.get(filePath);
-  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached;
-  const raw = await readFile(filePath, "utf8");
-  const entry: CachedHtmlAsset = {
-    mtimeMs: st.mtimeMs,
-    size: st.size,
-    raw,
-    gzip: gzipSync(raw),
-    etag: await weakEtag(raw),
-  };
-  htmlAssetCache.set(filePath, entry);
-  return entry;
-}
-
 const server = new Hono();
-// 启用 gzip/deflate 响应压缩(Hono 内置规则自动跳过 text/event-stream SSE、304、小响应及音频/woff2)
-server.use("*", compress());
 // HTML 用 no-cache + 弱 ETag(每次校验、命中 304 零字节并放行 bfcache);
 // 带 ?v= 的 js/css(以及固定路径字体/vendor)启用 immutable 长期缓存,裸路径与异常响应保持短缓存/不缓存。
 // 内联脚本的 CSP 哈希在 http/csp.ts 中维护。
@@ -147,7 +81,7 @@ server.use("*", async (c, next) => {
   } else if (path === "/fonts/noto-serif-sc/pdf-glyphs-v1.json") {
     if (fontCdn) c.header("x-pia-font-base", fontCdn.base);
     c.header("cache-control", "public, max-age=300, stale-while-revalidate=86400");
-  } else if (path.startsWith("/fonts/") || path.startsWith("/css/fonts-") || path.startsWith("/js/vendor/")) {
+  } else if (path.startsWith("/assets/") || path.startsWith("/fonts/") || path.startsWith("/css/fonts-") || path.startsWith("/js/vendor/")) {
     c.header("cache-control", "public, max-age=31536000, immutable");
   } else if (path === "/css/font-assets.css" || path === "/favicon.svg" || path === "/apple-touch-icon.png") {
     c.header("cache-control", "public, max-age=86400, stale-while-revalidate=604800");
@@ -165,37 +99,10 @@ server.use("*", async (c, next) => {
     c.header("cache-control", "no-store");
   }
 });
-// 静态资源放在 API 路由之后注册,/api/* 不会落到这里。
+await registerWebAssets(server, join(import.meta.dirname, "web"), fontAssetsCss);
+// 动态接口和未构建的静态文件保留流式压缩，SSE、音频及 woff2 不做压缩。
+server.use("*", compress());
 server.route("/", apiApp);
-for (const [routePath, filePath] of HTML_ROUTES) {
-  server.get(routePath, async (c) => {
-    const asset = await readHtmlAsset(filePath);
-    c.header("content-type", "text/html; charset=utf-8");
-    c.header("etag", asset.etag);
-    c.header("vary", "Accept-Encoding");
-    if (etagMatches(c.req.header("if-none-match"), asset.etag)) {
-      return c.body(null, 304);
-    }
-    if (acceptsGzip(c.req.header("accept-encoding"))) {
-      c.header("content-encoding", "gzip");
-      return c.body(asset.gzip);
-    }
-    return c.body(asset.raw);
-  });
-}
-server.get("/css/font-assets.css", (c) => {
-  c.header("content-type", "text/css; charset=utf-8");
-  c.header("etag", fontAssetsEtag);
-  c.header("vary", "Accept-Encoding");
-  if (etagMatches(c.req.header("if-none-match"), fontAssetsEtag)) {
-    return c.body(null, 304);
-  }
-  if (acceptsGzip(c.req.header("accept-encoding"))) {
-    c.header("content-encoding", "gzip");
-    return c.body(fontAssetsCssGzip);
-  }
-  return c.body(fontAssetsCss);
-});
 server.use("*", serveStatic({ root: "./public" }));
 
 // 默认只监听本机，代理来源由 http/audit.ts 校验。

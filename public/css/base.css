@@ -81,6 +81,12 @@
   --font-shelf-serif: "PiaFigure", "PiaLatin", "PiaSong", "Songti SC", "Source Han Serif SC", "Source Han Serif CN", "Noto Serif CJK SC", "STSong", "SimSun", serif;
   --font-serif-weight: 500;
 }
+/* 仅屏幕阅读优先用本机宋体，无对应字形时按需下载思源宋体分片。打印和导出保持原字体。 */
+@media screen {
+  html[data-view="reader"], body.studio {
+    --font-serif: "PiaFigure", "PiaLatin", "Source Han Serif SC", "Source Han Serif CN", "Noto Serif CJK SC", "Songti SC", "STSong", "SimSun", "Noto Serif SC", serif;
+  }
+}
 :root[data-theme="light"] { color-scheme: light; }
 :root[data-theme="dark"] {
   color-scheme: dark;

@@ -1,5 +1,5 @@
 import { tokenSignature } from "./session.js?v=4";
-import { api } from "./api.js?v=43";
+import { api } from "./api.js?v=44";
 import { getToken } from "./settings.js?v=10";
 import { appendStatusBadges, bookFace, clearFailedCovers, updateCover } from "./book-cover.js?v=6";
 import * as shelfFilter from "./library-filter.js?v=6";
@@ -1086,8 +1086,29 @@ export function createShelf({
   }
 
   let listAbort = null;
+  let pendingList = null;
+  const findItem = (id) => libraryItems?.find((item) => String(item.id) === String(id));
+
+  // 直链和添加后的首次打开常与列表并发。后台等已有请求完成，仅在旧快照缺本时再补取。
+  async function ensureListed(id) {
+    const seq = listRequestSeq;
+    if (pendingList) await pendingList;
+    if (seq !== listRequestSeq || !appState.readerUnlocked || findItem(id)) return;
+    await refreshList();
+  }
+
+  function refreshList(prefetched = null, options = {}) {
+    // 返回书架或恢复可见时可以复用。增删后的刷新和手动重试始终启动新请求。
+    if (options.reusePending && pendingList) return pendingList;
+    const task = requestList(prefetched, options).finally(() => {
+      if (pendingList === task) pendingList = null;
+    });
+    pendingList = task;
+    return task;
+  }
+
   /** @param {Promise<unknown> | null} prefetched */
-  async function refreshList(prefetched = null, { quiet = false, manual = false } = {}) {
+  async function requestList(prefetched = null, { quiet = false, manual = false } = {}) {
     if (!appState.readerUnlocked) return;
     if (manual) {
       clearFailedCovers();
@@ -1109,6 +1130,7 @@ export function createShelf({
     const isCurrentRequest = () => appState.readerUnlocked && requestSeq === listRequestSeq;
     try {
       const pre = prefetched && typeof prefetched.then === "function" ? await prefetched : null;
+      if (!isCurrentRequest()) return;
       let res = pre ?? (await api.listScriptsConditional({ signal: ctrl.signal, etag: cachedListEtag }));
       if (!isCurrentRequest()) return;
       const cacheMatches304 = Boolean(libraryItems && res?.sentEtag && res.sentEtag === cachedListEtag);
@@ -1253,6 +1275,8 @@ export function createShelf({
     coverSyncPromise = null;
     coverSync?.stop();
     listRequestSeq++;
+    listAbort?.abort();
+    pendingList = null;
     libraryItems = sortedSource = sortedItems = null;
     listedItems = [];
     renderedRows.clear();
@@ -1404,7 +1428,7 @@ export function createShelf({
     readFilterFromUrl: shelfFilter.readFilterFromUrl,
     cachedEtag: () => cachedListEtag,
     hasHydratedItems: () => hydratedFromCache && Array.isArray(libraryItems),
-    findItem: (id) => libraryItems?.find((item) => String(item.id) === String(id)),
+    findItem, ensureListed,
     get lastSyncAt() { return lastListSyncAt; },
     get activitySeq() { return shelfActivitySeq; },
     get managing() { return shelfManaging; },

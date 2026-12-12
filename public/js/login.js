@@ -1,5 +1,5 @@
 import { takeExpiredReader } from "./session.js?v=4";
-import { api } from "./api.js?v=43";
+import { api } from "./api.js?v=44";
 import { getToken, setToken } from "./settings.js?v=10";
 import { initThemeToggle } from "./theme.js?v=7";
 import { trapFocus } from "./dialog.js?v=6";
@@ -72,15 +72,15 @@ function showLogin() {
     error.classList.add("is-pending");
     error.textContent = "登录中…";
     try {
-      const { token } = await api.login(name, pass, { signal: AbortSignal.timeout(20_000) });
+      const { token, slug } = await api.login(name, pass, { signal: AbortSignal.timeout(20_000) });
       setToken(token);
       if (!token || getToken() !== token) throw new Error("无法保存登录状态，请允许浏览器使用本地存储后重试");
       password.value = "";
       const resume = takeExpiredReader();
       if (expired && resume) {
-        // 登录响应只有昵称，必须用服务端的账号标识核对；无法确认时安全返回书架。
-        const me = await api.me({ silentAuth: true, signal: AbortSignal.timeout(5000) }).catch(() => null);
-        if (getToken() === token && me?.slug === resume.slug) target.hash = resume.hash;
+        // 仅按服务端确认的账号标识续读，旧版登录接口缺少标识时再补一次查询。
+        const account = slug ?? (await api.me({ silentAuth: true, signal: AbortSignal.timeout(5000) }).catch(() => null))?.slug;
+        if (getToken() === token && account === resume.slug) target.hash = resume.hash;
       }
       location.replace(target);
     } catch (e) {

@@ -34,11 +34,11 @@ archive="$stage/server.tgz"
 COPYFILE_DISABLE=1 tar czf "$archive" --exclude=node_modules --exclude='.DS_Store' --exclude='._*' \
   --exclude='*.bak*' --exclude='*.log' --exclude='.env' --exclude='.env.local' \
   apps/server/{package.json,tsconfig.json,vite.config.ts,src,dist,test} packages/config \
-  public scripts/{deploy.sh,deploy-activate.sh,eval-ai-prob.ts} test/ui \
+  public scripts/{deploy.sh,deploy-activate.sh,build-web.ts,eval-ai-prob.ts} test/ui \
   package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.json vite.config.ts playwright.config.ts \
   README.md .gitignore .env.example -C "$stage" RELEASE
 tar tzf "$archive" > "$stage/files"
-for file in apps/server/dist/index.mjs apps/server/src/cli/backfill-tags.ts public/index.html scripts/deploy-activate.sh pnpm-lock.yaml RELEASE; do
+for file in apps/server/dist/index.mjs apps/server/dist/web/index.html.br apps/server/dist/web/login.html.gz apps/server/src/cli/backfill-tags.ts public/index.html scripts/deploy-activate.sh pnpm-lock.yaml RELEASE; do
   grep -Fxq "$file" "$stage/files" || { echo "发布包缺少 $file" >&2; exit 1; }
 done
 if grep -Ev '^\.env\.example$' "$stage/files" | grep -E '(^|/)(node_modules|package-lock\.json|server-node\.ts|\.data|\.env(\..*)?)($|/)' >&2; then

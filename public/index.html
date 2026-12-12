@@ -11,12 +11,12 @@
 <template id="shelf-assets">
 <link rel="preconnect" href="https://static.aipiaxi.com">
 <link rel="dns-prefetch" href="https://static.aipiaxi.com">
-<link rel="stylesheet" href="/css/base.css?v=9">
+<link rel="stylesheet" href="/css/base.css?v=10">
 <link rel="stylesheet" href="/css/app.css?v=128">
 <link rel="stylesheet" href="/css/shelf.css?v=7">
-<link rel="modulepreload" href="/js/main.js?v=176">
-<link rel="modulepreload" href="/js/shelf.js?v=20">
-<link rel="modulepreload" href="/js/api.js?v=43">
+<link rel="modulepreload" href="/js/main.js?v=177">
+<link rel="modulepreload" href="/js/shelf.js?v=21">
+<link rel="modulepreload" href="/js/api.js?v=44">
 <link rel="modulepreload" href="/js/book-cover.js?v=6">
 <link rel="modulepreload" href="/js/library-filter.js?v=6">
 <link rel="modulepreload" href="/js/settings.js?v=10">
@@ -24,18 +24,18 @@
 <link rel="modulepreload" href="/js/request-scope.js?v=3">
 <link rel="modulepreload" href="/js/http.js?v=2">
 <link rel="modulepreload" href="/js/session.js?v=4">
-<script type="module" src="/js/main.js?v=176"></script>
+<script type="module" src="/js/main.js?v=177"></script>
 </template>
 <template id="reader-assets">
 <link id="reader-css" rel="stylesheet" href="/css/reader.css?v=3">
 <link id="site-fonts" rel="stylesheet" href="/css/font-assets.css?v=2" media="print">
-<link rel="modulepreload" href="/js/reader-controller.js?v=8">
-<link rel="modulepreload" href="/js/analysis-panel.js?v=19">
+<link rel="modulepreload" href="/js/reader-controller.js?v=9">
+<link rel="modulepreload" href="/js/analysis-panel.js?v=20">
 <link rel="modulepreload" href="/js/reader.js?v=20">
 <link rel="modulepreload" href="/js/annotations.js?v=24">
 <link rel="modulepreload" href="/js/roles.js?v=4">
 <link rel="modulepreload" href="/js/reader-font.js?v=6">
-<link rel="modulepreload" href="/js/tts.js?v=40">
+<link rel="modulepreload" href="/js/tts.js?v=41">
 <link rel="modulepreload" href="/js/tts-stream.js?v=1">
 <link rel="modulepreload" href="/js/bgm.js?v=6">
 <link rel="modulepreload" href="/js/dialog.js?v=6">
@@ -45,7 +45,25 @@
   try { token = JSON.parse(localStorage.getItem('pia.token')); } catch {}
   if (typeof token !== 'string' || !token) {
     document.documentElement.hidden = true;
-    location.replace('/login.html' + location.search + location.hash);
+    var target = '/login.html' + location.search + location.hash;
+    var login = document.getElementById('login-assets');
+    if (!login) {
+      location.replace(target);
+      return;
+    }
+    history.replaceState(null, '', target);
+    document.title = '登录 · 走本记';
+    var loginEntry = login.content.querySelector('script');
+    loginEntry.remove();
+    document.head.append(login.content);
+    document.addEventListener('DOMContentLoaded', function () {
+      document.body.replaceChildren(document.getElementById('login-view').content);
+      document.documentElement.hidden = false;
+      var module = document.createElement('script');
+      module.type = 'module';
+      module.src = loginEntry.src;
+      document.head.append(module);
+    }, { once: true });
     return;
   }
   var rawHash = (location.hash || '').slice(1);
@@ -70,13 +88,13 @@
     sig: tokenSig,
     scriptsEtag: cachedEtag,
     me: q(fetch('/api/me', { headers: h })),
-    scripts: q(fetch('/api/scripts', { headers: sh })),
+    scripts: q(fetch('/api/scripts', { headers: sh, priority: isReader ? 'low' : 'high' })),
     vocab: q(fetch('/api/tags/vocabulary', { headers: h, priority: 'low' })),
   };
   if (rawHash && /^[\w-]+$/.test(rawHash)) {
     var id = encodeURIComponent(rawHash);
     boot.scriptId = rawHash;
-    boot.script = q(fetch('/api/scripts/' + id, { headers: h }));
+    boot.script = q(fetch('/api/scripts/' + id, { headers: h, priority: 'high' }));
     boot.annotations = q(fetch('/api/annotations/' + id, { headers: h, signal: AbortSignal.timeout(20000) }));
     boot.analysis = q(fetch('/api/analysis/' + id, { headers: h }));
   }

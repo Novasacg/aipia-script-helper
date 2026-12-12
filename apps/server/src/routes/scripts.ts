@@ -21,7 +21,7 @@ import {
   ArticleNotFoundError,
   hasScriptBody,
   ingestPublicArticle,
-  listLibraryScripts,
+  libraryScriptsJson,
   loadScript,
 } from "../core/script-service.ts";
 import { scriptView } from "../http/views.ts";
@@ -42,10 +42,7 @@ export function scriptRoutes(deps: AppDeps): Hono<AppEnv> {
 
   // 列表只返回当前用户书架里的剧本;全局缓存池留给管理员后台审阅。
   app.get("/", async (c) => {
-    const list = (await listLibraryScripts(store, c.get("identity").slug)).map(
-      ({ paragraphCount: _paragraphCount, fetchedAt: _fetchedAt, ...shelfItem }) => shelfItem,
-    );
-    const body = JSON.stringify(list);
+    const body = await libraryScriptsJson(store, c.get("identity").slug);
     const etag = await weakEtag(body);
     c.header("cache-control", "private, no-cache");
     c.header("vary", "Authorization, Accept-Encoding");
@@ -66,6 +63,8 @@ export function scriptRoutes(deps: AppDeps): Hono<AppEnv> {
     const id = typeof body.url === "number" || typeof body.url === "string" ? extractArticleId(String(body.url)) : null;
     if (!id) return c.json({ error: "请输入剧本本号或 aipiaxi 详情页链接" }, 400);
 
+    // 书架添加后会通过详情接口获取正文和进度，按需只回传本号与标题。
+    const addView = (doc: ScriptDoc) => body.summaryOnly === true ? { id: doc.id, title: doc.title } : scriptView(doc);
     const detail = browserDetail && typeof browserDetail === "object" ? browserDetail : null;
     const photo = detail && "id" in detail && "photo" in detail ? parseCoverUrl(detail.photo) : undefined;
     const generation = photo !== undefined ? await captureScriptGeneration(store, id) : null;
@@ -84,7 +83,7 @@ export function scriptRoutes(deps: AppDeps): Hono<AppEnv> {
         if (existing && hasScriptBody(existing)) {
           await finishLibraryAdd();
           await recordAction(store, c, "add-script", `${existing.title}(${id})·缓存`);
-          return c.json({ ...scriptView(existing), fromCache: true });
+          return c.json({ ...addView(existing), fromCache: true });
         }
       }
       // 旧版页面不认识这个 code,会把 error 显示出来
@@ -98,7 +97,7 @@ export function scriptRoutes(deps: AppDeps): Hono<AppEnv> {
       });
       await finishLibraryAdd();
       await recordAction(store, c, "add-script", `${doc.title}(${id})${written ? "" : "·保留已有版本"}`);
-      return c.json(written ? scriptView(doc) : { ...scriptView(doc), fromCache: true, kept: true });
+      return c.json(written ? addView(doc) : { ...addView(doc), fromCache: true, kept: true });
     } catch (err) {
       if (err instanceof ScriptUnavailableError) {
         return c.json({ error: err.message }, 404);

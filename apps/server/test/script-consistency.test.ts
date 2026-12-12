@@ -143,6 +143,38 @@ test("书架枚举后条目消失则跳过，全库列表只列一次 script 键
   assert.equal(list.mock.calls.filter(([ns]) => ns === "script:").length, 1);
 });
 
+test("书架按精确本号查找共享索引，跳过相近本号，封面变更后立即刷新 ETag", async () => {
+  const store = new MemoryStore();
+  for (const id of ["1", "11", "110"]) {
+    await seed(store, id);
+    if (id !== "110") await addToLibrary(store, slug, id);
+  }
+  await putJson(store, "ann:110:v4:other", {});
+  await putJson(store, "tags:110", { era: "modern", genres: ["drama"] });
+  await putJson(store, "cover:110", { url: "other" });
+  await putJson(store, "tags:11", { era: "ancient", genres: ["sad"] });
+  await putJson(store, "cover:1", { url: "first" });
+  const app = createApp({ store, config });
+  const headers = { authorization: "Bearer local" };
+  const reads = vi.spyOn(store, "get");
+  const first = await app.request("/api/scripts", { headers });
+  const etag = first.headers.get("etag");
+  assert.ok(etag);
+  const shelf = await first.json() as Array<{ id: string; cover?: string; tags: { era: string } | null }>;
+  const byId = new Map(shelf.map(item => [item.id, item]));
+  assert.equal(byId.size, 2);
+  assert.equal(byId.get("1")?.cover, "first");
+  assert.equal(byId.get("1")?.tags, null);
+  assert.equal(byId.get("11")?.cover, undefined);
+  assert.equal(byId.get("11")?.tags?.era, "ancient");
+  assert.deepEqual(reads.mock.calls.map(([key]) => key).filter(key => /^(?:ann(?:-meta)?|tags|cover):/.test(key)).sort(),
+    ["cover:1", "tags:11"]);
+  await putJson(store, "cover:1", { url: "second" });
+  const changed = await app.request("/api/scripts", { headers: { ...headers, "if-none-match": etag } });
+  assert.equal(changed.status, 200);
+  assert.notEqual(changed.headers.get("etag"), etag);
+});
+
 test("同用户并发列表共享读取，写入后不复用旧请求，结果互不污染", async () => {
   const store = new MemoryStore();
   await seed(store);

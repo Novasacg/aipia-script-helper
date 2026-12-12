@@ -151,4 +151,9 @@ await saveSettings(store, {
   ],
   assignments: { analysis: "stream", annotate: "ann-stream" },
 });
-await import("../../apps/server/src/index.ts");
+if (process.env.PIA_TEST_BUILD === "1") {
+  const entry = "../../apps/server/dist/index.mjs";
+  await import(entry);
+} else {
+  await import("../../apps/server/src/index.ts");
+}

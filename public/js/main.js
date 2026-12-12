@@ -1,17 +1,19 @@
 import { logoutAllSessions, rememberAccount, saveExpiredReader } from "./session.js?v=4";
-import { HttpError, api, fetchAipiaxiDetail, setUnauthorizedHandler, uploadFileSSE } from "./api.js?v=43";
+import { HttpError, api, fetchAipiaxiDetail, setUnauthorizedHandler, uploadFileSSE } from "./api.js?v=44";
 import { createRequestScope } from "./request-scope.js?v=3";
 import { getAnnPrefs, getToken, setReadingAccount, setToken } from "./settings.js?v=10";
 import { initThemeSegments } from "./theme.js?v=7";
-import { createShelf, scriptRef } from "./shelf.js?v=20";
+import { createShelf, scriptRef } from "./shelf.js?v=21";
 
 // 非首屏模块(阅读器控制器、引导、书签与确认弹窗)按需懒加载,保持书架首屏轻量
-const loadReaderController = () => import("./reader-controller.js?v=8");
+const loadReaderController = () => import("./reader-controller.js?v=9");
 const loadOnboarding = () => import("./onboarding.js?v=5");
 const loadBookmarklet = () => import("./bookmarklet.js?v=8");
 const loadDialog = () => import("./dialog.js?v=6");
 
-const READER_CSS_HREF = "/css/reader.css?v=3";
+const READER_CSS_HREF = document.getElementById("reader-css")?.href
+  ?? document.getElementById("reader-assets")?.content?.getElementById("reader-css")?.getAttribute("href")
+  ?? "/css/reader.css?v=3";
 const SITE_FONTS_HREF = "/css/font-assets.css?v=2";
 
 const $ = (id) => document.getElementById(id);
@@ -119,6 +121,11 @@ function ensureReader() {
   ensureReaderFonts();
   const stylesP = ensureReaderStyles();
   if (readerCtrl) return stylesP.then(() => readerCtrl);
+  // 从书架进入时复用直链的模块清单，入口还在下载就能并行取依赖。直链启动时模板已经移空。
+  if (!readerCtrlPromise) {
+    const modules = $("reader-assets")?.content?.querySelectorAll('link[rel="modulepreload"]');
+    if (modules?.length) document.head.append(...modules);
+  }
   readerCtrlPromise ??= Promise.all([stylesP, loadReaderController()])
     .then(([, { createReaderController }]) => {
       const ctrl = createReaderController({
@@ -288,7 +295,7 @@ function goLibrary() {
   }
   clearCurrent({ clearHash: true });
   setView("library");
-  void shelf.refreshList();
+  void shelf.refreshList(null, { reusePending: true });
 }
 
 /** 打开剧本:并行拉取正文/标注/分析、阅读器样式与控制器,样式就绪后再切换视图防 FOUC */
@@ -301,9 +308,9 @@ async function openScript(id) {
   const stylesP = ensureReaderStyles();
   const ctrlP = ensureReader();
   ctrlP.catch(() => {});
-  const scriptP = pre?.scriptP ?? readerScope.run(readerToken, (signal) => api.getScript(id, { signal }));
+  const scriptP = pre?.scriptP ?? readerScope.run(readerToken, (signal) => api.getScript(id, { signal, priority: "high" }));
   const annP = pre?.annP ?? settle(readerScope.run(readerToken, (signal) => api.getAnnotations(id, { signal })));
-  const anaP = pre?.anaP ?? settle(readerScope.run(readerToken, (signal) => api.getAnalysis(id, { signal })));
+  const anaP = pre?.anaP ?? settle(readerScope.run(readerToken, (signal) => api.getAnalysis(id, { signal, priority: "low" })));
   // 防止在 stylesP/ctrlP 先失败时触发 unhandledrejection
   scriptP.catch(() => {});
 
@@ -363,7 +370,7 @@ async function openScript(id) {
     return;
   }
   if (!readerScope.isCurrent(readerToken)) return;
-  await ctrl.finishOpenScript({ id, readerToken, known, scriptP, annP, anaP });
+  await ctrl.finishOpenScript({ id, readerToken, scriptP, annP, anaP });
 }
 
 /** 输入框:粘贴本号/链接即可添加;输入文字则在书架里搜索 */
@@ -396,12 +403,13 @@ async function fetchScript() {
   const startActivity = shelf.activitySeq;
   const session = getToken();
   try {
-    const doc = await api.addScript(query).catch(async (err) => {
+    // 添加只需要标题和本号，进入阅读器时再取一次带进度、标签和制作信息的完整正文。
+    const doc = await api.addScript(query, { summaryOnly: true }).catch(async (err) => {
       // 服务器没有这个本(服务器不连爱Pia戏):浏览器自己去取详情,再交给服务器入库
       if (!(err instanceof HttpError) || err.code !== "fetch_in_browser") throw err;
       const detail = await fetchAipiaxiDetail(ref.id);
       if (getToken() !== session) throw new DOMException("Session changed", "AbortError");
-      return api.addScriptFromBrowser(query, detail);
+      return api.addScriptFromBrowser(query, detail, { summaryOnly: true });
     });
     if (input.value.trim() === query) input.value = "";
     void shelf.refreshList();
@@ -1159,7 +1167,7 @@ function init() {
     } else if (appState.readerUnlocked && currentView() === "reader") {
       readerCtrl?.onResumeVisibility();
     } else if (appState.readerUnlocked && currentView() === "library" && Date.now() - shelf.lastSyncAt >= 5000) {
-      void shelf.refreshList(null, { quiet: true });
+      void shelf.refreshList(null, { quiet: true, reusePending: true });
     }
   });
   const initialToken = getToken();
@@ -1179,7 +1187,7 @@ function init() {
       appState.readerUnlocked = true;
       syncViewInert();
       renderMe(me);
-      if (currentView() === "library") void shelf.refreshList(null, { quiet: true });
+      if (currentView() === "library") void shelf.refreshList(null, { quiet: true, reusePending: true });
     } catch (err) {
       if (appState.handlingUnauthorized || getToken() !== token) return;
       const message = err instanceof TypeError ? "无法连接服务器,请确认网络后重试" : "会话校验失败,请稍后重试";

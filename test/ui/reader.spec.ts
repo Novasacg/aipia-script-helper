@@ -112,6 +112,7 @@ test("首页零字体零阅读器负担、延迟 /api/me 仍先渲染快照并�
     expect(requestedOnShelf).not.toContain(forbidden);
   }
   expect(requestedOnShelf.filter((p) => p.startsWith("/fonts/"))).toEqual([]);
+  expect(requestedOnShelf.filter((p) => p.startsWith("/assets/reader-"))).toEqual([]);
 
   // 首屏前两张封面使用 eager + fetchpriority=high，折叠外封面保持 lazy
   const firstImg = page.locator("#script-list li[data-id] .cover img").first();
@@ -156,8 +157,12 @@ test("首页零字体零阅读器负担、延迟 /api/me 仍先渲染快照并�
   await expect(page.locator("#reader .dialogue")).toContainText("开场台词");
   await expect(page.locator("#reader-css")).toHaveCount(1);
   await expect(page.locator("#site-fonts")).toHaveAttribute("media", "all");
-  expect(readerRequests).toContain("/css/reader.css");
-  expect(readerRequests).toContain("/js/reader-controller.js");
+  expect(readerRequests).toContainEqual(
+    expect.stringMatching(/^\/(css\/reader|assets\/reader-[\w-]+)\.css$/),
+  );
+  expect(readerRequests).toContainEqual(
+    expect.stringMatching(/^\/(js\/reader-controller|assets\/reader-controller-[\w-]+)\.js$/),
+  );
   expect(readerRequests).toContain("/css/font-assets.css");
   expect(pageErrors).toEqual([]);
   expect(consoleErrors.filter((m) => /Content Security Policy|Refused to/i.test(m))).toEqual([]);

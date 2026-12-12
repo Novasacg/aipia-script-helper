@@ -1,4 +1,5 @@
 import type { KVStore } from "../storage/types.ts";
+import { containsKey, keysWithPrefix } from "../storage/sorted-keys.ts";
 import { getJson, putJson } from "../storage/types.ts";
 import type { ArticleRecord, ScriptDoc, ScriptSource, ScriptSummary } from "../types.ts";
 import { withExternalContentRefreshLock } from "./external-content-refresh.ts";
@@ -342,32 +343,20 @@ async function summarize(store: KVStore, ids: string[], knownKeys?: string[]): P
     store.list("tags:"),
     store.list("cover:"),
   ]);
-  const annByScript = new Map<string, string[]>();
-  const annPrefix = "ann:";
-  for (const key of annKeys) {
-    const sep = key.indexOf(":", annPrefix.length);
-    if (sep <= annPrefix.length) continue;
-    const sid = key.slice(annPrefix.length, sep);
-    const list = annByScript.get(sid);
-    if (list) list.push(key);
-    else annByScript.set(sid, [key]);
-  }
-  const scriptKeySet = new Set(scriptKeys);
-  const tagKeySet = new Set(tagKeys);
-  const coverKeySet = new Set(coverKeys);
+  // 索引已排序，只二分查询书架上的本号，避免每次读取都为全站键重新建表。
   const results = Array.from<ScriptSummary | null>({ length: ids.length }).fill(null);
   let cursor = 0;
   const worker = async () => {
     while (cursor < ids.length) {
       const idx = cursor++;
       const id = ids[idx]!;
-      const meta = await loadScriptSummaryMeta(store, id, scriptKeySet.has(scriptKey(id)));
+      const meta = await loadScriptSummaryMeta(store, id, !!knownKeys || containsKey(scriptKeys, scriptKey(id)));
       if (!meta) continue;
       // 「已标注」徽章和打开剧本时能否命中缓存一致(任何模型标的都算)
       const [hasAnnotations, tags, cover] = await Promise.all([
-        hasCurrentAnnotationCacheForMeta(store, meta, annByScript.get(meta.id) ?? []),
-        tagKeySet.has(tagKey(meta.id)) ? loadTags(store, meta.id) : Promise.resolve(null),
-        coverKeySet.has(coverKey(meta.id)) ? loadCover(store, meta.id) : Promise.resolve(null),
+        hasCurrentAnnotationCacheForMeta(store, meta, keysWithPrefix(annKeys, `ann:${meta.id}:`)),
+        containsKey(tagKeys, tagKey(meta.id)) ? loadTags(store, meta.id) : null,
+        containsKey(coverKeys, coverKey(meta.id)) ? loadCover(store, meta.id) : null,
       ]);
       results[idx] = {
         ...scriptMetaToBase(meta),
@@ -391,7 +380,7 @@ export async function listAllScripts(store: KVStore): Promise<ScriptSummary[]> {
 }
 
 /** 某用户书架里的剧本,按云端最近活跃时间(最近阅读/加入)降序,并附带云端阅读进度。 */
-export async function listLibraryScripts(
+function sharedLibraryScripts(
   store: KVStore,
   slug: string,
 ): Promise<ScriptSummary[]> {
@@ -404,8 +393,18 @@ export async function listLibraryScripts(
     });
     reads.set(slug, flight);
   }
-  // 调用方可独立排序、修改嵌套进度和标签，不影响其他读者或摘要缓存。
-  return structuredClone(await flight);
+  return flight;
+}
+
+/** 调用方可独立排序、修改嵌套进度和标签，不影响其他读者或摘要缓存。 */
+export async function listLibraryScripts(store: KVStore, slug: string): Promise<ScriptSummary[]> {
+  return structuredClone(await sharedLibraryScripts(store, slug));
+}
+
+/** HTTP 书架只读快照，直接序列化，不再深拷贝全部标签、角色和进度。 */
+export async function libraryScriptsJson(store: KVStore, slug: string): Promise<string> {
+  const list = await sharedLibraryScripts(store, slug);
+  return JSON.stringify(list.map(({ paragraphCount: _count, fetchedAt: _date, ...item }) => item));
 }
 
 async function readLibraryScripts(store: KVStore, slug: string): Promise<ScriptSummary[]> {

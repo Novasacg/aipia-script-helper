@@ -53,6 +53,21 @@ for (const [label, patch] of [
   });
 }
 
+test("登录响应直接带回与会话一致的 slug，兼容账号改名", async () => {
+  const store = new MemoryStore();
+  const user = await account(store);
+  await updateUser(store, user.slug, { name: "Renamed" });
+  const app = createApp({ store, config });
+  const response = await app.request("/api/login", {
+    method: "POST", body: JSON.stringify({ username: "RENAMED", password: input.password }),
+  });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("cache-control"), "private, no-store");
+  const { token, slug } = await response.json() as { token: string; slug: string };
+  assert.equal(slug, user.slug);
+  assert.equal((await authenticate(store, config, token))?.slug, slug);
+});
+
 test("验密尚未结束时重置密码，登录请求拒绝签发旧密码会话", async (t) => {
   const store = new MemoryStore();
   const user = await account(store);

@@ -1,21 +1,21 @@
 import { cleanDescription } from "./http.js?v=2";
-import { HttpError, annotateSSE, api, watchAnnotationSSE } from "./api.js?v=43";
+import { HttpError, annotateSSE, api, watchAnnotationSSE } from "./api.js?v=44";
 import { getMyRoles, getRoleSpeeds, getRoleVoices, getToken, setMyRoles } from "./settings.js?v=10";
-import { validReadPos } from "./shelf.js?v=20";
+import { validReadPos } from "./shelf.js?v=21";
 import {
   applyAnnPrefsState, applyAnnotations, clearLineToggle, initAnnotationControls, setLinePlayer, syncAnnotationToggles,
 } from "./annotations.js?v=24";
 import { applyMyRoles, renderScript } from "./reader.js?v=20";
 import { renderRoleChips, roleColor } from "./roles.js?v=4";
 import { initReaderBold, initReaderFontSize } from "./reader-font.js?v=6";
-import { createAnalysisPanel } from "./analysis-panel.js?v=19";
-import { annotationsChanged, handleTtsKey, isSpeakable, playFrom, refreshLinePlayer, stopLineAudio, toggleLine } from "./tts.js?v=40";
+import { createAnalysisPanel } from "./analysis-panel.js?v=20";
+import { annotationsChanged, handleTtsKey, isSpeakable, playFrom, refreshLinePlayer, stopLineAudio, toggleLine } from "./tts.js?v=41";
 import { createBgmPlayer } from "./bgm.js?v=6";
 
-const loadPrintExport = () => import("./print-export.js?v=42");
+const loadPrintExport = () => import("./print-export.js?v=43");
 const loadPromptDialog = () => import("./prompt-dialog.js?v=9");
 const loadTagDialog = () => import("./tag-dialog.js?v=8");
-const loadVoices = () => import("./voices.js?v=41");
+const loadVoices = () => import("./voices.js?v=42");
 const loadOutlineDialog = () => import("./outline-dialog.js?v=7");
 
 // 按正文顺序找第一个满足条件的下标，未命中时返回长度。
@@ -253,7 +253,7 @@ export function createReaderController({
     await applyLoadedAnnotations(doc, readerToken, annP);
   }
 
-  async function finishOpenScript({ id, readerToken, known, scriptP, annP, anaP }) {
+  async function finishOpenScript({ id, readerToken, scriptP, annP, anaP }) {
     try {
       const doc = await scriptP;
       if (!readerScope.isCurrent(readerToken)) return;
@@ -268,8 +268,9 @@ export function createReaderController({
       // 后退/前进触发的打开(此时 location.hash 已等于目标)不再入栈,天然防循环。
       const hash = "#" + encodeURIComponent(id);
       if (location.hash !== hash) history.pushState(null, "", hash);
-      // 书架里已有这本就不必再扫一遍全书架;只有新打开的分享链接才刷新书架
-      if (!known) void shelf.refreshList();
+      // 发布前打开的旧书架可能还没加载阅读器，兼容其原始接口。
+      if (shelf.ensureListed) void shelf.ensureListed(doc.id);
+      else if (!shelf.findItem(doc.id)) void shelf.refreshList();
 
       await Promise.all([
         applyLoadedAnnotations(doc, readerToken, annP, { restorePos: true, initialPos }),

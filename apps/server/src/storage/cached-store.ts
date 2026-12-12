@@ -1,4 +1,5 @@
 import type { KVStore } from "./types.ts";
+import { containsKey, keysWithPrefix } from "./sorted-keys.ts";
 
 export interface CachedStoreOptions {
   /** 缓存值总字符数预算(粗略按 UTF-16 2 字节折算),默认 64 MB */
@@ -39,18 +40,6 @@ function namespaceOf(keyOrPrefix: string): string {
 
 function approxBytes(value: string | null): number {
   return value === null ? 64 : value.length * 2 + 64;
-}
-
-/** KVStore 以 UTF-16 字典序排列。上界跳过整个前缀区间，包括含 U+FFFF 的键。 */
-function lowerBound(keys: string[], prefix: string, upper = false): number {
-  let lo = 0;
-  let hi = keys.length;
-  while (lo < hi) {
-    const mid = lo + Math.floor((hi - lo) / 2);
-    if (keys[mid] < prefix || (upper && keys[mid].startsWith(prefix))) lo = mid + 1;
-    else hi = mid;
-  }
-  return lo;
 }
 
 /**
@@ -101,8 +90,7 @@ export class CachedStore implements KVStore {
   private invalidateList(ns: string, putKey?: string): void {
     if (!ns) return;
     const cached = this.lists.get(ns);
-    if (putKey && cached && cached.expiresAt > Date.now() &&
-        cached.keys[lowerBound(cached.keys, putKey)] === putKey) return;
+    if (putKey && cached && cached.expiresAt > Date.now() && containsKey(cached.keys, putKey)) return;
     this.lists.delete(ns);
     this.inflightLists.delete(ns);
   }
@@ -232,7 +220,7 @@ export class CachedStore implements KVStore {
     const sliceKeys = (all: string[]) =>
       prefix.length === ns.length + 1
         ? all.slice()
-        : all.slice(lowerBound(all, prefix), lowerBound(all, prefix, true));
+        : keysWithPrefix(all, prefix);
     const hit = this.lists.get(ns);
     if (hit) {
       if (hit.expiresAt === Infinity || Date.now() < hit.expiresAt) {

@@ -577,7 +577,7 @@ test("标签弹窗加载失败可见，审核成功后刷新失败不会误报�
   let reads = 0;
   let accepted = false;
   const row = { id: "962001", title: "审核样本", dialogueCount: 10, fetchedAt: "2026-01-01" };
-  await page.route("**/js/tag-dialog.js?*", (r) => r.abort());
+  await page.route(/\/(js\/tag-dialog\.js\?|assets\/tag-dialog-[\w-]+\.js$)/, (r) => r.abort());
   await page.route("**/api/admin/scripts", (r) =>
     ++reads === 1
       ? r.fulfill({ json: [row] })

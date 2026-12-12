@@ -162,6 +162,28 @@ test("空白/分隔线不能入库，历史空壳可被书签与公开详情修�
   assert.equal((await loadScript(store, "1"))?.paragraphs[0].text, "修复。");
 });
 
+test("添加剧本可只取摘要，保留缓存与保护状态，默认仍回传完整正文", async () => {
+  const store = new MemoryStore();
+  const app = createApp({ store, config });
+  const add = async (body: Record<string, unknown>) => {
+    const res = await app.request(body.detail ? "/api/scripts/from-browser" : "/api/scripts", {
+      method: "POST", headers, body: JSON.stringify({ url: "1", ...body }),
+    });
+    assert.equal(res.status, 200);
+    return res.json();
+  };
+  const detail = { id: 1, name: "测试本", content: "<p>第一次见面。</p>" };
+  const summary = { id: "1", title: detail.name };
+  assert.deepEqual(await add({ summaryOnly: true, detail }), summary);
+  assert.deepEqual(await add({ summaryOnly: true }), { ...summary, fromCache: true });
+  const full = await add({}) as { paragraphs: { text: string }[] };
+  assert.equal(full.paragraphs[0].text, "第一次见面。");
+  await ingestPage(store, { id: "1", source: "upload", fullHtml: "<title>上传版</title>" + html("<p>全文。</p>") });
+  assert.deepEqual(await add({ summaryOnly: true, detail, refresh: true }), {
+    id: "1", title: "上传版", fromCache: true, kept: true,
+  });
+});
+
 test("并发首次添加保留完整版，普通刷新禁止截断和明显缩水，明确覆盖可替换", async () => {
   const store = new MemoryStore();
   const article = (n: number, chars: number) => ({

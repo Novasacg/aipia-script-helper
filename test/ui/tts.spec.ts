@@ -354,8 +354,10 @@ test("短句不足启动缓冲时收齐便播，播完能自动接上已预取�
   await page.locator("#start").click();
   await page.waitForFunction(() => window.signal !== undefined);
   await page.evaluate(() => window.releaseBody());
+  // 首句开播就应预取 b。轮询看到 b 播放时，c 的标注宽限期可能已经结束。
+  await expect.poll(() => calls).toEqual(["a", "pre:b"]);
   await expect.poll(() => plays(page)).toEqual(["mse", "b-2.wav"]);
-  expect(calls).toEqual(["a", "pre:b"]);
+  await expect.poll(() => calls).toEqual(["a", "pre:b", "pre:c"]);
   await expect(page.locator("#error")).toBeEmpty();
 });
 

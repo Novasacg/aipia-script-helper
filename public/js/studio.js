@@ -12,6 +12,11 @@ import { HttpError, readJsonResponse } from "./http.js?v=2";
  * 音频一律带登录头取回再用 Blob 地址播放,不新增免登录的音频路由。
  */
 const $ = (id) => document.getElementById(id);
+// 中文分片字体表不阻塞制作台首屏和鉴权。
+const fonts = $("site-fonts");
+if (fonts?.sheet) fonts.media = "all";
+else fonts?.addEventListener("load", () => { fonts.media = "all"; }, { once: true });
+
 const API = "/api/admin/studio";
 const SCENE_W = 340;
 /** 场次之间留一条道放风格节点(节点宽 200) */

@@ -542,7 +542,7 @@ async function readPicture(src, mono, signal) {
 
 async function typeset(job, { signal, onCancel } = {}) {
   if (signal?.aborted) throw new ExportCancelledError();
-  const worker = new Worker(new URL("./pdf-worker.js?v=6", import.meta.url));
+  const worker = new Worker("/js/pdf-worker.js?v=6");
   let onAbort = null;
   try {
     return await new Promise((resolve, reject) => {
@@ -657,8 +657,8 @@ async function loadPdfLibs() {
   // jspdf.browser.js 为 esbuild 自包含包(无 @babel/runtime 等裸导入);html2canvas 本身是纯 ESM。
   // 动态 import 带 ?v= 防浏览器把历史 404 缓存成失败的 module graph。
   const [{ jsPDF }, html2canvasMod] = await Promise.all([
-    import("./vendor/jspdf.browser.js?v=1"),
-    import("./vendor/html2canvas.esm.js?v=1"),
+    import("/js/vendor/jspdf.browser.js?v=1"),
+    import("/js/vendor/html2canvas.esm.js?v=1"),
   ]);
   const html2canvas = html2canvasMod.default || html2canvasMod;
   if (typeof jsPDF !== "function" || typeof html2canvas !== "function") {

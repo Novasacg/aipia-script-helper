@@ -21,6 +21,10 @@ done
 grep -Fqx "ExecStart=$node --env-file=.env apps/server/dist/index.mjs" "$backup/units/pia.service.new"
 grep -Fq "ExecStart=$node --env-file=.env apps/server/src/cli/backfill-tags.ts" "$backup/units/pia-tag-backfill.service.new"
 grep -Fq "ExecStart=$node --env-file=.env apps/server/src/cli/backfill-clutter.ts" "$backup/units/pia-tag-backfill.service.new"
+# 仅保留上一版的哈希资源，已打开的页面在本次发布后仍能按需加载阅读器等模块。
+if [[ -d apps/server/dist/web/assets ]]; then
+  cp -a --reflink=auto apps/server/dist/web/assets "$stage/apps/server/dist/web/previous"
+fi
 chown -R ubuntu:ubuntu "$stage"
 (cd "$stage" && sudo -u ubuntu env PATH="$(dirname "$node"):$PATH" npx --yes "$manager" install --prod --frozen-lockfile --ignore-scripts)
 [[ -d $stage/node_modules && -f $stage/apps/server/dist/index.mjs ]]
@@ -42,7 +46,15 @@ for i in {1..50}; do
 done
 ((healthy)) || { echo "暂存服务健康检查未通过，中止发布" >&2; exit 1; }
 kill -0 "$pid"
-curl --connect-timeout 2 --max-time 5 -fsS -o /dev/null http://127.0.0.1:18479/
+# 用真实构建验证首屏脚本与预压缩，缺少资源时在切换前中止。
+curl --connect-timeout 2 --max-time 5 -fsS http://127.0.0.1:18479/ > "$temp/index.html"
+for entry in login main reader-controller; do
+  asset=$(grep -oE "/assets/${entry}-[a-zA-Z0-9_-]+\.js" "$temp/index.html" | head -1)
+  [[ -n "$asset" ]]
+  curl --connect-timeout 2 --max-time 5 -fsS -H 'Accept-Encoding: br' -D "$temp/headers" -o "$temp/body" "http://127.0.0.1:18479$asset"
+  grep -qi '^content-encoding: br' "$temp/headers"
+  cmp "$temp/body" "apps/server/dist/web$asset.br"
+done
 CHECK
 )
 files=(apps packages public scripts test node_modules package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.json vite.config.ts playwright.config.ts README.md .gitignore .env.example RELEASE)

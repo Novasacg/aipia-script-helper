@@ -139,7 +139,7 @@ export function authRoutes(deps: AppDeps): Hono<AppEnv> {
       }
       // 记录登录地区(用于账号共享检测)+ 审计日志;失败不影响登录
       recordLogin(store, { slug: user.slug, name: user.name }, ip === "unknown" ? "" : ip, deps.config.geoIpEnabled).catch(() => {});
-      return c.json({ token, name: user.name, isAdmin: user.isAdmin });
+      return c.json({ token, slug: user.slug, name: user.name, isAdmin: user.isAdmin });
     } finally {
       verifying--;
       release(userInFlight, userKey);
