@@ -229,7 +229,7 @@ button.full { display: block; width: 100%; margin-top: 8px; }
 .tag-sub { --tag-color: var(--sub); }
 
 /* 提示条:屏幕底部居中;带「撤销/打开/查看」时可点 */
-#status, #admin-status, #toast, .toast {
+#status-stack, #admin-status, #toast, .toast {
   position: fixed; left: 50%; bottom: calc(20px + env(safe-area-inset-bottom)); z-index: 60;
   display: flex; align-items: center; gap: 4px 12px;
   width: max-content; max-width: min(calc(100vw - 32px), 560px); margin: 0; padding: 10px 16px;
@@ -237,8 +237,18 @@ button.full { display: block; width: 100%; margin-top: 8px; }
   background: var(--toast-bg); color: var(--toast-ink); box-shadow: var(--pop-shadow);
   font: 400 13px/1.55 var(--font); text-align: left; pointer-events: none;
 }
-:is(#status, #admin-status, #toast, .toast)[hidden] { display: none; }
-#status.has-action, :is(#status, #admin-status).is-sticky { pointer-events: auto; user-select: text; padding-right: 8px; }
+#status-stack {
+  flex-direction: column; gap: 6px; padding: 0; background: transparent; box-shadow: none;
+  max-height: 60dvh; overflow: auto; scrollbar-width: thin;
+}
+#status-stack:empty, #status-stack:not(:has(.status:not([hidden]))) { display: none; }
+#status-stack .status {
+  display: flex; align-items: center; gap: 12px; max-width: 100%; padding: 10px 16px;
+  border-radius: 12px; background: var(--toast-bg); color: var(--toast-ink); font: inherit;
+  overflow-wrap: anywhere;
+}
+:is(#status-stack .status, #admin-status, #toast, .toast)[hidden] { display: none; }
+#status-stack .has-action, :is(#status-stack .status, #admin-status).is-sticky { pointer-events: auto; user-select: text; padding-right: 8px; }
 .status-action {
   flex: none; margin: -4px 0; padding: 5px 10px; border-radius: 8px;
   background: color-mix(in srgb, var(--toast-ink) 14%, transparent); color: var(--toast-ink); font-size: 13px; font-weight: 600;
@@ -431,9 +441,9 @@ dialog:is(.admin-dialog, .studio-dialog) .dialog-close:hover { color: var(--ink)
   :where(.admin-dialog) .dialog-foot .probe-result { flex-basis: 100%; }
 }
 @media (max-width: 760px), (any-pointer: coarse) {
-  #login-gate .login-theme-btn, .setting-toggle, .switch-row, :is(#admin-status, #status) button,
+  #login-gate .login-theme-btn, .setting-toggle, .switch-row, :is(#admin-status, #status-stack) button,
   :is(.admin-dialog, .studio-dialog) button, .voice-picker :is(input, select) { min-height: 44px; }
-  :is(#status, #admin-status) button, :is(.admin-dialog, .studio-dialog) .dialog-close { min-width: 44px; }
+  :is(#status-stack, #admin-status) button, :is(.admin-dialog, .studio-dialog) .dialog-close { min-width: 44px; }
 }
 /* 声音挑选窗口(voice-picker.js):上面固定搜索与筛选,下面列表滚动 */
 .admin-dialog.voice-picker { width: min(760px, calc(100vw - 32px)); height: min(760px, calc(100dvh - 32px)); }
@@ -470,4 +480,17 @@ dialog:is(.admin-dialog, .studio-dialog) .dialog-close:hover { color: var(--ink)
 }
 @media (max-width: 760px), (any-pointer: coarse) {
   .admin-dialog.voice-picker button.mini { min-height: 44px; }
+}
+
+.vp-remove[hidden], .vp-filter-toggle[hidden] { display: none; }
+@media (max-height: 500px) {
+  .admin-dialog.voice-picker { height: calc(100dvh - 12px); max-height: calc(100dvh - 12px); }
+  .voice-picker :is(.dialog-head, .dialog-foot) { flex-wrap: nowrap; padding: 3px 12px; }
+  .voice-picker .dialog-head h2 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .voice-picker .dialog-foot .vp-status { flex: 1; max-height: 12dvh; overflow: auto; }
+  .voice-picker .vp-tools { max-height: 32dvh; overflow-y: auto; gap: 4px; padding: 4px 12px; }
+  .voice-picker .vp-tools > * { flex-shrink: 0; }
+  .vp-filter-toggle:not([hidden]) { display: inline-flex; align-items: center; }
+  .vp-filters:not([data-open="true"]) { display: none; }
+  .voice-picker .vp-body { padding: 0; min-height: 20dvh; }
 }

@@ -1,4 +1,4 @@
-import { getAnnPrefs, setAnnPrefs } from "./settings.js?v=9";
+import { getAnnPrefs, setAnnPrefs } from "./settings.js?v=10";
 
 let annotationBarSeq = 0;
 const delegatedRoots = new WeakSet();

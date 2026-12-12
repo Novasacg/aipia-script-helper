@@ -1,6 +1,7 @@
 import {
   clampTtsCandidates,
   isOpenAIReasoningEffort,
+  inferOpenAICompatFormat,
   normalizeOpenAICompatBaseUrl,
   type AppConfig,
   type LlmProvider,
@@ -8,7 +9,8 @@ import {
   type OpenAIReasoningEffort,
 } from "../config.ts";
 import type { KVStore } from "../storage/types.ts";
-import { getJson, putJson } from "../storage/types.ts";
+import { normalizeProviderUrl } from "./provider-url.ts";
+import { readJsonRecord, putJson } from "../storage/types.ts";
 import { ScopedSerialLock } from "./serial-lock.ts";
 import { sanitizeVoiceLibrary, type LibraryVoice } from "./voice-library.ts";
 
@@ -176,24 +178,10 @@ function normalizeReasoningEffort(value: unknown): OpenAIReasoningEffort | null 
   return isOpenAIReasoningEffort(value) ? value : null;
 }
 
-function inferOpenAIFormat(baseUrl: string, value: unknown): OpenAICompatFormat {
-  if (value === "gemini") return "gemini";
-  if (value === "responses") return "responses";
-  if (value === "chat") return "chat";
-  try {
-    const url = new URL(baseUrl);
-    if (url.host === "sub2api.piaxi.fun" && url.pathname.includes("/v1beta")) return "gemini";
-    if (url.host === "sub2api.piaxi.fun") return "responses";
-  } catch {
-    // Ignore; invalid URLs are handled by the admin routes.
-  }
-  return "chat";
-}
-
 function legacyProviderKey(
   p: Pick<LegacyLlmPreset, "provider" | "baseUrl" | "apiKey"> & { openaiFormat?: OpenAICompatFormat },
 ): string {
-  return [p.provider, p.baseUrl.replace(/\/+$/, ""), p.apiKey, p.openaiFormat ?? inferOpenAIFormat(p.baseUrl, undefined)].join(
+  return [p.provider, p.baseUrl.replace(/\/+$/, ""), p.apiKey, p.openaiFormat ?? inferOpenAICompatFormat(p.baseUrl, undefined)].join(
     "\n",
   );
 }
@@ -226,7 +214,7 @@ function sanitizeProvider(raw: Partial<LlmProviderConfig>): LlmProviderConfig | 
   if (String(raw.provider ?? "") === "codex") return null;
   const provider = normalizeProviderType(raw.provider);
   const rawBaseUrl = String(raw.baseUrl ?? "");
-  const openaiFormat = inferOpenAIFormat(rawBaseUrl, raw.openaiFormat);
+  const openaiFormat = inferOpenAICompatFormat(rawBaseUrl, raw.openaiFormat);
   const baseUrl =
     provider === "openai" ? normalizeOpenAICompatBaseUrl(rawBaseUrl, openaiFormat) : rawBaseUrl.trim().replace(/\/+$/, "");
   const name = String(raw.name ?? "").trim() || providerDisplayName({ provider, baseUrl, name: "" });
@@ -292,7 +280,7 @@ function normalize(raw: RawSettings | null): AdminSettings {
     };
     normalized.baseUrl =
       normalized.provider === "openai"
-        ? normalizeOpenAICompatBaseUrl(legacy.baseUrl ?? "", inferOpenAIFormat(legacy.baseUrl ?? "", undefined))
+        ? normalizeOpenAICompatBaseUrl(legacy.baseUrl ?? "", inferOpenAICompatFormat(legacy.baseUrl ?? "", undefined))
         : String(legacy.baseUrl ?? "").trim().replace(/\/+$/, "");
     if (!normalized.id || !normalized.model) return false;
     const key = legacyProviderKey(normalized);
@@ -304,7 +292,7 @@ function normalize(raw: RawSettings | null): AdminSettings {
         provider: normalized.provider,
         baseUrl: normalized.baseUrl,
         apiKey: normalized.apiKey,
-        openaiFormat: inferOpenAIFormat(normalized.baseUrl, undefined),
+        openaiFormat: inferOpenAICompatFormat(normalized.baseUrl, undefined),
       });
     presets.push({
       id: normalized.id,
@@ -393,7 +381,15 @@ function normalize(raw: RawSettings | null): AdminSettings {
 }
 
 export async function getSettings(store: KVStore): Promise<AdminSettings> {
-  return normalize(await getJson<RawSettings>(store, KEY));
+  const raw = await readJsonRecord<RawSettings>(store, KEY, (r) =>
+    [r.providers, r.presets].every((list) => list == null || (Array.isArray(list) &&
+      list.every((entry) => entry && typeof entry === "object" && !Array.isArray(entry)))) &&
+    (r.assignments == null || (typeof r.assignments === "object" && !Array.isArray(r.assignments))) &&
+    [r.defaultDailyLimit, r.uploadLimit, r.analysisLimit, r.ttsDailyLimit].every(
+      (n) => n == null || (Number.isSafeInteger(n) && n >= 0),
+    ),
+  );
+  return normalize(raw);
 }
 
 export type SettingsPatch = Partial<Omit<AdminSettings, "updatedAt">>;
@@ -480,12 +476,13 @@ export function resolveTtsConfig(base: AppConfig, s: AdminSettings): AppConfig {
 export function presetToConfig(base: AppConfig, p: ResolvedLlmPreset): AppConfig {
   const merged: AppConfig = { ...base, provider: p.provider, model: p.model };
   merged.codexUltrafast = p.codexUltrafast === true && canUseCodexUltrafast(p, p.model);
+  const { baseUrl } = normalizeProviderUrl(p.provider, p.openaiFormat, p.baseUrl);
   if (p.provider === "openai") {
-    merged.openaiCompatBaseUrl = normalizeOpenAICompatBaseUrl(p.baseUrl, p.openaiFormat);
+    merged.openaiCompatBaseUrl = baseUrl;
     merged.openaiCompatApiKey = p.apiKey;
     merged.openaiCompatFormat = p.openaiFormat;
   } else if (p.provider === "anthropic") {
-    merged.anthropicBaseUrl = p.baseUrl.replace(/\/+$/, "");
+    merged.anthropicBaseUrl = baseUrl;
     merged.anthropicApiKey = p.apiKey;
   }
   return merged;

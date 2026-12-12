@@ -1,17 +1,17 @@
-import { logoutAllSessions } from "./session.js?v=3";
-import { HttpError, api, fetchAipiaxiDetail, setUnauthorizedHandler, uploadFileSSE } from "./api.js?v=41";
-import { createRequestScope } from "./request-scope.js?v=1";
-import { getAnnPrefs, getToken, setReadingAccount, setToken } from "./settings.js?v=9";
+import { logoutAllSessions, rememberAccount, saveExpiredReader } from "./session.js?v=4";
+import { HttpError, api, fetchAipiaxiDetail, setUnauthorizedHandler, uploadFileSSE } from "./api.js?v=43";
+import { createRequestScope } from "./request-scope.js?v=3";
+import { getAnnPrefs, getToken, setReadingAccount, setToken } from "./settings.js?v=10";
 import { initThemeSegments } from "./theme.js?v=7";
-import { createShelf, scriptRef } from "./shelf.js?v=17";
+import { createShelf, scriptRef } from "./shelf.js?v=20";
 
 // 非首屏模块(阅读器控制器、引导、书签与确认弹窗)按需懒加载,保持书架首屏轻量
-const loadReaderController = () => import("./reader-controller.js?v=4");
+const loadReaderController = () => import("./reader-controller.js?v=7");
 const loadOnboarding = () => import("./onboarding.js?v=5");
-const loadBookmarklet = () => import("./bookmarklet.js?v=7");
-const loadDialog = () => import("./dialog.js?v=5");
+const loadBookmarklet = () => import("./bookmarklet.js?v=8");
+const loadDialog = () => import("./dialog.js?v=6");
 
-const READER_CSS_HREF = "/css/reader.css?v=2";
+const READER_CSS_HREF = "/css/reader.css?v=3";
 const SITE_FONTS_HREF = "/css/font-assets.css?v=2";
 
 const $ = (id) => document.getElementById(id);
@@ -33,10 +33,7 @@ const appState = {
   isAdminUser: false,
   libraryScrollY: 0,
   enteredFromLibrary: false,
-  statusTimer: null,
-  statusAction: null,
-  statusSticky: false,
-  statusDuration: 5000,
+  bmOperation: 0,
   uploadAbort: null,
   openPop: null,
   readerUnlocked: false,
@@ -141,55 +138,81 @@ function ensureReader() {
   return readerCtrlPromise;
 }
 
-/* ── 状态提示(可带一个操作按钮,如「撤销」) ── */
-function scheduleStatusHide(ms = appState.statusDuration) {
-  clearTimeout(appState.statusTimer);
-  if (!appState.statusSticky && !$("status").hidden) appState.statusTimer = setTimeout(hideStatus, ms);
-}
-function showStatus(message, options = false) {
-  const { sticky = false, action = null } = typeof options === "object" ? options : { sticky: options };
-  const el = $("status");
-  $("status-text").textContent = message;
-  const actionBtn = $("status-action");
-  const closeBtn = $("status-close");
-  appState.statusAction = action;
-  appState.statusSticky = Boolean(sticky);
-  appState.statusDuration = action ? 7000 : 5000;
-  actionBtn.hidden = !action;
-  actionBtn.textContent = action?.label ?? "";
-  if (closeBtn) closeBtn.hidden = !appState.statusSticky;
-  el.classList.toggle("has-action", Boolean(action));
-  el.classList.toggle("is-sticky", appState.statusSticky);
-  el.hidden = false;
-  scheduleStatusHide();
-}
-function hideStatus() {
-  clearTimeout(appState.statusTimer);
-  appState.statusAction = null;
-  appState.statusSticky = false;
-  const el = $("status");
-  const hadFocus = Boolean(el && document.activeElement && el.contains(document.activeElement));
-  el.classList.remove("has-action", "is-sticky");
-  el.hidden = true;
+/* 普通提示、持续任务和每次移出的撤销分别计时，切视图只清普通提示。 */
+const notices = new Map();
+
+function hideStatus(key = "notice") {
+  const entry = notices.get(key);
+  if (!entry) return;
+  notices.delete(key);
+  const { el, timer } = entry;
+  clearTimeout(timer);
+  const hadFocus = el.contains(document.activeElement);
+  if (key === "notice") {
+    el.hidden = true;
+    el.querySelector(".status-action").onclick = null;
+    el.querySelector(".status-close").onclick = null;
+  } else el.remove();
   if (hadFocus && appState.readerUnlocked) {
     const target = currentView() === "reader" ? $("btn-back") : $("shelf-title");
     target?.focus({ preventScroll: true });
   }
 }
+
+function showStatus(message, options = false) {
+  const { sticky = false, action = null, layer = "notice" } = typeof options === "object" ? options : { sticky: options };
+  const key = layer === "undo" ? Symbol("undo") : layer;
+  let entry = notices.get(key);
+  if (!entry) {
+    const el = layer === "notice" ? $("status") : $("status").cloneNode(true);
+    if (layer !== "notice") {
+      el.removeAttribute("id");
+      for (const child of el.children) child.removeAttribute("id");
+      el.dataset.layer = layer;
+      $("status-stack").prepend(el);
+    }
+    entry = { el, timer: null };
+    notices.set(key, entry);
+    const pause = () => clearTimeout(entry.timer);
+    const resume = () => {
+      pause();
+      if (!entry.sticky && notices.get(key) === entry && !el.matches(":hover, :focus-within")) {
+        entry.timer = setTimeout(() => hideStatus(key), entry.duration);
+      }
+    };
+    el.onmouseenter = el.onfocusin = pause;
+    el.onmouseleave = resume;
+    el.onfocusout = () => queueMicrotask(resume);
+    entry.resume = resume;
+  }
+  const { el } = entry;
+  entry.sticky = sticky;
+  entry.duration = action ? 7000 : 5000;
+  const [text, button, close] = el.children;
+  text.textContent = message;
+  button.hidden = !action;
+  button.textContent = action?.label ?? "";
+  const dismiss = () => { if (notices.get(key) === entry && entry.dismiss === dismiss) hideStatus(key); };
+  entry.dismiss = dismiss;
+  button.onclick = async () => {
+    dismiss();
+    try { await action?.run(); } catch (error) { reportActionError(error); }
+  };
+  close.hidden = !sticky || layer === "task";
+  close.onclick = dismiss;
+  el.classList.toggle("has-action", Boolean(action));
+  el.classList.toggle("is-sticky", sticky);
+  el.hidden = false;
+  entry.resume();
+  return dismiss;
+}
+
 function clearTransientStatus() {
-  if (!appState.statusAction) hideStatus();
+  hideStatus();
 }
 
 const isAbortError = (err) => err?.name === "AbortError";
 const isMissingError = (err) => err instanceof HttpError && err.status === 404;
-
-function readerRequest(readerToken, request) {
-  const controller = new AbortController();
-  const unregister = readerScope.register(readerToken, controller);
-  return Promise.resolve()
-    .then(() => request(controller.signal))
-    .finally(unregister);
-}
 
 const settle = (promise) => promise.then(
   (value) => ({ value, error: null }),
@@ -219,6 +242,7 @@ function setView(view) {
   syncViewInert();
   if (prev !== view) clearTransientStatus();
   if (prev !== view && view === "reader") {
+    shelf.leaveLibrary();
     clearBookmarkletResult();
     if (hadFocusInHidden) $("btn-back")?.focus({ preventScroll: true });
   }
@@ -276,9 +300,10 @@ async function openScript(id) {
   appState.bootScriptPrefetch = null;
   const stylesP = ensureReaderStyles();
   const ctrlP = ensureReader();
-  const scriptP = pre?.scriptP ?? readerRequest(readerToken, (signal) => api.getScript(id, { signal }));
-  const annP = pre?.annP ?? settle(readerRequest(readerToken, (signal) => api.getAnnotations(id, { signal })));
-  const anaP = pre?.anaP ?? settle(readerRequest(readerToken, (signal) => api.getAnalysis(id, { signal })));
+  ctrlP.catch(() => {});
+  const scriptP = pre?.scriptP ?? readerScope.run(readerToken, (signal) => api.getScript(id, { signal }));
+  const annP = pre?.annP ?? settle(readerScope.run(readerToken, (signal) => api.getAnnotations(id, { signal })));
+  const anaP = pre?.anaP ?? settle(readerScope.run(readerToken, (signal) => api.getAnalysis(id, { signal })));
   // 防止在 stylesP/ctrlP 先失败时触发 unhandledrejection
   scriptP.catch(() => {});
 
@@ -310,7 +335,10 @@ async function openScript(id) {
       clearTimeout(slowTimer);
       if (!readerScope.isCurrent(readerToken) || isAbortError(err)) return;
       readerScope.cancel(readerToken);
-      showStatus(`打开失败:${err.message}`, true);
+      showStatus(`打开失败:${err.message}`, {
+        sticky: true,
+        action: { label: "重试", run: () => { if (readerScope.isCurrent(readerToken)) return openScript(id); } },
+      });
       return;
     }
     clearTimeout(slowTimer);
@@ -429,15 +457,15 @@ async function uploadSelectedFile(file, { extraFiles = 0 } = {}) {
   btn.disabled = true;
   const cancelAction = { label: "取消", run: () => controller.abort() };
   const suffix = extraFiles > 0 ? "（每次仅支持导入 1 个文件）" : "";
-  showStatus(`正在处理《${file.name}》…${suffix}`, { sticky: true, action: cancelAction });
+  showStatus(`正在处理《${file.name}》…${suffix}`, { layer: "task", sticky: true, action: cancelAction });
   let result = null;
-  let errMsg = null;
+  let errMsg = "";
   const startToken = readerScope.current();
   const startActivity = shelf.activitySeq;
   try {
     await uploadFileSSE(file, (event, data) => {
-      if (event === "stage") showStatus(data.message, { sticky: true, action: cancelAction });
-      else if (event === "progress") showStatus(`AI 整理中 ${data.done}/${data.total} 段…`, { sticky: true, action: cancelAction });
+      if (event === "stage") showStatus(data.message, { layer: "task", sticky: true, action: cancelAction });
+      else if (event === "progress") showStatus(`AI 整理中 ${data.done}/${data.total} 段…`, { layer: "task", sticky: true, action: cancelAction });
       else if (event === "done") result = data;
       else if (event === "error") errMsg = data?.message ?? "导入失败";
     }, { signal: controller.signal });
@@ -461,6 +489,7 @@ async function uploadSelectedFile(file, { extraFiles = 0 } = {}) {
       if (appState.readerUnlocked) showStatus("已取消导入");
     } else showStatus(`导入失败:${err.message}`, true);
   } finally {
+    hideStatus("task");
     appState.uploadAbort = null;
     $("file-input").value = "";
     btn.disabled = false;
@@ -529,10 +558,15 @@ function bindPopover(buttonId, panelId) {
 
 /** 菜单项:先收起菜单(焦点回到触发按钮),再执行动作,弹窗关闭后焦点能回来 */
 function menuAction(id, action) {
-  on(id, "onclick", () => {
+  on(id, "onclick", async () => {
     closePopover();
-    action();
+    try { await action(); } catch (error) { reportActionError(error); }
   });
+}
+
+function reportActionError(error) {
+  if (isAbortError(error)) return;
+  showStatus(error instanceof TypeError ? "组件加载失败，请检查网络后重试" : `操作失败：${error.message || "请重试"}`, true);
 }
 
 /* ── 我的身份与今日用量 ── */
@@ -588,11 +622,13 @@ function renderMe(me) {
   $("btn-role-voices").hidden = !me.tts;
 }
 
+let meSeq = 0;
 async function refreshMe() {
   if (!appState.readerUnlocked) return;
+  const seq = ++meSeq;
   try {
     const me = await api.me();
-    if (appState.readerUnlocked) renderMe(me);
+    if (appState.readerUnlocked && seq === meSeq) renderMe(me);
   } catch {
     /* 用量只是提示,失败不打扰 */
   }
@@ -607,7 +643,9 @@ function clearSessionView() {
   appState.bootScriptPrefetch = null;
   appState.uploadAbort?.abort();
   readerCtrl?.onClearSession();
-  hideStatus();
+  meSeq++;
+  clearBookmarkletResult();
+  for (const key of notices.keys()) hideStatus(key);
   for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
   shelf.clearSession();
   $("me-status").textContent = "";
@@ -619,13 +657,17 @@ function clearSessionView() {
 function goToLogin(expired = false) {
   const url = new URL(location.href);
   url.pathname = "/login.html";
-  if (expired) url.searchParams.set("loginExpired", "1");
+  if (expired) {
+    url.searchParams.set("loginExpired", "1");
+    url.hash = "";
+  }
   location.replace(url);
 }
 
 function handleUnauthorized() {
   if (appState.handlingUnauthorized) return;
   appState.handlingUnauthorized = true;
+  saveExpiredReader();
   setToken("");
   clearSessionView();
   clearCurrent();
@@ -708,7 +750,7 @@ function renderBookmarklet() {
 }
 
 function clearBookmarkletResult() {
-  if (!appState.bmFresh) return;
+  appState.bmOperation++;
   appState.bmFresh = null;
   renderBookmarklet();
 }
@@ -716,6 +758,9 @@ function clearBookmarkletResult() {
 async function generateBookmarklet() {
   const session = getToken();
   if (appState.bmBusy || !appState.readerUnlocked) return;
+  const operation = ++appState.bmOperation;
+  const valid = () => operation === appState.bmOperation && appState.readerUnlocked &&
+    session === getToken() && currentView() === "library" && !$("bookmarklet-section").hidden;
   if (appState.bmStatus?.status === "active") {
     const { askConfirm } = await loadDialog();
     if (!(await askConfirm({
@@ -724,19 +769,21 @@ async function generateBookmarklet() {
       confirmText: "重新生成",
     }))) return;
   }
+  if (!valid()) return;
   appState.bmFresh = null;
   appState.bmBusy = true;
   renderBookmarklet();
   try {
     // 先加载书签模块再轮换凭据,避免弱网加载失败导致旧书签白白作废
     const { bookmarkletHref } = await loadBookmarklet();
-    if (!appState.readerUnlocked || session !== getToken()) return;
+    if (!valid()) return;
     const r = await api.rotateBookmarkletToken();
     if (!appState.readerUnlocked || session !== getToken()) return;
+    appState.bmStatus = { status: "active", expiresAt: r.expiresAt };
+    if (!valid()) return;
     const href = bookmarkletHref(r.token);
     if (href === "#") throw new Error("书签凭据格式不正确");
     appState.bmFresh = { href, expiresAt: r.expiresAt };
-    appState.bmStatus = { status: "active", expiresAt: r.expiresAt };
   } catch (e) {
     if (!isAbortError(e)) showStatus(`生成失败:${e.message}`, true);
   } finally {
@@ -901,7 +948,8 @@ async function openOnboarding({ firstRun = false, restoreTo } = {}) {
 }
 
 function unlock(me, { listP = null, vocabP = null } = {}) {
-  hideStatus();
+  hideStatus("task");
+  rememberAccount(me);
   setReadingAccount(me.slug ?? me.name);
   appState.readerUnlocked = true;
   syncViewInert();
@@ -966,7 +1014,7 @@ async function tryRestore() {
     if (getToken() !== token) return;
     appState.bootScriptPrefetch = null;
     const message = e instanceof TypeError ? "无法连接服务器,请确认服务已启动" : "服务暂时不可用,请稍后再试";
-    showStatus(message, { sticky: true, action: { label: "重试", run: tryRestore } });
+    showStatus(message, { layer: "task", sticky: true, action: { label: "重试", run: tryRestore } });
     return;
   }
   // 身份已确认:即使后续界面初始化出错也先放行,不困在登录门
@@ -1024,7 +1072,7 @@ function init() {
   // 书架与账号(返回书架按钮不依赖阅读器控制器,弱网或模块加载失败时仍可随时退回)
   on("btn-back", "onclick", goLibrary);
   bindPopover("account-btn", "account-menu");
-  menuAction("btn-onboarding", () => void openOnboarding({ restoreTo: $("account-btn") }));
+  menuAction("btn-onboarding", () => openOnboarding({ restoreTo: $("account-btn") }));
   menuAction("btn-logout", async () => {
     const { askConfirm } = await loadDialog();
     if (!(await askConfirm({ title: "退出登录？", confirmLabel: "退出登录" }))) return;
@@ -1047,8 +1095,8 @@ function init() {
     // 收起时清掉明文链接，减少 token 停留在页面上的时间
     if (section.hidden) clearBookmarkletResult();
   });
-  on("bm-generate", "onclick", () => void generateBookmarklet());
-  on("bm-revoke", "onclick", () => void revokeBookmarklet());
+  on("bm-generate", "onclick", () => generateBookmarklet().catch(reportActionError));
+  on("bm-revoke", "onclick", () => revokeBookmarklet().catch(reportActionError));
   on("bm-copy", "onclick", () => void copyBookmarklet());
   on("btn-fetch", "onclick", fetchScript);
   on("btn-upload", "onclick", () => $("file-input").click());
@@ -1063,22 +1111,6 @@ function init() {
   };
   $("script-list")?.addEventListener("pointerdown", warmOnOpenIntent, { passive: true });
   $("continue-card")?.addEventListener("pointerdown", warmOnOpenIntent, { passive: true });
-
-  on("status-action", "onclick", () => {
-    const action = appState.statusAction;
-    hideStatus();
-    action?.run();
-  });
-  on("status-close", "onclick", hideStatus);
-  const statusEl = $("status");
-  if (statusEl) {
-    statusEl.addEventListener("mouseenter", () => clearTimeout(appState.statusTimer));
-    statusEl.addEventListener("mouseleave", () => scheduleStatusHide(2500));
-    statusEl.addEventListener("focusin", () => clearTimeout(appState.statusTimer));
-    statusEl.addEventListener("focusout", (e) => {
-      if (!statusEl.contains(e.relatedTarget)) scheduleStatusHide(2500);
-    });
-  }
 
   // 书架拖拽上传剧本文件
   const libEl = $("library");
@@ -1117,7 +1149,10 @@ function init() {
     closePopover({ restoreFocus: false });
   });
   document.addEventListener("keydown", onGlobalKey);
-  window.addEventListener("pagehide", () => readerCtrl?.flushReadingPos({ keepalive: true }));
+  window.addEventListener("pagehide", () => {
+    clearBookmarkletResult();
+    readerCtrl?.flushReadingPos({ keepalive: true });
+  });
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
       readerCtrl?.flushReadingPos({ keepalive: true });
@@ -1148,7 +1183,7 @@ function init() {
     } catch (err) {
       if (appState.handlingUnauthorized || getToken() !== token) return;
       const message = err instanceof TypeError ? "无法连接服务器,请确认网络后重试" : "会话校验失败,请稍后重试";
-      showStatus(message, { sticky: true, action: { label: "重试", run: () => void revalidateBfcacheSession() } });
+      showStatus(message, { layer: "task", sticky: true, action: { label: "重试", run: () => void revalidateBfcacheSession() } });
     }
   };
   window.addEventListener("pageshow", (event) => {
@@ -1167,7 +1202,7 @@ function init() {
 
   // 先用本地书架快照首帧上屏(stale-while-revalidate),再复用 <head> 预取校验会话并静默刷新。
   if (getToken()) shelf.hydrateCache({ render: currentView() === "library" });
-  tryRestore();
+  tryRestore().catch((error) => showStatus(error.message, true));
 }
 
 function bootApp() {
@@ -1175,7 +1210,7 @@ function bootApp() {
     $, on, appState,
     currentScriptId: () => readerCtrl?.getCurrentScriptId() ?? null,
     currentView,
-    clearCurrent, setView, showStatus, isAbortError, fetchScript, openOnboarding, syncChipFade,
+    clearCurrent, setView, showStatus, isAbortError, fetchScript, openFromLibrary, openOnboarding, syncChipFade,
   });
   init();
 }

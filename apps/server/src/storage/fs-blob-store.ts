@@ -1,4 +1,7 @@
-import { mkdir, readFile, readdir, rename, rm, unlink, writeFile } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { Readable } from "node:stream";
+import { once } from "node:events";
+import { mkdir, open, readFile, readdir, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { dirname, join, relative, sep } from "node:path";
 import { assertBlobKey, type BlobStore } from "./types.ts";
 
@@ -40,6 +43,39 @@ export class FsBlobStore implements BlobStore {
     } catch (err) {
       await unlink(tmp).catch(() => {});
       throw err;
+    }
+  }
+
+  async putStream(key: string, chunks: AsyncIterable<Uint8Array>, _contentType: string): Promise<void> {
+    const file = this.fileFor(key);
+    const dir = dirname(file);
+    await mkdir(dir, { recursive: true });
+    const tmp = join(dir, `.tmp.${process.pid}.${Date.now()}.${++tmpSeq}`);
+    // 先独占创建临时文件，再按需消费异步迭代器。即便首块就失败，也须关完文件才清理。
+    const handle = await open(tmp, "wx");
+    try {
+      try {
+        await handle.writeFile(chunks);
+      } finally {
+        await handle.close();
+      }
+      await rename(tmp, file);
+    } catch (error) {
+      await unlink(tmp).catch(() => {});
+      throw error;
+    }
+  }
+
+  async getStream(key: string) {
+    const source = createReadStream(this.fileFor(key));
+    try {
+      await once(source, "open");
+      const stream = Readable.toWeb(source, { strategy: { highWaterMark: 1 } }) as ReadableStream<Uint8Array>;
+      return { stream, contentType: contentTypeOf(key) };
+    } catch (error) {
+      source.destroy();
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
     }
   }
 

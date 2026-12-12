@@ -2,7 +2,8 @@ import type { KVStore } from "../storage/types.ts";
 import { getJson, putJson } from "../storage/types.ts";
 import type { ArticleRecord, ScriptDoc } from "../types.ts";
 import { paragraphContentHash, parseArticle, PARSER_VERSION } from "./parser.ts";
-import { readCachedScriptDoc, withScriptLifecycle } from "./script-lifecycle.ts";
+import { invalidateLibraryReads } from "./script-events.ts";
+import { evictScriptDoc, readCachedScriptDoc, rememberScriptEpoch, withScriptLifecycle, withScriptWrite } from "./script-lifecycle.ts";
 import { scriptMetaKey, syncScriptMeta } from "./script-meta.ts";
 
 export { readCachedScriptDoc } from "./script-lifecycle.ts";
@@ -43,16 +44,20 @@ export async function loadScript(store: KVStore, id: string, { migrate = true } 
   // 常见路径(已是当前解析器版本):无写入且读到一致快照,直接返回不与并发 touchLibraryRead 抢生命周期锁。
   const fast = await readCachedScriptDoc(store, id);
   if (fast && fast.id === id && fast.parserVersion === PARSER_VERSION) return fast;
-  return withScriptLifecycle(store, id, async () => {
+  const lock = migrate ? withScriptWrite : withScriptLifecycle;
+  return lock(store, id, async () => {
     const doc = await readCachedScriptDoc(store, id);
     if (doc && doc.id === id && doc.parserVersion === PARSER_VERSION) return doc;
     const record = await getJson<ArticleRecord>(store, `article:${id}`);
     // 需要重解析却没有原始层时,绝不返回过期 parserVersion 的 doc(段落 id/类型可能已变)。
     if (!record) return null;
     const fresh = await reparseStoredArticle(record, doc);
+    rememberScriptEpoch(store, fresh);
     if (migrate) {
       await store.delete(scriptMetaKey(id)).catch(() => {});
       await putJson(store, `script:${id}`, fresh);
+      evictScriptDoc(store, id);
+      invalidateLibraryReads(store);
       await syncScriptMeta(store, fresh);
     }
     return fresh;

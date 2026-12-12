@@ -1,8 +1,8 @@
-import { openVoicePicker, TTS_AGE, TTS_TONE, voiceLabel } from "./voice-picker.js?v=10";
-import { askConfirm } from "./dialog.js?v=5";
-import { formatLimit, formatLimitValue, parseLimitText, validateLimitInput } from "./admin-ui.js?v=4";
+import { openVoicePicker, TTS_AGE, TTS_TONE, voiceLabel } from "./voice-picker.js?v=11";
+import { askConfirm } from "./dialog.js?v=6";
+import { changedFields, formatLimit, formatLimitValue, parseLimitText, validateLimitInput } from "./admin-ui.js?v=6";
 
-export function createAdminTts({ $, req, mutate, showStatus, drafts, isDirty, updateSaveState, refreshSettings, settingsReady, signal }) {
+export function createAdminTts({ $, req, mutate, handle, showStatus, drafts, isDirty, updateSaveState, refreshSettings, settingsReady, signal }) {
   /* ── 示范朗读(Breeze TTS 2) ── */
   /* Key 只进不出:服务端只回打码后的样子,输入框永远是空的,留空保存 = 沿用原 Key */
   function renderTts(t) {
@@ -33,6 +33,7 @@ export function createAdminTts({ $, req, mutate, showStatus, drafts, isDirty, up
     syncVoiceName();
     ttsLibraryDraft = structuredClone(t.voiceLibrary ?? []);
     renderVoiceLibrary();
+    drafts.tts.baseline = ttsFields();
     updateSaveState("tts");
   }
 
@@ -78,17 +79,34 @@ export function createAdminTts({ $, req, mutate, showStatus, drafts, isDirty, up
   }
 
   let voicesRequestSeq = 0;
+  let voicesRequest;
+
+  function resetVoices() {
+    voicesRequestSeq++;
+    voicesRequest?.abort();
+    voicesRequest = null;
+    stopVoiceAudio();
+    ttsVoices = null;
+    ttsVoicesLoading = false;
+    $("btn-tts-voices").disabled = false;
+    $("tts-library-status").textContent = "";
+    setTtsProbe("");
+    syncVoiceButtons();
+    syncVoiceName();
+  }
 
   /** 默认读服务端缓存(同一个 Key、7 天内);refresh 才让服务端重新翻页拉全 */
   async function listTtsVoices({ refresh = false } = {}) {
     const seq = ++voicesRequestSeq;
+    voicesRequest?.abort();
+    voicesRequest = new AbortController();
     const btn = $("btn-tts-voices");
     btn.disabled = true;
     ttsVoicesLoading = true;
     syncVoiceButtons();
     setTtsProbe(refresh ? "正在重新拉取声音库…" : "正在读取声音库…", null);
     try {
-      const r = await req("/api/admin/tts-voices", { method: "POST", body: { apiKey: ttsProbeBody().apiKey, refresh } });
+      const r = await req("/api/admin/tts-voices", { method: "POST", body: { apiKey: ttsProbeBody().apiKey, refresh }, signal: voicesRequest.signal });
       if (seq !== voicesRequestSeq) return;
       if (!r.ok) {
         setTtsProbe(`✗ ${r.message}`, false);
@@ -102,6 +120,7 @@ export function createAdminTts({ $, req, mutate, showStatus, drafts, isDirty, up
       if (seq === voicesRequestSeq) setTtsProbe(`✗ ${err.message}`, false);
     } finally {
       if (seq === voicesRequestSeq) {
+        voicesRequest = null;
         btn.disabled = false;
         ttsVoicesLoading = false;
         syncVoiceButtons();
@@ -113,7 +132,7 @@ export function createAdminTts({ $, req, mutate, showStatus, drafts, isDirty, up
   /** 有 Key 时打开示范朗读页就自动列一次声音,格子里才能显示声音名、才能添加 */
   function ensureTtsVoices() {
     if (ttsVoices || ttsVoicesLoading || !ttsState || !(ttsState.hasKey || ttsState.env.hasKey)) return;
-    void listTtsVoices();
+    handle(listTtsVoices)();
   }
 
   /** 取一段音频 Blob:tts-preview 合成后台样句(按表单当前值走,body.voiceId 可指定声音),tts-sample 下载声音库样音 */
@@ -145,38 +164,46 @@ export function createAdminTts({ $, req, mutate, showStatus, drafts, isDirty, up
     }
   }
 
-  async function saveTts() {
-    if (!settingsReady()) return;
+  function ttsFields() {
+    return {
+      enabled: $("tts-enabled").checked,
+      apiKey: $("tts-apikey").value.trim(),
+      voiceId: $("tts-voice").value.trim() || null,
+      model: $("tts-model").value.trim() || null,
+      dailyLimit: parseLimitText($("tts-daily").value),
+      candidates: $("tts-candidates").value ? Number($("tts-candidates").value) : null,
+      director: $("tts-director").checked,
+      voiceLibrary: ttsLibraryDraft.map(({ voiceId, name, gender, note }) => ({ voiceId, name, gender, note })),
+    };
+  }
+  drafts.tts.read = ttsFields;
+  let savingTts = false;
+  async function saveTts(clear = false) {
+    if (!settingsReady() || savingTts) return;
     const daily = $("tts-daily");
-    if (!validateLimitInput(daily)) {
-      daily.reportValidity();
-      return;
-    }
-    const revision = drafts.tts.draft;
-    $("btn-save-tts").disabled = true;
+    if (!clear && !validateLimitInput(daily)) return daily.reportValidity();
+    const body = clear ? { clearApiKey: true } : changedFields(drafts.tts);
+    if (!Object.keys(body).length) return updateSaveState("tts");
+    savingTts = true;
+    $("btn-save-tts").disabled = $("btn-tts-clear-key").disabled = $("tts-apikey").disabled = true;
     try {
-      await mutate("/api/admin/tts", {
-        method: "PUT",
-        body: {
-          enabled: $("tts-enabled").checked,
-          apiKey: $("tts-apikey").value.trim(),
-          voiceId: $("tts-voice").value.trim(),
-          model: $("tts-model").value.trim(),
-          dailyLimit: parseLimitText(daily.value),
-          candidates: $("tts-candidates").value ? Number($("tts-candidates").value) : null,
-          director: $("tts-director").checked,
-          voiceLibrary: ttsLibraryDraft.map(({ voiceId, name, gender, note }) => ({ voiceId, name, gender, note })),
-        },
-      });
-      if (drafts.tts.draft === revision) $("tts-apikey").value = "";
-      drafts.tts.saved = revision;
+      if (clear && !await askConfirm({ title: "清除 Breeze API Key", body: "清除后将使用服务器设置的 Key。服务器没有 Key 时，示范朗读会停用。", confirmLabel: "清除 Key", danger: true })) return;
+      await mutate("/api/admin/tts", { method: "PUT", body });
+      if (clear || body.apiKey) {
+        $("tts-apikey").value = "";
+        for (const voice of ttsLibraryDraft) voice.hasSample = false;
+        resetVoices();
+      }
+      if (!clear) Object.assign(drafts.tts.baseline, { ...body, apiKey: "" });
       updateSaveState("tts");
-      showStatus("示范朗读设置已保存");
-      await refreshSettings();
+      const message = clear ? "后台 Key 已清除" : "示范朗读设置已保存";
+      showStatus(message);
+      if (await refreshSettings() === false) showStatus(`${message}，但配置刷新失败，请重试`, true);
     } catch (err) {
-      showStatus(`保存失败:${err.message}`, true);
+      showStatus(`${clear ? "清除" : "保存"}失败，${err.message}`, true);
     } finally {
-      $("btn-save-tts").disabled = !settingsReady();
+      savingTts = false;
+      $("btn-save-tts").disabled = $("btn-tts-clear-key").disabled = $("tts-apikey").disabled = !settingsReady();
     }
   }
 
@@ -191,7 +218,6 @@ export function createAdminTts({ $, req, mutate, showStatus, drafts, isDirty, up
   let ttsLibraryDraft = [];
 
   function markTtsDirty() {
-    drafts.tts.draft += 1;
     updateSaveState("tts");
   }
 
@@ -208,7 +234,7 @@ export function createAdminTts({ $, req, mutate, showStatus, drafts, isDirty, up
   function libraryButton(text, control, onClick) {
     const button = Object.assign(document.createElement("button"), { type: "button", className: "ghost mini", textContent: text });
     button.dataset.control = control;
-    button.onclick = onClick;
+    button.onclick = handle(onClick);
     return button;
   }
 
@@ -239,6 +265,7 @@ export function createAdminTts({ $, req, mutate, showStatus, drafts, isDirty, up
     gender.dataset.control = "gender";
     gender.onchange = () => {
       voice.gender = gender.value;
+      markTtsDirty();
       renderVoiceLibrary({ voiceId: voice.voiceId, control: "gender" });
     };
 
@@ -450,32 +477,14 @@ export function createAdminTts({ $, req, mutate, showStatus, drafts, isDirty, up
     });
   }
 
-  async function clearTtsKey() {
-    if (!await askConfirm({ title: "清除 Breeze API Key", body: "清除后将使用服务器设置的 Key。服务器没有 Key 时，示范朗读会停用。", confirmLabel: "清除 Key", danger: true })) return;
-    try {
-      await mutate("/api/admin/tts", { method: "PUT", body: { clearApiKey: true } });
-      showStatus("后台 Key 已清除");
-      await refreshSettings();
-    } catch (err) {
-      showStatus(`清除失败:${err.message}`, true);
-    }
-  }
-
-  $("btn-save-tts").onclick = saveTts;
-  $("btn-tts-clear-key").onclick = clearTtsKey;
-  $("btn-tts-voices").onclick = () => listTtsVoices({ refresh: Boolean(ttsVoices) });
-  $("btn-tts-pick-voice").onclick = pickDefaultVoice;
-  $("btn-tts-library-add").onclick = addLibraryVoices;
-  $("btn-tts-preview").onclick = () => previewTts();
+  $("btn-save-tts").onclick = handle(() => saveTts());
+  $("btn-tts-clear-key").onclick = handle(() => saveTts(true));
+  $("btn-tts-voices").onclick = handle(() => listTtsVoices({ refresh: Boolean(ttsVoices) }));
+  $("btn-tts-pick-voice").onclick = handle(pickDefaultVoice);
+  $("btn-tts-library-add").onclick = handle(addLibraryVoices);
+  $("btn-tts-preview").onclick = handle(previewTts);
   $("tts-voice").addEventListener("input", syncVoiceName);
-  $("tts-apikey").addEventListener("input", () => {
-    voicesRequestSeq += 1;
-    ttsVoices = null;
-    ttsVoicesLoading = false;
-    $("btn-tts-voices").disabled = false;
-    syncVoiceButtons();
-    syncVoiceName();
-  });
+  $("tts-apikey").addEventListener("input", resetVoices);
   $("tts-settings").addEventListener("input", () => setTtsProbe(""));
   window.addEventListener("pagehide", stopVoiceAudio, { signal });
   signal.addEventListener("abort", stopVoiceAudio, { once: true });

@@ -1,12 +1,13 @@
 import {
   isOpenAIReasoningEffort,
   MAX_TTS_CANDIDATES,
-  normalizeOpenAICompatBaseUrl,
+  inferOpenAICompatFormat,
   type AppConfig,
   type LlmProvider,
   type OpenAICompatFormat,
 } from "../config.ts";
 import type { KVStore } from "../storage/types.ts";
+import { normalizeProviderUrl } from "./provider-url.ts";
 import type { ProbeInput } from "./llm-probe.ts";
 import {
   applyGlobalSettings,
@@ -15,7 +16,6 @@ import {
   LLM_TASKS,
   presetToConfig,
   resolveTtsConfig,
-  saveAssignments,
   saveSettings,
   TASK_FALLBACK,
   TASK_LABELS,
@@ -23,11 +23,11 @@ import {
   type AdminSettings,
   type LlmPreset,
   type LlmProviderConfig,
-  type LlmTask,
   type SettingsPatch,
 } from "./settings.ts";
 import { cachedVoiceInfo, ttsEnabled } from "./tts.ts";
 import {
+  VOICE_ID_RE,
   clipVoiceText,
   fallbackVoiceId,
   isVoiceGender,
@@ -42,7 +42,7 @@ export class AdminSettingsInputError extends Error {}
 const newProviderId = (): string => `v-${crypto.randomUUID().slice(0, 8)}`;
 const newPresetId = (): string => `m-${crypto.randomUUID().slice(0, 8)}`;
 const maskKey = (key: string): string =>
-  key.length > 8 ? `${key.slice(0, 5)}…${key.slice(-4)}` : key ? "已配置" : "";
+  key.length > 12 ? `${key.slice(0, 4)}…${key.slice(-3)}` : key ? "已配置" : "";
 
 export async function getAdminSettingsView(store: KVStore, config: AppConfig) {
   const settings = await getSettings(store);
@@ -55,7 +55,7 @@ export async function getAdminSettingsView(store: KVStore, config: AppConfig) {
       baseUrl: provider.baseUrl,
       openaiFormat: provider.openaiFormat,
       apiKeyMasked: maskKey(provider.apiKey),
-      hasKey: Boolean(provider.apiKey),
+      hasKey: !!provider.apiKey,
       modelCount: settings.presets.filter((preset) => preset.providerId === provider.id).length,
     })),
     presets: settings.presets.map((preset) => {
@@ -69,7 +69,7 @@ export async function getAdminSettingsView(store: KVStore, config: AppConfig) {
         providerName: provider?.name ?? "供应商已删除",
         provider: provider?.provider ?? null,
         openaiFormat: provider?.openaiFormat ?? "chat",
-        hasKey: provider ? Boolean(provider.apiKey) : false,
+        hasKey: provider ? !!provider.apiKey : false,
       };
     }),
     defaultPreset: settings.defaultPreset,
@@ -89,19 +89,19 @@ export async function getAdminSettingsView(store: KVStore, config: AppConfig) {
     tts: {
       enabled: settings.ttsEnabled !== false,
       apiKeyMasked: maskKey(settings.ttsApiKey ?? ""),
-      hasKey: Boolean(settings.ttsApiKey),
+      hasKey: !!settings.ttsApiKey,
       voiceId: settings.ttsVoiceId,
       model: settings.ttsModel,
       dailyLimit: settings.ttsDailyLimit,
       candidates: settings.ttsCandidates,
       /** 朗读导演此刻是否生效(后台没设过就按 .env) */
       director: settings.ttsDirector ?? config.ttsDirector,
-      voiceLibrary: settings.ttsVoiceLibrary.map(({ previewUrl, ...voice }) => ({ ...voice, hasSample: Boolean(previewUrl) })),
+      voiceLibrary: settings.ttsVoiceLibrary.map(({ previewUrl, ...voice }) => ({ ...voice, hasSample: !!previewUrl })),
       /** 后台 + .env 合并后,用户端此刻能不能用 */
       active: ttsEnabled(resolveTtsConfig(config, settings)),
       env: {
         apiKeyMasked: maskKey(config.breezeApiKey),
-        hasKey: Boolean(config.breezeApiKey),
+        hasKey: !!config.breezeApiKey,
         voiceId: config.ttsVoiceId,
         model: config.ttsModel,
         dailyLimit: config.dailyTtsLimit,
@@ -126,6 +126,18 @@ export async function getAdminSettingsView(store: KVStore, config: AppConfig) {
       annotationPrefetchConcurrency: config.annotationPrefetchConcurrency,
     },
   };
+}
+
+/** 兼容历史数字等标量输入，避免把对象误认成有效用户名、模型名或密钥。 */
+export function adminText(value: unknown): string {
+  if (value == null) return "";
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return String(value);
+  throw new AdminSettingsInputError("文本字段不能是对象或数组");
+}
+
+export function parseAdminBoolean(value: unknown, label: string): boolean {
+  if (typeof value !== "boolean") throw new AdminSettingsInputError(`${label}须为布尔值`);
+  return value;
 }
 
 export function parseAdminInteger(value: unknown, label: string, minimum = 0): number | null {
@@ -160,30 +172,28 @@ export async function patchGlobalSettings(store: KVStore, input: Record<string, 
   if ("annotationPrefetchConcurrency" in input) {
     patch.annotationPrefetchConcurrency = parseAdminInteger(input.annotationPrefetchConcurrency, "预取并发数", 1);
   }
-  if ("annotationCurve" in input) patch.annotationCurve = Boolean(input.annotationCurve);
-  if ("moderateUploads" in input) patch.moderateUploads = Boolean(input.moderateUploads);
+  if ("annotationCurve" in input) patch.annotationCurve = parseAdminBoolean(input.annotationCurve, "annotationCurve");
+  if ("moderateUploads" in input) patch.moderateUploads = parseAdminBoolean(input.moderateUploads, "moderateUploads");
   if ("bookmarkletImportEnabled" in input) {
-    patch.bookmarkletImportEnabled = Boolean(input.bookmarkletImportEnabled);
+    patch.bookmarkletImportEnabled = parseAdminBoolean(input.bookmarkletImportEnabled, "bookmarkletImportEnabled");
   }
   await saveSettings(store, patch);
 }
 
 /* ── 示范朗读(Breeze TTS 2) ── */
 
-/** voice_id / model_id 会进 URL 路径与请求体,只放行常见 ID 字符 */
-const TTS_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 /** API Key 进请求头:不能有空白、换行等控制字符 */
 const TTS_KEY_RE = /^[\x21-\x7e]{8,512}$/;
 
 function parseTtsId(value: unknown, label: string): string | null {
-  const text = String(value ?? "").trim();
+  const text = adminText(value).trim();
   if (!text) return null;
-  if (!TTS_ID_RE.test(text)) throw new AdminSettingsInputError(`${label}只能包含字母、数字、点、下划线和短横线`);
+  if (!VOICE_ID_RE.test(text)) throw new AdminSettingsInputError(`${label}只能包含字母、数字、点、下划线和短横线`);
   return text;
 }
 
 function parseTtsKey(value: unknown): string | null {
-  const text = String(value ?? "").trim();
+  const text = adminText(value).trim();
   if (!text) return null;
   if (!TTS_KEY_RE.test(text)) throw new AdminSettingsInputError("API Key 格式不对(不能含空格或中文)");
   return text;
@@ -244,18 +254,19 @@ function describeLibraryChange(before: readonly LibraryVoice[], after: readonly 
  * 保存示范朗读设置。API Key 留空 = 沿用原 Key,`clearApiKey` = 删掉后台 Key 回落 .env。
  * 返回实际变动的项(给操作日志用,绝不含 Key 本身)。
  */
-export async function patchTtsSettings(store: KVStore, input: Record<string, unknown>): Promise<string[]> {
+export async function patchTtsSettings(store: KVStore, input: Record<string, unknown>, defaultKey = ""): Promise<string[]> {
   const changes: string[] = [];
   // 查样音地址要读存储,不能放进下面同步的读改写里
-  const previews = "voiceLibrary" in input ? await cachedVoiceInfo(store) : new Map();
+  const probeKey = input.clearApiKey === true ? defaultKey : parseTtsKey(input.apiKey) ?? (await getSettings(store)).ttsApiKey ?? defaultKey;
+  const previews = "voiceLibrary" in input ? await cachedVoiceInfo(store, probeKey) : new Map();
   await updateSettings(store, (current) => {
     const patch: SettingsPatch = {};
     if ("enabled" in input) {
-      const enabled = Boolean(input.enabled);
+      const enabled = parseAdminBoolean(input.enabled, "enabled");
       if (enabled !== (current.ttsEnabled !== false)) changes.push(enabled ? "开启" : "关闭");
       patch.ttsEnabled = enabled;
     }
-    if (input.clearApiKey === true) {
+    if ("clearApiKey" in input && parseAdminBoolean(input.clearApiKey, "clearApiKey")) {
       if (current.ttsApiKey) changes.push("清除后台 API Key");
       patch.ttsApiKey = null;
     } else {
@@ -273,8 +284,12 @@ export async function patchTtsSettings(store: KVStore, input: Record<string, unk
       patch.ttsModel = parseTtsId(input.model, "模型 ID");
       if (patch.ttsModel !== current.ttsModel) changes.push(`模型 → ${patch.ttsModel ?? "服务器默认"}`);
     }
+    const previousKey = current.ttsApiKey ?? defaultKey;
+    const nextKey = patch.ttsApiKey === undefined ? previousKey : patch.ttsApiKey ?? defaultKey;
+    const library = previousKey === nextKey ? current.ttsVoiceLibrary : current.ttsVoiceLibrary.map(v => ({ ...v, previewUrl: null }));
+    if (previousKey !== nextKey) patch.ttsVoiceLibrary = library;
     if ("voiceLibrary" in input) {
-      patch.ttsVoiceLibrary = parseVoiceLibrary(input.voiceLibrary, current.ttsVoiceLibrary, previews);
+      patch.ttsVoiceLibrary = parseVoiceLibrary(input.voiceLibrary, library, nextKey === probeKey ? previews : new Map());
       const change = describeLibraryChange(current.ttsVoiceLibrary, patch.ttsVoiceLibrary);
       if (change) changes.push(change);
     }
@@ -287,7 +302,7 @@ export async function patchTtsSettings(store: KVStore, input: Record<string, unk
       if (candidates !== current.ttsCandidates) changes.push(`每句合成 → ${candidates === null ? "服务器默认" : `${candidates} 遍`}`);
     }
     if ("director" in input) {
-      const director = Boolean(input.director);
+      const director = parseAdminBoolean(input.director, "director");
       if (director !== current.ttsDirector) changes.push(`朗读导演 → ${director ? "开" : "关"}`);
       patch.ttsDirector = director;
     }
@@ -303,7 +318,7 @@ export async function patchTtsSettings(store: KVStore, input: Record<string, unk
 }
 
 export type TtsProbeResolution =
-  | { ok: true; config: AppConfig }
+  | { ok: true; config: AppConfig; draft?: boolean }
   | { ok: false; message: string };
 
 /**
@@ -318,6 +333,7 @@ export async function resolveTtsProbeConfig(
 ): Promise<TtsProbeResolution> {
   const settings = await getSettings(store);
   const config = resolveTtsConfig(base, { ...settings, ttsEnabled: true });
+  const savedKey = config.breezeApiKey;
   try {
     config.breezeApiKey = parseTtsKey(input.apiKey) ?? config.breezeApiKey;
     config.ttsVoiceId = parseTtsId(input.voiceId, "声音 ID") ?? config.ttsVoiceId;
@@ -329,71 +345,65 @@ export async function resolveTtsProbeConfig(
   if (!config.breezeApiKey) return { ok: false, message: "还没有 API Key:请先填写 Breeze API Key" };
   if (needVoice && !config.ttsVoiceId) config.ttsVoiceId = fallbackVoiceId(config);
   if (needVoice && !config.ttsVoiceId) return { ok: false, message: "请先填写或选择一个声音" };
-  return { ok: true, config };
+  const draft = savedKey !== config.breezeApiKey;
+  if (draft) config.ttsVoiceLibrary = config.ttsVoiceLibrary.map(v => ({ ...v, previewUrl: null }));
+  return { ok: true, config, draft };
 }
 
-function providerProtocol(input: Record<string, unknown>): {
-  provider: LlmProvider;
-  openaiFormat: OpenAICompatFormat;
-} {
-  const value = String(input.provider ?? "").trim();
+function providerTarget(provider: LlmProvider, format: OpenAICompatFormat, raw: string) {
+  try {
+    return normalizeProviderUrl(provider, format, raw);
+  } catch (error) {
+    throw new AdminSettingsInputError(error instanceof Error ? error.message : "供应商地址无效");
+  }
+}
+
+/** 保存和探测共用同一目标与密钥校验。只传 id 时按已保存的协议和地址探测。 */
+function providerCredentials(input: Record<string, unknown>, existing?: LlmProviderConfig): ProbeInput & { openaiFormat: OpenAICompatFormat } {
+  const value = adminText(input.provider ?? existing?.provider ?? "openai").trim();
+  if (!["anthropic", "openai", "openai-chat", "openai-responses", "openai-gemini"].includes(value)) {
+    throw new AdminSettingsInputError("供应商协议无效");
+  }
   const provider = value === "anthropic" ? "anthropic" : "openai";
-  const openaiFormat =
-    value === "openai-gemini" || input.openaiFormat === "gemini"
-      ? "gemini"
-      : value === "openai-responses" || input.openaiFormat === "responses"
-        ? "responses"
-        : "chat";
-  return { provider, openaiFormat };
-}
-
-function hasExplicitOpenAIFormat(input: Record<string, unknown>): boolean {
-  const provider = String(input.provider ?? "").trim();
-  return Object.hasOwn(input, "openaiFormat")
-    || provider === "openai-chat"
-    || provider === "openai-gemini"
-    || provider === "openai-responses";
-}
-
-function normalizedProviderInput(input: Record<string, unknown>): Omit<LlmProviderConfig, "apiKey"> & { apiKey: string } {
-  const id = String(input.id ?? "").trim() || newProviderId();
-  const name = String(input.name ?? "").trim();
-  if (!name) throw new AdminSettingsInputError("请填写供应商名称");
-  const { provider, openaiFormat } = providerProtocol(input);
-  const rawBaseUrl = String(input.baseUrl ?? "");
-  const baseUrl = provider === "openai"
-    ? normalizeOpenAICompatBaseUrl(rawBaseUrl, openaiFormat)
-    : rawBaseUrl.trim().replace(/\/+$/, "");
-  if (provider === "openai" && !/^https?:\/\//.test(baseUrl)) {
-    throw new AdminSettingsInputError("OpenAI 兼容协议必须填写 Base URL(http/https)");
+  const requested = value.startsWith("openai-") ? value.slice(7) : input.openaiFormat;
+  if (requested !== undefined && requested !== "chat" && requested !== "responses" && requested !== "gemini") {
+    throw new AdminSettingsInputError("OpenAI 格式无效");
   }
-  if (baseUrl && !/^https?:\/\//.test(baseUrl)) {
-    throw new AdminSettingsInputError("Base URL 必须以 http(s):// 开头");
+  const explicit = "explicitBaseUrl" in input ? parseAdminBoolean(input.explicitBaseUrl, "explicitBaseUrl") : "baseUrl" in input;
+  const raw = adminText(input.baseUrl).trim() || (explicit ? "" : existing?.baseUrl ?? "");
+  const openaiFormat = inferOpenAICompatFormat(raw, requested ?? existing?.openaiFormat);
+  const target = providerTarget(provider, openaiFormat, raw);
+  let apiKey = adminText(input.apiKey).trim();
+  if (!apiKey && existing) {
+    if (existing.provider !== provider || existing.openaiFormat !== openaiFormat ||
+        providerTarget(existing.provider, existing.openaiFormat, existing.baseUrl).origin !== target.origin) {
+      throw new AdminSettingsInputError("供应商协议、格式或地址来源已改变，请重新填写 API Key");
+    }
+    apiKey = existing.apiKey;
   }
-  return {
-    id,
-    name,
-    provider,
-    baseUrl,
-    apiKey: String(input.apiKey ?? "").trim(),
-    openaiFormat,
-  };
+  if (!apiKey) throw new AdminSettingsInputError("请填写 API Key");
+  return { provider, openaiFormat, baseUrl: raw ? target.baseUrl : "", apiKey };
 }
 
 export async function upsertAdminProvider(store: KVStore, input: Record<string, unknown>): Promise<string> {
-  const candidate = normalizedProviderInput(input);
+  return (await saveAdminProvider(store, input)).id;
+}
+
+export async function saveAdminProvider(store: KVStore, input: Record<string, unknown>) {
+  const id = adminText(input.id).trim() || newProviderId();
+  const name = adminText(input.name).trim();
+  if (!name) throw new AdminSettingsInputError("请填写供应商名称");
+  let isNew = false;
   await updateSettings(store, (settings) => {
-    const existing = settings.providers.find((provider) => provider.id === candidate.id);
-    const apiKey = candidate.apiKey || existing?.apiKey || "";
-    if (!apiKey) throw new AdminSettingsInputError("请填写 API Key");
-    const provider = { ...candidate, apiKey };
     const providers = [...settings.providers];
-    const index = providers.findIndex((item) => item.id === provider.id);
-    if (index >= 0) providers[index] = provider;
-    else providers.push(provider);
+    const index = providers.findIndex((item) => item.id === id);
+    const provider = { id, name, ...providerCredentials(input, providers[index]) };
+    isNew = index < 0;
+    if (isNew) providers.push(provider);
+    else providers[index] = provider;
     return { providers };
   });
-  return candidate.id;
+  return { id, name, isNew };
 }
 
 function prunePresetRefs(
@@ -414,19 +424,27 @@ function prunePresetRefs(
   };
 }
 
-export async function deleteAdminProvider(store: KVStore, id: string): Promise<void> {
+export async function deleteAdminProvider(store: KVStore, id: string): Promise<string> {
+  let name = id;
   await updateSettings(store, (settings) => {
+    name = settings.providers.find((p) => p.id === id)?.name ?? id;
     const providers = settings.providers.filter((provider) => provider.id !== id);
     const presets = settings.presets.filter((preset) => preset.providerId !== id);
     return { providers, presets, ...prunePresetRefs(settings, presets) };
   });
+  return name;
 }
 
 export async function upsertAdminPreset(store: KVStore, input: Record<string, unknown>): Promise<string> {
-  const id = String(input.id ?? "").trim() || newPresetId();
-  const providerId = String(input.providerId ?? "").trim();
-  const model = String(input.model ?? "").trim();
-  const name = String(input.name ?? "").trim() || model;
+  return (await saveAdminPreset(store, input)).id;
+}
+
+export async function saveAdminPreset(store: KVStore, input: Record<string, unknown>) {
+  let isNew = false;
+  const id = adminText(input.id).trim() || newPresetId();
+  const providerId = adminText(input.providerId).trim();
+  const model = adminText(input.model).trim();
+  const name = adminText(input.name).trim() || model;
   if (!providerId) throw new AdminSettingsInputError("请选择供应商");
   if (!model) throw new AdminSettingsInputError("请填写模型 ID");
   await updateSettings(store, (settings) => {
@@ -437,60 +455,56 @@ export async function upsertAdminPreset(store: KVStore, input: Record<string, un
     const presets = [...settings.presets];
     const index = presets.findIndex((item) => item.id === id);
     const eligible = canUseCodexUltrafast(provider, model);
-    if ("codexUltrafast" in input && typeof input.codexUltrafast !== "boolean") {
-      throw new AdminSettingsInputError("Ultrafast 开关须为布尔值");
-    }
+    if ("codexUltrafast" in input) parseAdminBoolean(input.codexUltrafast, "Ultrafast 开关");
     if (input.codexUltrafast === true && !eligible) {
       throw new AdminSettingsInputError("Ultrafast 适用于使用 Chat 或 Responses 协议的 GPT / Codex 模型");
     }
     const codexUltrafast = eligible && (input.codexUltrafast ?? presets[index]?.codexUltrafast) === true;
     const preset: LlmPreset = { id, name, providerId, model, codexUltrafast };
-    if (index >= 0) presets[index] = preset;
+    isNew = index < 0;
+    if (!isNew) presets[index] = preset;
     else presets.push(preset);
     return { presets };
   });
-  return id;
+  return { id, name, isNew };
 }
 
-export async function deleteAdminPreset(store: KVStore, id: string): Promise<void> {
+export async function deleteAdminPreset(store: KVStore, id: string): Promise<string> {
+  let name = id;
   await updateSettings(store, (settings) => {
+    name = settings.presets.find((p) => p.id === id)?.name ?? id;
     const presets = settings.presets.filter((preset) => preset.id !== id);
     return { presets, ...prunePresetRefs(settings, presets) };
   });
+  return name;
 }
 
-export async function setAdminDefaultPreset(store: KVStore, input: Record<string, unknown>): Promise<void> {
-  await saveSettings(store, { defaultPreset: input.id ? String(input.id) : null });
-}
-
-export async function patchAdminAssignments(store: KVStore, input: Record<string, unknown>): Promise<void> {
-  const assignments: Partial<Record<LlmTask, string | null>> = {};
-  for (const task of LLM_TASKS) {
-    if (task in input) assignments[task] = input[task] ? String(input[task]) : null;
+function checkedPreset(settings: AdminSettings, id: unknown): string | null {
+  if (id === null) return null;
+  if (typeof id !== "string" || !settings.presets.some((preset) => preset.id === id)) {
+    throw new AdminSettingsInputError("模型预设不存在或已删除，解除分配请传 null");
   }
-  await saveAssignments(store, assignments);
+  return id;
 }
 
-export async function resolveProviderProbeInput(
-  store: KVStore,
-  input: Record<string, unknown>,
-): Promise<ProbeInput> {
-  const { provider, openaiFormat: requestedFormat } = providerProtocol(input);
-  const formatWasExplicit = hasExplicitOpenAIFormat(input);
-  const baseUrlWasExplicit = input.explicitBaseUrl === true;
-  let openaiFormat = requestedFormat;
-  let baseUrl = String(input.baseUrl ?? "").trim();
-  let apiKey = String(input.apiKey ?? "").trim();
-  const id = String(input.id ?? "").trim();
-  if (id && (!apiKey || (!baseUrl && !baseUrlWasExplicit) || !formatWasExplicit)) {
-    const existing = (await getSettings(store)).providers.find((item) => item.id === id);
-    if (existing) {
-      if (!apiKey) apiKey = existing.apiKey;
-      if (!baseUrl && !baseUrlWasExplicit) baseUrl = existing.baseUrl;
-      if (!formatWasExplicit) openaiFormat = existing.openaiFormat;
+export function setAdminDefaultPreset(store: KVStore, input: Record<string, unknown>): Promise<AdminSettings> {
+  return updateSettings(store, (settings) => ({ defaultPreset: checkedPreset(settings, input.id) }));
+}
+
+export function patchAdminAssignments(store: KVStore, input: Record<string, unknown>): Promise<AdminSettings> {
+  return updateSettings(store, (settings) => {
+    const assignments = { ...settings.assignments };
+    for (const task of LLM_TASKS) {
+      if (task in input) assignments[task] = checkedPreset(settings, input[task]);
     }
-  }
-  return { provider, baseUrl, apiKey, openaiFormat };
+    return { assignments };
+  });
+}
+
+export async function resolveProviderProbeInput(store: KVStore, input: Record<string, unknown>): Promise<ProbeInput> {
+  const id = adminText(input.id).trim();
+  const existing = id ? (await getSettings(store)).providers.find((item) => item.id === id) : undefined;
+  return providerCredentials(input, existing);
 }
 
 export type PresetProbeResolution =
@@ -502,7 +516,7 @@ export async function resolvePresetProbeConfig(
   base: AppConfig,
   input: Record<string, unknown>,
 ): Promise<PresetProbeResolution> {
-  const id = String(input.id ?? "").trim();
+  const id = adminText(input.id).trim();
   const settings = await getSettings(store);
   const preset = settings.presets.find((item) => item.id === id);
   const provider = preset && settings.providers.find((item) => item.id === preset.providerId);
@@ -510,6 +524,7 @@ export async function resolvePresetProbeConfig(
     return { ok: false, message: "模型不存在或供应商已删除", status: 400 };
   }
   if (!provider.apiKey) return { ok: false, message: "该供应商未配置 API Key", status: 200 };
+  providerTarget(provider.provider, provider.openaiFormat, provider.baseUrl);
   return {
     ok: true,
     config: presetToConfig(applyGlobalSettings(base, settings), {

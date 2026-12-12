@@ -1,4 +1,5 @@
-import { mkdir, readFile, writeFile, unlink, readdir, rename } from "node:fs/promises";
+import { mkdir, readFile, writeFile, unlink, readdir, rename, rmdir } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import { join, dirname } from "node:path";
 import type { KVStore } from "./types.ts";
 
@@ -27,6 +28,48 @@ export class FsStore implements KVStore {
   private fileFor(key: string): string {
     const { ns, name } = splitKey(key);
     return join(this.rootDir, ns, `${encodeURIComponent(name)}.json`);
+  }
+
+  /** 同文件系统原子发布带唯一所有者文件的非空目录。进程中断后只回收已退出 PID 的那一份。 */
+  async withScriptLock<T>(id: string, operation: () => Promise<T>): Promise<T> {
+    const root = join(this.rootDir, ".script-locks");
+    const owner = process.pid + "." + crypto.randomUUID();
+    const temp = join(root, owner);
+    const lock = join(root, encodeURIComponent(id) + ".lock");
+    await mkdir(temp, { recursive: true });
+    let held = false;
+    try {
+      await writeFile(join(temp, owner), "");
+      const deadline = Date.now() + 15_000;
+      for (;;) {
+        try {
+          await rename(temp, lock);
+          held = true;
+          break;
+        } catch (error) {
+          if (!["EEXIST", "ENOTEMPTY"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+          if (Date.now() >= deadline) throw new Error("等待剧本写锁超时");
+          const [file] = await readdir(lock).catch(() => []);
+          if (file && /^\d+\.[a-f0-9-]+$/.test(file)) {
+            try {
+              process.kill(Number(file.split(".")[0]), 0);
+            } catch (probe) {
+              if ((probe as NodeJS.ErrnoException).code === "ESRCH") {
+                await unlink(join(lock, file)).catch(() => {});
+                await rmdir(lock).catch(() => {});
+              }
+            }
+          }
+          await delay(15);
+        }
+      }
+      return await operation();
+    } finally {
+      const dir = held ? lock : temp;
+      await unlink(join(dir, owner)).catch(() => {});
+      // 另一个进程可能已用非空目录替换了空锁，rmdir 不会删除它。
+      await rmdir(dir).catch(() => {});
+    }
   }
 
   async get(key: string): Promise<string | null> {

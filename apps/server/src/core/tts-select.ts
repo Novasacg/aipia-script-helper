@@ -147,7 +147,7 @@ export function analyzeSpeech(x: Float32Array): SpeechFeatures {
 
 /** 要读的字数:汉字、字母数字串各算一个音节单位,标点和空格不算 */
 export function speechUnits(text: string): number {
-  return (text.match(/\p{Script=Han}|[\p{L}\p{N}]+/gu) ?? []).length;
+  return (text.match(/\p{Script=Han}|(?:(?!\p{Script=Han})[\p{L}\p{N}])+/gu) ?? []).length;
 }
 
 /** 每秒字数(按 speechUnits 算) */

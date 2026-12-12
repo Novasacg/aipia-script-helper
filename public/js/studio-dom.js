@@ -15,7 +15,9 @@ export const action = (act, text, cls = "", attrs = {}) =>
 
 export function choices(values, current, { follow = "跟随", label = (value) => value } = {}) {
   const selected = String(current ?? "");
-  return [new Option(follow, "", !selected, !selected), ...values.map((value) => {
+  const fallback = selected && !values.some((value) => String(value) === selected)
+    ? [new Option(`当前使用（${selected}，选项已不在库中）`, selected, true, true)] : [];
+  return [new Option(follow, "", !selected, !selected), ...fallback, ...values.map((value) => {
     const active = String(value) === selected;
     return new Option(label(value), value, active, active);
   })];

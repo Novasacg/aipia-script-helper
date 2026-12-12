@@ -19,9 +19,13 @@ export const MODEL_RATE_LIMIT: RateLimitRule = { windowMs: 60_000, perUser: 6, p
 /** 返回剩余等待毫秒数(0 表示放行),供需要在命中缓存后再限流的路由使用 */
 export function createRateLimitChecker(rule: RateLimitRule = MODEL_RATE_LIMIT): (c: Context<AppEnv>) => number {
   const hits = new Map<string, { start: number; count: number }>();
+  const capacity = 10_000;
+  let nextSweep = 0;
   const take = (key: string, max: number, now: number): number => {
     const entry = hits.get(key);
     if (!entry || now - entry.start >= rule.windowMs) {
+      if (entry) hits.delete(key);
+      if (hits.size >= capacity) return Math.max(1, nextSweep - now);
       hits.set(key, { start: now, count: 1 });
       return 0;
     }
@@ -33,8 +37,13 @@ export function createRateLimitChecker(rule: RateLimitRule = MODEL_RATE_LIMIT): 
     const identity = c.get("identity");
     if (identity?.isAdmin && rule.exemptAdmins !== false) return 0;
     const now = Date.now();
-    if (hits.size > 5000) {
-      for (const [key, entry] of hits) if (now - entry.start >= rule.windowMs) hits.delete(key);
+    if (now >= nextSweep) {
+      nextSweep = now + Math.min(10_000, rule.windowMs);
+      // 重开窗口时重新插入，按窗口开始时间有序，遇到活跃键立即结束。
+      for (const [key, entry] of hits) {
+        if (now - entry.start < rule.windowMs) break;
+        hits.delete(key);
+      }
     }
     const waitUser = identity ? take(`u:${identity.slug}`, rule.perUser, now) : 0;
     const waitIp = waitUser || rule.perIp === undefined ? 0 : take(`ip:${clientIp(c)}`, rule.perIp, now);

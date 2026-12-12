@@ -1,3 +1,4 @@
+import type { ScriptSummary } from "../types.ts";
 import type { KVStore } from "../storage/types.ts";
 
 /**
@@ -26,4 +27,26 @@ export function notifyScriptSaved(store: KVStore, id: string): void {
       }
     }
   });
+}
+
+// 仅合并仍在执行的只读列表请求。书架私有字段按人失效，共享摘要变更影响所有读者。
+export const libraryReads = new WeakMap<KVStore, Map<string, Promise<ScriptSummary[]>>>();
+
+export function invalidateLibraryReads(store: KVStore, slug?: string): void {
+  if (slug === undefined) libraryReads.delete(store);
+  else libraryReads.get(store)?.delete(slug);
+}
+
+// 在删除锁内、推进代际后同步通知，旧任务不能跨过同 ID 的下一次入库。
+const deletionListeners = new WeakMap<KVStore, Set<Listener>>();
+
+export function onScriptDeleted(store: KVStore, listener: Listener): () => void {
+  let set = deletionListeners.get(store);
+  if (!set) deletionListeners.set(store, set = new Set());
+  set.add(listener);
+  return () => set.delete(listener);
+}
+
+export function notifyScriptDeleted(store: KVStore, id: string): void {
+  for (const listener of deletionListeners.get(store) ?? []) listener(id);
 }

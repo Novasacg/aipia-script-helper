@@ -34,6 +34,7 @@ export interface AnalysisView {
   characters: AnalysisDoc["characters"];
   performanceTips: string[];
   truncated?: boolean;
+  fromCache?: boolean;
 }
 
 export interface ScriptReviewView {
@@ -44,6 +45,7 @@ export interface ScriptReviewView {
   score: ScriptScore;
   generatedAt: string;
   truncated?: boolean;
+  fromCache?: boolean;
 }
 
 export function scriptView(doc: ScriptDoc): ScriptView {

@@ -3,12 +3,11 @@ import { bodyLimit } from "hono/body-limit";
 import type { AppDeps, AppEnv } from "../http/context.ts";
 import { recordAction } from "../http/audit.ts";
 import { createRateLimitChecker, modelRateLimiter, rateLimitedResponse } from "../http/rate-limit.ts";
-import { prepareBrowserArticle, extractArticleId, MAX_PUBLIC_FETCH_BYTES, PublicFetchError } from "../core/fetcher.ts";
+import { prepareBrowserArticle, extractArticleId, MAX_PUBLIC_FETCH_BYTES, PublicFetchError, SCRIPT_ID_RE } from "../core/fetcher.ts";
 import { etagMatches, weakEtag } from "../http/etag.ts";
-import { loadCover, parseCoverUrl, writeCover } from "../core/covers.ts";
+import { parseCoverUrl, saveCover } from "../core/covers.ts";
 import {
   addToLibrary,
-  libKey,
   removeFromLibrary,
   restoreToLibrary,
   sanitizeReadingPos,
@@ -17,9 +16,10 @@ import {
   type RestoreLibSnapshot,
 } from "../core/library.ts";
 import { loadTags, tagSummary } from "../core/tags.ts";
-import { captureScriptGeneration, ScriptUnavailableError, withCurrentScriptGeneration, withScriptLifecycle } from "../core/script-lifecycle.ts";
+import { captureScriptGeneration, ScriptUnavailableError } from "../core/script-lifecycle.ts";
 import {
   ArticleNotFoundError,
+  hasScriptBody,
   ingestPublicArticle,
   listLibraryScripts,
   loadScript,
@@ -35,7 +35,6 @@ export const BROWSER_DETAIL_BODY_LIMIT = MAX_PUBLIC_FETCH_BYTES + 64 * 1024;
 export const BROWSER_DETAIL_RATE_LIMIT = { windowMs: 60_000, perUser: 20, perIp: 40 };
 
 const SHELF_BATCH_MAX = 500;
-const SHELF_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
 export function scriptRoutes(deps: AppDeps): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
@@ -64,7 +63,7 @@ export function scriptRoutes(deps: AppDeps): Hono<AppEnv> {
   async function addScript(c: Context<AppEnv>, body: Record<string, unknown>, browserDetail?: unknown) {
     const identity = c.get("identity");
     const slug = identity.slug;
-    const id = extractArticleId(String(body.url ?? ""));
+    const id = typeof body.url === "number" || typeof body.url === "string" ? extractArticleId(String(body.url)) : null;
     if (!id) return c.json({ error: "请输入剧本本号或 aipiaxi 详情页链接" }, 400);
 
     const detail = browserDetail && typeof browserDetail === "object" ? browserDetail : null;
@@ -73,15 +72,16 @@ export function scriptRoutes(deps: AppDeps): Hono<AppEnv> {
     const finishLibraryAdd = async () => {
       await addToLibrary(store, slug, id);
       if (generation && photo !== undefined) {
-        await withCurrentScriptGeneration(store, generation, () => writeCover(store, id, photo));
+        await saveCover(store, id, photo, identity, generation);
       }
     };
 
     try {
       const readDetail = browserDetail === undefined ? undefined : prepareBrowserArticle(id, browserDetail);
-      if (!body.refresh) {
+      const overwrite = identity.isAdmin && body.overwrite === true;
+      if (!body.refresh && !overwrite) {
         const existing = await loadScript(store, id);
-        if (existing) {
+        if (existing && hasScriptBody(existing)) {
           await finishLibraryAdd();
           await recordAction(store, c, "add-script", `${existing.title}(${id})·缓存`);
           return c.json({ ...scriptView(existing), fromCache: true });
@@ -94,7 +94,7 @@ export function scriptRoutes(deps: AppDeps): Hono<AppEnv> {
       // 只有管理员能用公开版本覆盖,见 ingestPublicArticle。
       const { doc, written } = await ingestPublicArticle(store, id, async () => readDetail(), {
         signal: c.req.raw.signal,
-        overwrite: identity.isAdmin === true,
+        overwrite, firstAdd: !body.refresh,
       });
       await finishLibraryAdd();
       await recordAction(store, c, "add-script", `${doc.title}(${id})${written ? "" : "·保留已有版本"}`);
@@ -134,6 +134,7 @@ export function scriptRoutes(deps: AppDeps): Hono<AppEnv> {
   // 打开任意缓存剧本(支持链接/书签分享),收入自己的书架并刷新云端最近阅读时间,同时返回云端阅读进度。
   app.get("/:id", async (c) => {
     const id = c.req.param("id");
+    if (!SCRIPT_ID_RE.test(id)) return c.json({ error: "无效的剧本编号" }, 400);
     try {
       const doc = await loadScript(store, id);
       if (!doc) return c.json({ error: "未找到该剧本" }, 404);
@@ -163,27 +164,23 @@ export function scriptRoutes(deps: AppDeps): Hono<AppEnv> {
     const wait = checkCoverRate(c);
     if (wait) return rateLimitedResponse(c, "script-cover", wait);
     const id = c.req.param("id");
-    if (!SHELF_ID_RE.test(id)) return c.json({ error: "无效的剧本编号" }, 400);
+    if (!SCRIPT_ID_RE.test(id)) return c.json({ error: "无效的剧本编号" }, 400);
     const body = await c.req.json().catch(() => null);
     const url = parseCoverUrl(body?.url);
     if (url === undefined) return c.json({ error: "无效的封面地址" }, 422);
-    const { slug, isAdmin } = c.get("identity");
-    return withScriptLifecycle(store, id, async () => {
-      if (!(await store.get(`script:${id}`))) return c.json({ error: "未找到该剧本" }, 404);
-      if (!isAdmin) {
-        if (!(await store.get(libKey(slug, id)))) return c.json({ error: "剧本不在书架中" }, 403);
-        const existing = await loadCover(store, id);
-        if (existing) return c.json({ ok: true, cover: existing.url, kept: true });
-      }
-      await writeCover(store, id, url);
-      return c.json({ ok: true, cover: url });
-    });
+    try {
+      const result = await saveCover(store, id, url, c.get("identity"));
+      return result ? c.json(result) : c.json({ error: "剧本不在书架中" }, 403);
+    } catch (error) {
+      if (error instanceof ScriptUnavailableError) return c.json({ error: "未找到该剧本" }, 404);
+      throw error;
+    }
   });
 
   // 保存当前用户的云端阅读进度(段落索引 + 百分比)并刷新最近阅读时间。
   app.put("/:id/progress", async (c) => {
     const id = c.req.param("id");
-    if (!SHELF_ID_RE.test(id)) return c.json({ error: "无效的剧本编号" }, 400);
+    if (!SCRIPT_ID_RE.test(id)) return c.json({ error: "无效的剧本编号" }, 400);
     const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
     const pos = sanitizeReadingPos(body);
     if (!pos) return c.json({ error: "无效的阅读进度" }, 400);
@@ -215,7 +212,7 @@ export function scriptRoutes(deps: AppDeps): Hono<AppEnv> {
     const body = await c.req.json().catch(() => null) as { ids?: unknown } | null;
     const ids = Array.isArray(body?.ids) ? [...new Set(body.ids)] : [];
     if (!ids.length || ids.length > SHELF_BATCH_MAX) return null;
-    if (!ids.every((id) => typeof id === "string" && SHELF_ID_RE.test(id))) return null;
+    if (!ids.every((id) => typeof id === "string" && SCRIPT_ID_RE.test(id))) return null;
     return ids as string[];
   }
 
@@ -224,11 +221,22 @@ export function scriptRoutes(deps: AppDeps): Hono<AppEnv> {
     const ids = await readShelfIds(c);
     if (!ids) return c.json({ error: `请选择 1–${SHELF_BATCH_MAX} 本剧本` }, 400);
     const slug = c.get("identity").slug;
-    for (const id of ids) await removeFromLibrary(store, slug, id);
-    const first = await getJson<Pick<ScriptDoc, "title">>(store, `script:${ids[0]}`).catch(() => null);
-    const name = first?.title ? `${first.title}(${ids[0]})` : ids[0];
-    await recordAction(store, c, "delete-script", ids.length === 1 ? `${name}·移出书架` : `${name} 等 ${ids.length} 本·批量移出书架`);
-    return c.json({ ok: true, removed: ids });
+    const removed: string[] = [];
+    const failed: string[] = [];
+    for (const id of ids) {
+      try {
+        await removeFromLibrary(store, slug, id);
+        removed.push(id);
+      } catch {
+        failed.push(id);
+      }
+    }
+    if (removed.length) {
+      const first = await getJson<Pick<ScriptDoc, "title">>(store, `script:${removed[0]}`).catch(() => null);
+      const name = first?.title ? `${first.title}(${removed[0]})` : removed[0];
+      await recordAction(store, c, "delete-script", removed.length === 1 ? `${name}·移出书架` : `${name} 等 ${removed.length} 本·批量移出书架`);
+    }
+    return c.json({ ok: failed.length === 0, removed, failed });
   });
 
   // 撤销移出(单本或批量):放回书架并保留移出前的阅读进度与排序,已被彻底删除的跳过。
@@ -239,7 +247,7 @@ export function scriptRoutes(deps: AppDeps): Hono<AppEnv> {
     for (const raw of rawEntries) {
       if (!raw || typeof raw !== "object") continue;
       const item = raw as { id?: unknown; addedAt?: unknown; lastReadAt?: unknown; readPos?: unknown };
-      if (typeof item.id !== "string" || !SHELF_ID_RE.test(item.id)) continue;
+      if (typeof item.id !== "string" || !SCRIPT_ID_RE.test(item.id)) continue;
       const readPos = sanitizeReadingPos(item.readPos);
       snapshots.set(item.id, {
         ...(typeof item.addedAt === "string" ? { addedAt: item.addedAt } : {}),
@@ -249,7 +257,7 @@ export function scriptRoutes(deps: AppDeps): Hono<AppEnv> {
     }
     const rawIds = Array.isArray(body?.ids) ? body.ids : [...snapshots.keys()];
     const ids = [...new Set(rawIds)];
-    if (!ids.length || ids.length > SHELF_BATCH_MAX || !ids.every((id) => typeof id === "string" && SHELF_ID_RE.test(id))) {
+    if (!ids.length || ids.length > SHELF_BATCH_MAX || !ids.every((id) => typeof id === "string" && SCRIPT_ID_RE.test(id))) {
       return c.json({ error: `请选择 1–${SHELF_BATCH_MAX} 本剧本` }, 400);
     }
     const slug = c.get("identity").slug;
@@ -268,6 +276,7 @@ export function scriptRoutes(deps: AppDeps): Hono<AppEnv> {
   // 从「我的书架」移除:只删个人索引,不动剧本本体与共享缓存(彻底删除在管理员后台)。
   app.delete("/:id", async (c) => {
     const id = c.req.param("id");
+    if (!SCRIPT_ID_RE.test(id)) return c.json({ error: "无效的剧本编号" }, 400);
     const doc = await getJson<Pick<ScriptDoc, "title">>(store, `script:${id}`).catch(() => null);
     await removeFromLibrary(store, c.get("identity").slug, id);
     await recordAction(store, c, "delete-script", doc?.title ? `${doc.title}(${id})·移出书架` : `${id}·移出书架`);

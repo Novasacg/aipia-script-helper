@@ -1,4 +1,4 @@
-import { readFileSync, statSync } from "node:fs";
+import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { serve } from "@hono/node-server";
@@ -23,7 +23,7 @@ const config = loadConfig(process.env);
 // 字体 CDN:分片先从 CDN 取、失败回落本机 /fonts/;CSP font-src 同步放行它(见 http/font-assets.ts)
 const fontCdn = parseFontAssetBase(process.env.FONT_ASSET_BASE);
 if (process.env.FONT_ASSET_BASE?.trim() && !fontCdn) console.warn("⚠ FONT_ASSET_BASE 不是合法的 https 地址,字体继续走本机 /fonts/");
-const notoSerifScCss = readFileSync("public/css/fonts-noto-serif-sc.css", "utf8");
+const notoSerifScCss = await readFile("public/css/fonts-noto-serif-sc.css", "utf8");
 const fontAssetsCss = fontCdn ? rewriteFontCss(notoSerifScCss, fontCdn.base) : notoSerifScCss;
 const fontAssetsCssGzip = gzipSync(fontAssetsCss);
 const fontAssetsEtag = await weakEtag(fontAssetsCss);
@@ -95,11 +95,21 @@ interface CachedHtmlAsset {
 }
 const htmlAssetCache = new Map<string, CachedHtmlAsset>();
 
-async function readHtmlAsset(filePath: string): Promise<CachedHtmlAsset> {
-  const st = statSync(filePath);
+const htmlRefreshes = new Map<string, Promise<CachedHtmlAsset>>();
+
+function readHtmlAsset(filePath: string): Promise<CachedHtmlAsset> {
+  const pending = htmlRefreshes.get(filePath);
+  if (pending) return pending;
+  const refresh = refreshHtmlAsset(filePath).finally(() => htmlRefreshes.delete(filePath));
+  htmlRefreshes.set(filePath, refresh);
+  return refresh;
+}
+
+async function refreshHtmlAsset(filePath: string): Promise<CachedHtmlAsset> {
+  const st = await stat(filePath);
   const cached = htmlAssetCache.get(filePath);
   if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached;
-  const raw = readFileSync(filePath, "utf8");
+  const raw = await readFile(filePath, "utf8");
   const entry: CachedHtmlAsset = {
     mtimeMs: st.mtimeMs,
     size: st.size,
@@ -188,10 +198,30 @@ server.get("/css/font-assets.css", (c) => {
 });
 server.use("*", serveStatic({ root: "./public" }));
 
-// 默认只监听 127.0.0.1:对外一律经 Caddy,直连端口会绕过 X-Forwarded-For 的可信来源(限流与审计 IP)。
-serve({ fetch: server.fetch, port: config.port, hostname: config.host }, (info) => {
+// 默认只监听本机，代理来源由 http/audit.ts 校验。
+const listener = serve({ fetch: server.fetch, port: config.port, hostname: config.host }, (info) => {
   console.log(`走本记 → http://localhost:${info.port}(监听 ${config.host})`);
   if (fontCdn) console.log(`字体 CDN:${fontCdn.base}(失败回落本机 /fonts/)`);
   console.log(`默认模型(.env):${config.model}(${config.provider}),网页设置可覆盖`);
   if (!activeLlmKey(config)) console.warn("⚠ .env 未配置 API Key(管理员可在 /admin.html 配置)");
 });
+
+let stopping = false;
+function shutdown(signal: NodeJS.Signals) {
+  if (stopping) return;
+  stopping = true;
+  console.log(`[server] 收到 ${signal}，停止接收连接并等待在途请求`);
+  // 无在途任务时允许事件循环正常退出，长连接和后台任务最多等待 15 秒。
+  setTimeout(() => {
+    console.warn("[server] 等待关闭超时，强制退出");
+    process.exit(1);
+  }, 15_000).unref();
+  listener.close((error) => {
+    if (error) {
+      console.error("[server] 关闭失败", error);
+      process.exitCode = 1;
+    }
+  });
+}
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);

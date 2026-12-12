@@ -1,5 +1,5 @@
 const returnTargets = new WeakMap();
-const focusable = "a[href], summary, button, input, select, textarea, [tabindex]";
+const focusable = "a[href], summary, button, input, select, textarea, audio[controls], video[controls], [tabindex]";
 
 export function trapFocus(dialog, event) {
   if (event.key !== "Tab") return;

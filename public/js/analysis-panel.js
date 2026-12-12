@@ -1,6 +1,6 @@
-import { api } from "./api.js?v=41";
-import { askConfirm, trapFocus } from "./dialog.js?v=5";
-import { getAnalysisOpen, setAnalysisOpen } from "./settings.js?v=9";
+import { api } from "./api.js?v=43";
+import { askConfirm, trapFocus } from "./dialog.js?v=6";
+import { getAnalysisOpen, setAnalysisOpen } from "./settings.js?v=10";
 import { roleColor } from "./roles.js?v=4";
 
 // Reserve a downward drag before the browser decides to scroll. Once scrolled,
@@ -72,7 +72,7 @@ function bindSheetDrag(panel, dismiss) {
 }
 
 export function createAnalysisPanel({
-  $, on, readerState, readerScope, readerRequest, isReaderCurrent, isAbortError, isMissingError,
+  $, on, readerState, readerScope, isReaderCurrent, isAbortError, isMissingError,
   settle, currentView, showStatus, refreshMe,
 }) {
   let analysisState = null;
@@ -147,7 +147,7 @@ export function createAnalysisPanel({
     analysisLoading = true;
     analysisLoadError = "";
     renderAnalysisPanel();
-    const anaP = settle(readerRequest(readerToken, (signal) => api.getAnalysis(doc.id, { signal })));
+    const anaP = settle(readerScope.run(readerToken, (signal) => api.getAnalysis(doc.id, { signal })));
     await applyLoadedAnalysis(readerToken, anaP);
   }
 
@@ -555,7 +555,7 @@ export function createAnalysisPanel({
     reviewLoadError = "";
     renderReviewPanel();
     try {
-      const res = await readerRequest(readerToken, (signal) => api.getScriptReview(doc.id, { signal }));
+      const res = await readerScope.run(readerToken, (signal) => api.getScriptReview(doc.id, { signal }));
       if (!isReaderCurrent(readerToken)) return;
       reviewState = res ?? null;
       reviewLoaded = true;

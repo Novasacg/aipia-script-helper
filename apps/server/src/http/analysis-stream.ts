@@ -17,11 +17,16 @@ export function streamAnalysis(
     if (stream.aborted) disconnect.abort();
     const signal = AbortSignal.any([disconnect.signal, c.req.raw.signal]);
     const send = (event: string, data: unknown) => stream.writeSSE({ event, data: JSON.stringify(data) });
-    const ping = setInterval(() => { if (!signal.aborted) void send("ping", null); }, 15_000);
+    let writing: Promise<void> | undefined;
+    let pingWriting = true;
+    const ping = setInterval(() => {
+      if (signal.aborted || pingWriting || writing) return;
+      pingWriting = true;
+      void send("ping", null).catch(() => disconnect.abort()).finally(() => { pingWriting = false; });
+    }, 15_000);
     let pending: AnalysisDraft | undefined;
     let previous: AnalysisDraft | undefined;
     const sent = new Map<string, string>();
-    let writing: Promise<void> | undefined;
     let tick: ReturnType<typeof setTimeout> | undefined;
 
     function schedule() {
@@ -53,6 +58,7 @@ export function streamAnalysis(
 
     try {
       await send("ping", null);
+      pingWriting = false;
       const result = await run(signal, (draft) => {
         pending = draft;
         if (!previous) flush();

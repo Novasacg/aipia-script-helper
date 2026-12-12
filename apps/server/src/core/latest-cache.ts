@@ -18,9 +18,11 @@ export interface CacheEntry<T> {
 }
 
 /** 某剧本在该命名空间下的全部文档(任意代键、任意模型);坏 JSON 跳过 */
-export async function listScriptEntries<T>(store: KVStore, ns: string, id: string): Promise<CacheEntry<T>[]> {
+export async function listScriptEntries<T>(store: KVStore, ns: string, id: string, keys?: readonly string[]): Promise<CacheEntry<T>[]> {
   const entries: CacheEntry<T>[] = [];
-  for (const key of await store.list(`${ns}:${id}:`)) {
+  const prefix = `${ns}:${id}:`;
+  for (const key of keys ?? await store.list(prefix)) {
+    if (!key.startsWith(prefix)) continue;
     const doc = await getJson<T>(store, key);
     if (doc) entries.push({ key, doc });
   }
@@ -33,12 +35,23 @@ export function newestFirst<T extends { generatedAt?: string }>(a: CacheEntry<T>
 }
 
 /** 只留 keepKey 这一份:删掉同一剧本在该命名空间下的其他键,返回删了几份 */
-export async function pruneOtherEntries(store: KVStore, ns: string, id: string, keepKey: string): Promise<number> {
+export async function pruneOtherEntries(store: KVStore, ns: string, id: string, keepKey: string, prefetched?: readonly string[]): Promise<number> {
   let removed = 0;
-  for (const key of await store.list(`${ns}:${id}:`)) {
-    if (key === keepKey) continue;
-    await store.delete(key);
-    removed += 1;
+  let keys: readonly string[];
+  try {
+    keys = prefetched ?? await store.list(`${ns}:${id}:`);
+  } catch {
+    console.warn(`[cache] 无法列举旧缓存 ${ns}:${id}，已保留新结果`);
+    return 0;
+  }
+  for (const key of keys) {
+    if (key === keepKey || !key.startsWith(`${ns}:${id}:`)) continue;
+    try {
+      await store.delete(key);
+      removed += 1;
+    } catch {
+      console.warn(`[cache] 清理旧缓存失败 ${key}，已保留新结果`);
+    }
   }
   return removed;
 }

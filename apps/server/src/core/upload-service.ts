@@ -6,6 +6,7 @@ import { addToLibrary } from "./library.ts";
 import { moderateScript } from "./moderation.ts";
 import { consumeQuota, refundQuota } from "./quota.ts";
 import {
+  hasScriptBody,
   ingestUploadAtGeneration,
   loadScript,
   UploadCanonicalPersistedError,
@@ -154,7 +155,7 @@ export async function runUpload(input: RunUploadInput): Promise<UploadResult> {
         ensureActive(signal);
         const existing = await loadScript(store, id);
         await assertScriptGenerationCurrent(store, generation);
-        if (existing) return resultFromDoc(existing);
+        if (existing && hasScriptBody(existing)) return resultFromDoc(existing);
 
         const settings = await getSettings(store);
         ensureActive(signal);
@@ -215,7 +216,7 @@ export async function runUpload(input: RunUploadInput): Promise<UploadResult> {
         let structured;
         try {
           structured = await structureToArticleHtml(
-            text,
+            chunks,
             structureConfig,
             (done, total) => emit({ type: "structure-progress", done, total }),
             signal,

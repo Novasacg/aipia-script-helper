@@ -1,11 +1,14 @@
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
+import { AdminSettingsInputError } from "./core/admin-settings.ts";
 import { AccountUnavailableError } from "./core/account-lifecycle.ts";
 import { AnnotationJobRegistry } from "./core/annotation-jobs.ts";
 import { StudioRunner } from "./core/studio-runner.ts";
+import { TtsJobRegistry } from "./core/tts-jobs.ts";
 import { TtsGate } from "./core/tts-gate.ts";
 import { VoiceDirector } from "./core/voice-director.ts";
-import { onScriptSaved } from "./core/script-events.ts";
+import { ScriptUnavailableError } from "./core/script-lifecycle.ts";
+import { onScriptDeleted, onScriptSaved } from "./core/script-events.ts";
 import { authenticate } from "./core/users.ts";
 import { bearerToken } from "./http/auth-token.ts";
 import type { AppDeps, AppEnv } from "./http/context.ts";
@@ -27,14 +30,29 @@ export type { AppDeps, AppEnv } from "./http/context.ts";
 export const APP_VERSION = "0.2.0";
 export const API_JSON_BODY_LIMIT = 1024 * 1024;
 
+const autoTagListeners = new WeakMap<AppDeps["store"], () => void>();
+
 /** 平台无关的应用工厂:Node 与 Cloudflare Workers 入口各自注入 store/config */
-export function createApp(deps: AppDeps): Hono<AppEnv> {
+export function createApp(deps: AppDeps): Hono<AppEnv> & { dispose(): void } {
   const app = new Hono<AppEnv>();
   const { store, config } = deps;
+  let unsubscribe: (() => void) | undefined;
   if (deps.autoTagger) {
     const tagger = deps.autoTagger;
-    onScriptSaved(store, (id) => void tagger.schedule(id));
+    autoTagListeners.get(store)?.();
+    unsubscribe = onScriptSaved(store, (id) => void tagger.schedule(id));
+    autoTagListeners.set(store, unsubscribe);
   }
+
+  app.use("/api/*", async (c, next) => {
+    c.set("config", config);
+    await next();
+    const privateApi = /^\/api\/(?:me|login|logout|admin)(?:\/|$)/.test(c.req.path);
+    const denied = c.res.status === 401 || c.res.status === 403;
+    // 制作台音频版本等成功响应已有独立缓存策略，鉴权失败一律不缓存。
+    const audio = c.res.ok && c.res.headers.get("content-type")?.startsWith("audio/") && c.res.headers.has("cache-control");
+    if (denied || (privateApi && !audio)) c.header("Cache-Control", "private, no-store");
+  });
 
   // 请求体上限:普通 JSON 接口 1MB;文件导入、书签导入、浏览器代取剧本各自在路由里设更大的上限。
   const jsonLimit = bodyLimit({
@@ -91,20 +109,29 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
   // 同时向 Breeze 发几路合成按套餐排队(见 tts-gate.ts):阅读页的示范朗读和制作台共用一个闸门、一个朗读导演
   const ttsGate = new TtsGate();
   const director = new VoiceDirector(deps.store, deps.directorClient ? { clientFor: deps.directorClient } : {});
-  app.route("/api/tts", ttsRoutes(deps, annotationJobs, { gate: ttsGate, director }));
+  const jobs = new TtsJobRegistry();
+  const unsubscribeDeleted = onScriptDeleted(store, id => {
+    annotationJobs.cancelScript(id);
+    director.cancelScript(id);
+    jobs.revokeScript(store, id);
+  });
+  app.route("/api/tts", ttsRoutes(deps, annotationJobs, { gate: ttsGate, director, jobs }));
+  let studio: StudioRunner | undefined;
   // 有声剧制作台:要有音频文件存储才挂(只给管理员,走 /api/admin 的鉴权)
   if (deps.blobs) {
     const studioEnv = { store: deps.store, blobs: deps.blobs, config: deps.config, gate: ttsGate, director, annotationJobs, ttsFetch: deps.ttsFetch };
-    const studio = new StudioRunner(studioEnv);
+    studio = new StudioRunner(studioEnv);
     app.route("/api/admin/studio", studioRoutes(studioEnv, studio));
     // 重启前没跑完的全本合成接着跑
     if (deps.resumeStudioJobs !== false) void studio.resumeAll().catch((error) => console.warn("[studio] 恢复合成任务失败", error));
   }
-  app.route("/api/admin", adminRoutes(deps));
-  app.route("/api/admin", adminSettingsRoutes(deps));
+  app.route("/api/admin", adminRoutes(deps, studio));
+  app.route("/api/admin", adminSettingsRoutes(deps, ttsGate));
   app.route("/api/admin", adminTagRoutes(deps));
 
   app.onError((err, c) => {
+    if (err instanceof ScriptUnavailableError) return c.json({ error: err.message }, 404);
+    if (err instanceof AdminSettingsInputError) return c.json({ error: err.message }, 400);
     if (err instanceof AccountUnavailableError) {
       return c.json({ error: "账号已停用或不存在,请重新登录" }, 401);
     }
@@ -113,5 +140,11 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
     return c.json({ error: `服务暂时出错,请稍后重试(事件 ${eventId})` }, 500);
   });
 
-  return app;
+  return Object.assign(app, {
+    dispose() {
+      unsubscribeDeleted();
+      unsubscribe?.();
+      if (autoTagListeners.get(store) === unsubscribe) autoTagListeners.delete(store);
+    },
+  });
 }

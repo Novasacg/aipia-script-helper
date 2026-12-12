@@ -24,7 +24,7 @@ function progressFrame(event: UploadProgress): { event: string; data: unknown } 
     return { event: "stage", data: { message: `已提取 ${event.chars} 字,正在审核内容…` } };
   }
   if (event.type === "structuring") {
-    return { event: "stage", data: { message: "审核通过,开始 AI 整理…" } };
+    return { event: "stage", data: { message: event.moderated ? "审核通过,开始 AI 整理…" : "开始 AI 整理…" } };
   }
   return { event: "progress", data: { done: event.done, total: event.total } };
 }

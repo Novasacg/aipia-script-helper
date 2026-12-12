@@ -1,13 +1,15 @@
-import { api } from "./api.js?v=41";
-import { getToken, setToken } from "./settings.js?v=9";
+import { takeExpiredReader } from "./session.js?v=4";
+import { api } from "./api.js?v=43";
+import { getToken, setToken } from "./settings.js?v=10";
 import { initThemeToggle } from "./theme.js?v=7";
-import { trapFocus } from "./dialog.js?v=5";
+import { trapFocus } from "./dialog.js?v=6";
 
 const $ = (id) => document.getElementById(id);
 const target = new URL(location.href);
 target.pathname = "/";
 const expired = target.searchParams.get("loginExpired") === "1";
 target.searchParams.delete("loginExpired");
+if (expired) target.hash = "";
 
 function showLogin() {
   const gate = $("login-gate");
@@ -74,6 +76,12 @@ function showLogin() {
       setToken(token);
       if (!token || getToken() !== token) throw new Error("无法保存登录状态，请允许浏览器使用本地存储后重试");
       password.value = "";
+      const resume = takeExpiredReader();
+      if (expired && resume) {
+        // 登录响应只有昵称，必须用服务端的账号标识核对；无法确认时安全返回书架。
+        const me = await api.me({ silentAuth: true, signal: AbortSignal.timeout(5000) }).catch(() => null);
+        if (getToken() === token && me?.slug === resume.slug) target.hash = resume.hash;
+      }
       location.replace(target);
     } catch (e) {
       error.setAttribute("role", "alert");

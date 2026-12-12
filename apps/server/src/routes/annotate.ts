@@ -1,3 +1,7 @@
+import { generationInput } from "../http/generation-input.ts";
+import { normalizedHint } from "../core/prompt.ts";
+import { sha256Hex } from "../core/hash.ts";
+import { redactSecrets } from "../core/llm-transport.ts";
 import { Hono, type Context } from "hono";
 import { modelRateLimiter } from "../http/rate-limit.ts";
 import { streamSSE, type SSEStreamingApi } from "hono/streaming";
@@ -24,21 +28,22 @@ import {
 import { restoreCurve } from "../core/intensity-curve.ts";
 import { consumeQuota, refundQuota } from "../core/quota.ts";
 import { loadScript } from "../core/script-service.ts";
-import { ScriptUnavailableError } from "../core/script-lifecycle.ts";
+import { isCurrentScriptGeneration, scriptSnapshotEpoch, ScriptUnavailableError, type ScriptGenerationToken } from "../core/script-lifecycle.ts";
 import { effectiveConfig } from "../core/settings.ts";
 import { annotationView } from "../http/views.ts";
-import { getJson, type KVStore } from "../storage/types.ts";
+import type { KVStore } from "../storage/types.ts";
 import type { AnnotationDoc, AnnotationItem, ScriptDoc } from "../types.ts";
 import type { Identity } from "../core/users.ts";
 
-function formatAnnotateErrorDetail(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err);
-  const trimmed = raw.trim();
-  if (!trimmed) return "模型响应异常,请稍后重试";
-  if (/<(?:!doctype|html|head|body)\b/i.test(trimmed) || trimmed.length > 160) {
-    return "模型服务响应异常,请稍后重试";
-  }
-  return trimmed;
+function generationFailure(err: unknown, ctx: AnnotationRunContext, suffix = "") {
+  const errorId = crypto.randomUUID().slice(0, 8);
+  const detail = err instanceof Error ? [err.message, typeof err.cause === "string" ? err.cause : ""].join(" ") : String(err);
+  console.error("[annotate] generation failed", {
+    errorId, scriptId: ctx.doc.id, force: ctx.force,
+    detail: redactSecrets(detail, activeLlmKey(ctx.llmConfig)).slice(0, 500),
+  });
+  const reason = err instanceof Error && err.name === "TimeoutError" ? "模型响应超时" : "标注中断";
+  return { errorId, message: reason + suffix + "，请稍后重试（事件 " + errorId + "）" };
 }
 
 class AnnotationCancelledError extends Error {
@@ -50,6 +55,7 @@ class AnnotationCancelledError extends Error {
 
 interface AnnotationRunContext {
   doc: ScriptDoc;
+  generation: ScriptGenerationToken;
   llmConfig: AppConfig;
   configFingerprint: string;
   cacheIdentity: AnnotationCacheIdentity;
@@ -64,14 +70,15 @@ interface AnnotationRunContext {
 async function resolveAnnotationTarget(store: KVStore, id: string) {
   const doc = await loadScript(store, id);
   if (!doc) return null;
+  // 从同一份文档快照捕获。取消接口不能在正在提交的生命周期锁后等待。
+  const generation = { store, id, epoch: scriptSnapshotEpoch(doc) };
   const cacheIdentity = await annotationCacheIdentity(doc);
   const cacheKey = await annotationCacheKey(doc.id, cacheIdentity);
-  return { doc, cacheIdentity, cacheKey };
+  return { doc, cacheIdentity, cacheKey, generation };
 }
 
 function runningView(job: AnnotationJob, identity: Identity) {
-  const { startedAt, force, progress, items } = job.snapshot();
-  return { startedAt, force, progress, items, canCancel: job.canCancel(identity) };
+  return { ...job.snapshot(), canCancel: job.canCancel(identity) };
 }
 
 function streamAnnotationSSE(
@@ -91,36 +98,45 @@ function streamAnnotationSSE(
 async function pipeJobToStream(
   stream: SSEStreamingApi,
   job: AnnotationJob,
-  options: { snapshot?: Record<string, unknown>; signal?: AbortSignal },
+  options: { snapshot?: Record<string, unknown>; signal?: AbortSignal; canCancel: boolean },
 ): Promise<void> {
-  const { promise: detached, resolve: detach } = Promise.withResolvers<void>();
+  const detached = Promise.withResolvers<void>();
+  const finished = Promise.withResolvers<void>();
+  const detach = () => detached.resolve();
   stream.onAbort(detach);
-  const onAbort = () => detach();
-  options.signal?.addEventListener("abort", onAbort, { once: true });
+  options.signal?.addEventListener("abort", detach, { once: true });
   const isDetached = () => stream.aborted || Boolean(options.signal?.aborted);
   if (isDetached()) detach();
-  // LLM 单块可能 60s+ 无字节,定期 ping 防中间层断开空闲连接;排队等锁期间同样需要。
+  let pingWriting = true;
   const ping = setInterval(() => {
-    if (!isDetached()) void stream.writeSSE({ event: "ping", data: "" }).catch(() => {});
+    if (pingWriting || isDetached()) return;
+    pingWriting = true;
+    void stream.writeSSE({ event: "ping", data: "" }).catch(detach).finally(() => { pingWriting = false; });
   }, 15_000);
   const send = (event: string, data: unknown) => stream.writeSSE({ event, data: JSON.stringify(data) });
+  const stopListening = job.onFinished(finished.resolve);
+  let initialSent: Promise<void>;
+  const subscription = job.subscribe(async (event, data) => {
+    await initialSent;
+    if (isDetached()) return;
+    const payload = event === "snapshot" ? { ...(data as object), canCancel: options.canCancel } : data;
+    await send(event, payload).catch(detach);
+  });
   try {
-    // 先同步订阅再写首帧(snapshot 或初始 ping 刷出响应头),保证快照与后续事件之间不漏不重
-    const initialSent = options.snapshot
+    // 发起人保留 ping 首帧，旁观者从 snapshot 接回。订阅与初始写出之间没有 await。
+    initialSent = (options.snapshot
       ? send("snapshot", options.snapshot)
-      : stream.writeSSE({ event: "ping", data: "" });
-    const subscription = job.subscribe(async (event, data) => {
-      await initialSent;
-      if (!isDetached()) await send(event, data);
-    });
-    await Promise.race([
-      job.finished.then(() => Promise.all([initialSent, subscription.drained()])),
-      detached,
-    ]);
-    subscription.unsubscribe();
+      : send("ping", { jobId: job.id, hintApplied: true }))
+      .catch(detach).finally(() => { pingWriting = false; });
+    await Promise.race([finished.promise, detached.promise]);
+    if (job.isFinished && !isDetached()) {
+      await Promise.race([Promise.all([initialSent, subscription.drained()]), detached.promise]);
+    }
   } finally {
+    subscription.unsubscribe();
+    stopListening();
     clearInterval(ping);
-    options.signal?.removeEventListener("abort", onAbort);
+    options.signal?.removeEventListener("abort", detach);
   }
 }
 
@@ -138,7 +154,8 @@ async function runAnnotationJob(store: KVStore, job: AnnotationJob, ctx: Annotat
     await withAnnotationKeyLock(cacheKey, async () => {
       ensureActive();
       const { doc: cached, scriptCurrent } = await loadAnnotationCache(store, doc.id, cacheIdentity);
-      if (!scriptCurrent) {
+      ensureActive();
+      if (!scriptCurrent || !isCurrentScriptGeneration(store, ctx.generation)) {
         send("error", { message: "剧本已被删除或内容已更新" });
         return;
       }
@@ -151,7 +168,9 @@ async function runAnnotationJob(store: KVStore, job: AnnotationJob, ctx: Annotat
       // 续标:有"未完成"缓存且非强制 → 只补缺失行;续标不重复扣配额
       const isResume =
         cacheValid && !force && Boolean(cached) && cached!.complete === false;
-      const existingItems = isResume ? cached!.items : undefined;
+      const existingItems = isResume && doc.paragraphs.some(p =>
+        p.type === "dialogue" && !p.voiceEffect && !Object.hasOwn(cached!.items, p.id))
+        ? cached!.items : undefined;
       if (existingItems) job.seedItems(existingItems);
       // 强度曲线(实验):续标沿用进度里存的那条(没有就照没有的标,前后一致);新标注/重新标注按后台开关
       let curveStored = isResume ? cached!.intensityCurve : undefined;
@@ -184,8 +203,7 @@ async function runAnnotationJob(store: KVStore, job: AnnotationJob, ctx: Annotat
       let progressSaved = false;
       const refundQuotaOnce = async () => {
         if (!chargedQuota || generationSettled || quotaRefunded) return;
-        await refundQuota(store, identity.slug, "annotate", quotaDay);
-        quotaRefunded = true;
+        quotaRefunded = await refundQuota(store, identity.slug, "annotate", quotaDay);
       };
       const refundQuotaSafely = async () => {
         try {
@@ -197,7 +215,8 @@ async function runAnnotationJob(store: KVStore, job: AnnotationJob, ctx: Annotat
 
       // 边标边存:累积已标条目,每若干条落盘一次"未完成"进度(complete:false),
       // 暂停或服务重启后可从此进度续标。
-      const acc: Record<string, AnnotationItem> = { ...existingItems };
+      const acc: Record<string, AnnotationItem> = Object.assign(Object.create(null), existingItems);
+      let usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
       const savePartial = (outcome: "checkpoint" | "failed") =>
         persistAnnotationCache(store, cacheKey, {
           scriptId: doc.id,
@@ -206,13 +225,17 @@ async function runAnnotationJob(store: KVStore, job: AnnotationJob, ctx: Annotat
           model: llmConfig.model,
           configFingerprint,
           generatedAt: new Date().toISOString(),
-          usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+          usage,
           items: acc,
           skipped: [],
           complete: false,
           ...(curveStored ? { intensityCurve: curveStored } : {}),
-        } satisfies AnnotationDoc, { force, aborted: isAborted(), outcome });
+        } satisfies AnnotationDoc, {
+          force, aborted: isAborted(), outcome, generation: ctx.generation, signal: job.signal,
+        });
       const checkpointSchedule = new AnnotationCheckpointSchedule();
+      const total = cacheIdentity.dialogueIds!.size;
+      const oldItemCount = existingItems ? Object.keys(existingItems).length : 0;
       let generatedItems = 0;
       const generatedItemIds: string[] = [];
       let persistedItemIds: readonly string[] = [];
@@ -222,23 +245,34 @@ async function runAnnotationJob(store: KVStore, job: AnnotationJob, ctx: Annotat
         for await (const ev of annotateScript(
           doc,
           llmConfig,
-          { hint, existingItems, signal: job.signal, curve, planCurve },
+          {
+            hint, existingItems, signal: job.signal, curve, planCurve,
+            existingUsage: isResume ? cached!.usage : undefined,
+            async onConfirmed(batch, currentUsage) {
+              ensureActive();
+              usage = currentUsage;
+              for (const { id, item } of batch) {
+                acc[id] = item;
+                generatedItemIds.push(id);
+              }
+              generatedItems = generatedItemIds.length;
+              // 取消之后不能再写。首个已确认的非末批立即留存，后续仍按原节流策略落盘。
+              const firstBatch = !checkpointSchedule.savedItems && generatedItems > 0;
+              const pending = generatedItems + oldItemCount < total;
+              if (!force && pending && (firstBatch || checkpointSchedule.shouldSave(generatedItems))) {
+                const decision = await savePartial("checkpoint");
+                if (decision === "save-partial") {
+                  checkpointSchedule.markSaved(generatedItems);
+                  persistedItemIds = generatedItemIds.slice();
+                }
+              }
+            },
+          },
         )) {
           ensureActive();
           if (ev.type === "curve") {
             curveStored = ev.curve;
           } else if (ev.type === "item") {
-            acc[ev.id] = ev.item;
-            generatedItems += 1;
-            generatedItemIds.push(ev.id);
-            if (!force && checkpointSchedule.shouldSave(generatedItems)) {
-              const decision = await savePartial("checkpoint");
-              if (decision === "save-partial") {
-                checkpointSchedule.markSaved(generatedItems);
-                persistedItemIds = generatedItemIds.slice();
-              }
-            }
-            ensureActive();
             send("item", ev);
           } else if (ev.type === "done") {
             ensureActive();
@@ -246,7 +280,12 @@ async function runAnnotationJob(store: KVStore, job: AnnotationJob, ctx: Annotat
               force,
               aborted: isAborted(),
               outcome: "completed",
+              hadExisting: cacheValid,
+              generation: ctx.generation,
+              signal: job.signal,
+              beginCommit: () => job.beginCommit(),
             });
+            ensureActive();
             // 生成已跑完:无论 commit-final 还是 preserve(如 force 未标完保旧缓存),都不退配额。
             generationSettled = true;
             if (decision === "commit-final") {
@@ -254,12 +293,14 @@ async function runAnnotationJob(store: KVStore, job: AnnotationJob, ctx: Annotat
               ctx.audit();
               send("done", { fromCache: false, doc: annotationView(ev.doc) });
             } else if (decision === "preserve" && force) {
-              // force 结果不完整,旧完整缓存保留;告知前端未替换
-              const existing = await getJson<AnnotationDoc>(store, cacheKey);
+              // force 结果不完整，完整缓存和未完成进度都保留。
+              const existing = await loadAnnotationCache(store, doc.id, cacheIdentity);
+              ensureActive();
+              if (!existing.scriptCurrent) throw new ScriptUnavailableError();
               send("done", {
                 fromCache: true,
                 preserved: true,
-                doc: annotationView(existing ?? ev.doc),
+                doc: annotationView(existing.doc ?? cached ?? ev.doc),
               });
             } else {
               throw new AnnotationCancelledError();
@@ -277,7 +318,7 @@ async function runAnnotationJob(store: KVStore, job: AnnotationJob, ctx: Annotat
             await refundQuotaSafely();
           } else {
             const newItemCount =
-              Object.keys(acc).length - (existingItems ? Object.keys(existingItems).length : 0);
+              Object.keys(acc).length - oldItemCount;
             const settlement = interruptionSettlement({ charged: chargedQuota, newItemCount });
             // force 是原子替换:失败/取消保留旧 canonical;普通生成仍保存可续标进度。
             if (settlement === "save-partial") {
@@ -316,17 +357,12 @@ async function runAnnotationJob(store: KVStore, job: AnnotationJob, ctx: Annotat
             refunded: quotaRefunded,
           });
         } else {
-          console.error("[annotate] generation failed", {
-            scriptId: doc.id, model: llmConfig.model, force, generatedItems, progressSaved,
-          }, err);
           const suffix = quotaRefunded
             ? "(已退还配额)"
             : progressSaved
               ? "(已保留已标进度,可点「继续标注」免费续标)"
               : "";
-          send("error", {
-            message: `标注中断${suffix}:${formatAnnotateErrorDetail(err)}`,
-          });
+          send("error", generationFailure(err, ctx, suffix));
         }
       }
     }, job.signal);
@@ -335,8 +371,7 @@ async function runAnnotationJob(store: KVStore, job: AnnotationJob, ctx: Annotat
     if (isAborted() || err instanceof AnnotationCancelledError) {
       send("cancelled", { message: "已取消标注", saved: false, refunded: false });
     } else {
-      console.error("[annotate] job failed", { scriptId: doc.id, model: llmConfig.model, force }, err);
-      send("error", { message: `标注中断:${formatAnnotateErrorDetail(err)}` });
+      send("error", generationFailure(err, ctx));
     }
   }
 }
@@ -353,7 +388,7 @@ export function annotateRoutes(deps: AppDeps, jobs: AnnotationJobRegistry): Hono
     if (!target) return c.json({ error: "未找到该剧本" }, 404);
     const { doc: ann, scriptCurrent } = await loadAnnotationCache(store, target.doc.id, target.cacheIdentity);
     if (!scriptCurrent) return c.json({ error: "未找到该剧本" }, 404);
-    const job = jobs.get(target.cacheKey);
+    const job = jobs.get(target.cacheKey, target.generation);
     const running = job ? runningView(job, c.get("identity")) : undefined;
     if (!ann && !running) return c.json({ error: "尚未生成标注" }, 404);
     // 后台任务进行中:附带进度与内存中已生成的新条目,前端据此直接展示新内容并接回流
@@ -367,14 +402,15 @@ export function annotateRoutes(deps: AppDeps, jobs: AnnotationJobRegistry): Hono
     if (!target) return c.json({ error: "未找到该剧本" }, 404);
     const identity = c.get("identity");
     return streamAnnotationSSE(c, async (stream) => {
-      const job = jobs.get(target.cacheKey);
+      const job = jobs.get(target.cacheKey, target.generation);
       if (!job) {
         const { doc: ann } = await loadAnnotationCache(store, target.doc.id, target.cacheIdentity);
         await stream.writeSSE({ event: "idle", data: JSON.stringify({ doc: ann ? annotationView(ann) : null }) });
         return;
       }
       await pipeJobToStream(stream, job, {
-        snapshot: { ...job.snapshot(), canCancel: job.canCancel(identity) },
+        snapshot: runningView(job, identity),
+        canCancel: job.canCancel(identity),
         signal: c.req.raw.signal,
       });
     });
@@ -382,33 +418,45 @@ export function annotateRoutes(deps: AppDeps, jobs: AnnotationJobRegistry): Hono
 
   /** 显式暂停:只有发起人或管理员可以停,旁观者关页面不影响任务 */
   app.post("/:id/cancel", async (c) => {
+    const body = await generationInput(c);
+    if (!body) return c.json({ error: "无效的取消请求" }, 400);
     const target = await resolveAnnotationTarget(store, c.req.param("id"));
     if (!target) return c.json({ error: "未找到该剧本" }, 404);
-    const job = jobs.get(target.cacheKey);
+    const job = jobs.get(target.cacheKey, target.generation);
     if (!job) return c.json({ error: "没有进行中的标注" }, 404);
     if (!job.canCancel(c.get("identity"))) {
       return c.json({ error: "这次标注由其他人发起,只有发起人可以暂停" }, 409);
     }
-    job.cancel();
+    if (!job.cancel(body.jobId)) {
+      const stale = body.jobId !== undefined && body.jobId !== job.id;
+      return c.json({ ok: false, stale, error: stale ? "标注任务已更换" : "标注正在提交或已结束" }, 409);
+    }
     return c.json({ ok: true });
   });
 
   app.post("/:id", limiter, async (c) => {
+    const body = await generationInput(c);
+    if (!body) return c.json({ error: "请提供有效的 JSON 对象和正确的字段类型" }, 400);
     const target = await resolveAnnotationTarget(store, c.req.param("id"));
     if (!target) return c.json({ error: "未找到该剧本" }, 404);
-    const body = await c.req.json().catch(() => ({}));
-    const force = Boolean(body.force);
-    const hint = typeof body.hint === "string" ? body.hint : undefined;
+    const force = body.force === true;
+    const hint = normalizedHint(body.hint);
+    const hintHash = await sha256Hex(hint);
     const identity = c.get("identity");
     // 先取好配置:查同键任务与登记新任务之间不能有 await,否则会并发起两个同键任务
     const llmConfig = await effectiveConfig(store, deps.config);
 
     return streamAnnotationSSE(c, async (stream) => {
+      if (!isCurrentScriptGeneration(store, target.generation)) {
+        await stream.writeSSE({ event: "error", data: JSON.stringify({ message: "剧本已被删除或内容已更新" }) });
+        return;
+      }
       // 已有同键任务(另一个标签页或别的用户发起)→ 直接旁观,不重复扣配额
-      const running = jobs.get(target.cacheKey);
+      const running = jobs.get(target.cacheKey, target.generation);
       if (running) {
         await pipeJobToStream(stream, running, {
-          snapshot: { ...running.snapshot(), canCancel: running.canCancel(identity) },
+          snapshot: { ...running.snapshot(hintHash), canCancel: running.canCancel(identity) },
+          canCancel: running.canCancel(identity),
           signal: c.req.raw.signal,
         });
         return;
@@ -417,6 +465,8 @@ export function annotateRoutes(deps: AppDeps, jobs: AnnotationJobRegistry): Hono
         key: target.cacheKey,
         scriptId: target.doc.id,
         ownerSlug: identity.slug,
+        hintHash,
+        generation: target.generation,
         force,
       });
       jobs.start(job, (started) => runAnnotationJob(store, started, {
@@ -428,7 +478,7 @@ export function annotateRoutes(deps: AppDeps, jobs: AnnotationJobRegistry): Hono
         identity,
         audit: () => void recordAction(store, c, "annotate", `${target.doc.title}(${target.doc.id})`),
       }));
-      await pipeJobToStream(stream, job, { signal: c.req.raw.signal });
+      await pipeJobToStream(stream, job, { signal: c.req.raw.signal, canCancel: true });
     });
   });
 

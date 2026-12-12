@@ -4,16 +4,47 @@ import { ScopedSerialLock } from "./serial-lock.ts";
 
 const lifecycleLocks = new ScopedSerialLock<KVStore, string>();
 const lifecycleEpochs = new WeakMap<KVStore, Map<string, number>>();
-const SCRIPT_DOC_MEMO_MAX = 500;
-const parsedScriptDocMemo = new WeakMap<KVStore, Map<string, { raw: string; doc: ScriptDoc }>>();
+// 兼容只传文档快照的内部调用方。代际不写入 ScriptDoc JSON，也不进入缓存键。
+const snapshotEpochs = new WeakMap<ScriptDoc, number>();
 
-/** 按底层存储返回的同一字符串引用做 O(1) 复用,避免打开剧本时并发路由重复 JSON.parse 正文。 */
+export function rememberScriptEpoch(store: KVStore, doc: ScriptDoc, epoch = currentEpoch(store, doc.id)): void {
+  if (epoch) snapshotEpochs.set(doc, epoch);
+}
+
+export function scriptSnapshotEpoch(doc: ScriptDoc): number {
+  return snapshotEpochs.get(doc) ?? 0;
+}
+
+const SCRIPT_DOC_MEMO_MAX = 500;
+const MAX_BYTES = 32 * 1024 * 1024;
+const MAX_ENTRY_BYTES = 2 * 1024 * 1024;
+interface ScriptMemo {
+  bytes: number;
+  entries: Map<string, { raw: string; doc: ScriptDoc; bytes: number }>;
+}
+const parsedScriptDocMemo = new WeakMap<KVStore, ScriptMemo>();
+
+export function evictScriptDoc(store: KVStore, id: string): void {
+  const memo = parsedScriptDocMemo.get(store);
+  const entry = memo?.entries.get(id);
+  if (memo && entry) {
+    memo.entries.delete(id);
+    memo.bytes -= entry.bytes;
+  }
+}
+
 export async function readCachedScriptDoc(store: KVStore, id: string): Promise<ScriptDoc | null> {
+  const epoch = currentEpoch(store, id);
   const raw = await store.get(`script:${id}`);
+  let memo = parsedScriptDocMemo.get(store);
+  const hit = memo?.entries.get(id);
+  if (memo && hit && hit.raw === raw && scriptSnapshotEpoch(hit.doc) === epoch) {
+    memo.entries.delete(id);
+    memo.entries.set(id, hit);
+    return hit.doc;
+  }
+  evictScriptDoc(store, id);
   if (!raw) return null;
-  let byId = parsedScriptDocMemo.get(store);
-  const hit = byId?.get(id);
-  if (hit && hit.raw === raw) return hit.doc;
   let doc: ScriptDoc | null;
   try {
     doc = JSON.parse(raw) as ScriptDoc;
@@ -21,15 +52,21 @@ export async function readCachedScriptDoc(store: KVStore, id: string): Promise<S
     return null;
   }
   if (!doc || typeof doc !== "object") return null;
-  if (!byId) {
-    byId = new Map();
-    parsedScriptDocMemo.set(store, byId);
+  rememberScriptEpoch(store, doc, epoch);
+  // 原始 UTF-16 字符串、解析后的文字和对象开销按保守权重计费。
+  const bytes = raw.length * 4 + (doc.paragraphs?.length ?? 0) * 128 + (doc.roles?.length ?? 0) * 96;
+  if (bytes > MAX_ENTRY_BYTES || epoch !== currentEpoch(store, id)) return doc;
+  if (!memo) {
+    memo = { bytes: 0, entries: new Map() };
+    parsedScriptDocMemo.set(store, memo);
   }
-  if (byId.size >= SCRIPT_DOC_MEMO_MAX) {
-    const oldest = byId.keys().next().value;
-    if (oldest !== undefined) byId.delete(oldest);
+  while (memo.entries.size >= SCRIPT_DOC_MEMO_MAX || memo.bytes + bytes > MAX_BYTES) {
+    const oldest = memo.entries.keys().next().value;
+    if (oldest === undefined) break;
+    evictScriptDoc(store, oldest);
   }
-  byId.set(id, { raw, doc });
+  memo.entries.set(id, { raw, doc, bytes });
+  memo.bytes += bytes;
   return doc;
 }
 
@@ -58,8 +95,13 @@ function currentEpoch(store: KVStore, id: string): number {
   return lifecycleEpochs.get(store)?.get(id) ?? 0;
 }
 
+/** 同步复核，供注册任务前使用。持久化仍须在生命周期锁内调用。 */
+export function isCurrentScriptGeneration(store: KVStore, token: ScriptGenerationToken): boolean {
+  return token.store === store && currentEpoch(store, token.id) === token.epoch;
+}
+
 function requireCurrentGeneration(store: KVStore, token: ScriptGenerationToken): void {
-  if (token.store !== store || currentEpoch(store, token.id) !== token.epoch) {
+  if (!isCurrentScriptGeneration(store, token)) {
     throw new ScriptUnavailableError();
   }
 }
@@ -71,6 +113,19 @@ export function withScriptLifecycle<T>(
   operation: () => Promise<T>,
 ): Promise<T> {
   return lifecycleLocks.run(store, id, operation);
+}
+
+/** 锁序固定为账号(若有) → 剧本生命周期 → 存储锁。只围住最终复核及写入。 */
+export function withScriptWrite<T>(
+  store: KVStore, id: string, operation: () => Promise<T>, generation?: ScriptGenerationToken,
+): Promise<T> {
+  return withScriptLifecycle(store, id, () => {
+    if (generation) {
+      if (generation.id !== id) throw new ScriptUnavailableError();
+      requireCurrentGeneration(store, generation);
+    }
+    return store.withScriptLock ? store.withScriptLock(id, operation) : operation();
+  });
 }
 
 /** 捕获长任务开始时的删除代际；只短暂持有剧本生命周期锁。 */
@@ -110,7 +165,7 @@ export function withInvalidatedScriptLifecycle<T>(
   id: string,
   operation: () => Promise<T>,
 ): Promise<T> {
-  return withScriptLifecycle(store, id, async () => {
+  return withScriptWrite(store, id, async () => {
     const epochs = epochMap(store);
     epochs.set(id, currentEpoch(store, id) + 1);
     return operation();

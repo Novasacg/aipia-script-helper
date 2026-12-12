@@ -2,14 +2,14 @@ import { z } from "zod";
 import type { AppConfig } from "../config.ts";
 import type { KVStore } from "../storage/types.ts";
 import { getJson, putJson } from "../storage/types.ts";
-import type { ScriptDoc } from "../types.ts";
+import type { ArticleRecord, ScriptDoc } from "../types.ts";
 import { sha256Hex } from "./hash.ts";
 import { parseJsonObject } from "./json-repair.ts";
 import { createLlmClient } from "./llm.ts";
 import { promptCacheKey, withLightReasoning } from "./llm-compat.ts";
 import type { LlmClient, LlmUsage } from "./llm-types.ts";
-import { ScopedSerialLock } from "./serial-lock.ts";
-import { withScriptLifecycle } from "./script-lifecycle.ts";
+import { invalidateLibraryReads } from "./script-events.ts";
+import { readCachedScriptDoc, requireScript, withScriptWrite } from "./script-lifecycle.ts";
 
 /**
  * 剧本分类标签(时代 × 类型)。存在 `tags:{id}`,独立于 contentHash 与标注/分析缓存;
@@ -106,15 +106,22 @@ export class TagValidationError extends Error {
 
 /** 人工输入严格校验:未知值 400,类型超过 3 个 400 too_many_genres。 */
 export function parseManualTags(input: unknown): TagValue {
-  const body = (input && typeof input === "object" ? input : {}) as Record<string, unknown>;
-  const era = body.era === null || body.era === undefined || body.era === "" ? null : String(body.era);
+  if (!input || typeof input !== "object" || Array.isArray(input) ||
+      !["era", "subEra", "genres"].every(field => Object.hasOwn(input, field))) {
+    throw new TagValidationError("invalid_tag", "请明确提交 era、subEra 和 genres");
+  }
+  const body = input as Record<string, unknown>;
+  if ((body.era !== null && typeof body.era !== "string") ||
+      (body.subEra !== null && typeof body.subEra !== "string") ||
+      !Array.isArray(body.genres) || body.genres.some(g => typeof g !== "string")) {
+    throw new TagValidationError("invalid_tag", "标签字段格式无效");
+  }
+  const era = body.era || null;
   if (era !== null && !ERA_KEYS.has(era)) throw new TagValidationError("invalid_tag", `未知时代:${era}`);
-  const rawGenres = body.genres === undefined ? [] : body.genres;
-  if (!Array.isArray(rawGenres)) throw new TagValidationError("invalid_tag", "genres 必须是数组");
-  const genres = [...new Set(rawGenres.map(String))];
+  const genres = [...new Set<string>(body.genres)];
   for (const g of genres) if (!GENRE_KEYS.has(g)) throw new TagValidationError("invalid_tag", `未知类型:${g}`);
   if (genres.length > MAX_GENRES) throw new TagValidationError("too_many_genres", `类型最多选 ${MAX_GENRES} 个`);
-  const subEraRaw = body.subEra === null || body.subEra === undefined || body.subEra === "" ? null : String(body.subEra);
+  const subEraRaw = body.subEra || null;
   if (subEraRaw !== null && !SUB_ERA_KEYS.has(subEraRaw)) throw new TagValidationError("invalid_tag", `未知细分:${subEraRaw}`);
   const subEra = subEraRaw && SUB_ERA_KEYS.get(subEraRaw) === era ? (subEraRaw as SubEra) : null;
   return { era: era as Era | null, subEra, genres: genres as Genre[] };
@@ -130,27 +137,32 @@ export function normalizeAiTags(raw: { era?: unknown; subEra?: unknown; genres?:
   return { era, subEra: sub, genres: genres as Genre[] };
 }
 
-const tagLocks = new ScopedSerialLock<KVStore, string>();
+/** 同本所有标签操作共用剧本写锁，避免与硬删除交错，锁内调用 Locked 版本。 */
 export function withTagLock<T>(store: KVStore, id: string, op: () => Promise<T>): Promise<T> {
-  return tagLocks.run(store, tagKey(id), op);
+  return withScriptWrite(store, id, op);
 }
 
 export async function saveManualTags(store: KVStore, id: string, value: TagValue, updatedBy: string): Promise<TagDoc> {
-  return withTagLock(store, id, async () => {
-    const prev = await loadTags(store, id);
-    const doc: TagDoc = {
-      ...value,
-      source: "manual",
-      model: null,
-      tagPromptVersion: TAG_PROMPT_VERSION,
-      inputFingerprint: null,
-      updatedAt: new Date().toISOString(),
-      updatedBy,
-      ...(prev?.upstreamTags ? { upstreamTags: prev.upstreamTags } : {}),
-    };
-    await putJson(store, tagKey(id), doc);
-    return doc;
-  });
+  return withTagLock(store, id, () => saveManualTagsLocked(store, id, value, updatedBy));
+}
+
+/** 调用方已持有该剧本的标签锁，审核建议时与写审核结果共用临界区。 */
+export async function saveManualTagsLocked(store: KVStore, id: string, value: TagValue, updatedBy: string): Promise<TagDoc> {
+  await requireScript(store, id);
+  const prev = await loadTags(store, id);
+  const doc: TagDoc = {
+    ...value,
+    source: "manual",
+    model: null,
+    tagPromptVersion: TAG_PROMPT_VERSION,
+    inputFingerprint: null,
+    updatedAt: new Date(Math.max(Date.now(), (Date.parse(prev?.updatedAt ?? "") || 0) + 1)).toISOString(),
+    updatedBy,
+    ...(prev?.upstreamTags ? { upstreamTags: prev.upstreamTags } : {}),
+  };
+  await putJson(store, tagKey(id), doc);
+  invalidateLibraryReads(store);
+  return doc;
 }
 
 /* ── AI 打标签(轻任务:low 思考强度，只看开头/中段/结尾抽样) ── */
@@ -227,11 +239,20 @@ export function knownUpstreamTags(prev: TagDoc | null, articleUpstream: string[]
   return prev ? (prev.upstreamTags ?? []) : (articleUpstream ?? null);
 }
 
+export async function loadUpstreamTags(store: KVStore, id: string, prev: TagDoc | null): Promise<string[]> {
+  const article = prev ? null : await getJson<ArticleRecord>(store, `article:${id}`);
+  return knownUpstreamTags(prev, article?.upstreamTags) ?? [];
+}
+
 export async function tagInputFingerprint(doc: ScriptDoc, upstreamTags: string[] = []): Promise<string> {
   return sha256Hex(JSON.stringify([TAG_PROMPT_VERSION, TAG_SYSTEM_PROMPT, buildTagContext(doc, upstreamTags)]));
 }
 
-const TagOut = z.object({ era: z.unknown().optional(), subEra: z.unknown().optional(), genres: z.unknown().optional() });
+const TagOut = z.object({
+  era: z.string().nullable(),
+  subEra: z.string().nullable(),
+  genres: z.array(z.string()),
+});
 
 export async function generateTags(
   doc: ScriptDoc,
@@ -282,19 +303,18 @@ export async function generateTags(
 
 export type AiTagSaveResult = "saved" | "manual" | "missing";
 
-/**
- * 写入 AI 标签;人工标签永不被 AI 覆盖。
- * 在剧本生命周期锁内复核剧本仍在:模型调用期间被彻底删除时不写,避免留下孤儿 tags:。
- * (每日回填是独立进程,进程内锁管不到它,这里的复核把跨进程窗口缩到一次读写之间。)
- */
-export async function saveAiTags(store: KVStore, id: string, doc: TagDoc): Promise<AiTagSaveResult> {
-  return withTagLock(store, id, () =>
-    withScriptLifecycle(store, id, async () => {
-      if ((await store.get(`script:${id}`)) === null) return "missing";
-      const prev = await loadTags(store, id);
-      if (prev?.source === "manual") return "manual";
-      await putJson(store, tagKey(id), doc);
-      return "saved";
-    })
-  );
+/** 回填和自动任务均在提交时重新读取正文、上游提示和人工标签。 */
+export function saveAiTags(store: KVStore, id: string, doc: TagDoc): Promise<AiTagSaveResult> {
+  return withTagLock(store, id, async () => {
+    const current = await readCachedScriptDoc(store, id);
+    if (current?.id !== id) return "missing";
+    const prev = await loadTags(store, id);
+    if (prev?.source === "manual") return "manual";
+    const upstream = await loadUpstreamTags(store, id, prev);
+    if (doc.tagPromptVersion !== TAG_PROMPT_VERSION ||
+        doc.inputFingerprint !== await tagInputFingerprint(current, upstream)) return "missing";
+    await putJson(store, tagKey(id), doc);
+    invalidateLibraryReads(store);
+    return "saved";
+  });
 }

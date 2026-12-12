@@ -1,4 +1,4 @@
-import { requestLineAudio } from "./api.js?v=41";
+import { requestLineAudio } from "./api.js?v=43";
 
 /**
  * 台词示范朗读播放器。点「演」标注行尾的 ▶ 开始,正文栏底部浮出播放条:上一句/暂停/下一句、连读、对戏、语速。
@@ -33,6 +33,15 @@ const BUSY_RETRY_MS = 2500;
 /** 0 采样的 WAV:首次点击时同步播一下,给共用的 <audio> "解锁"(iOS Safari 不许异步拿到地址后才首次 play) */
 const SILENT_WAV = "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=";
 const STAGE_CUE_RE = /[(（【]([^()（）【】]*)[)）】]/g;
+// 与服务端 splitStageCues 一致。注音直接去掉，只有舞台提示产生的汉字间隙需要合并。
+const PRONUNCIATION = /^(?:[\p{Script=Latin}\d\s'’·-]+|(?:[读念]作?)?[\p{Script=Latin}\s'’-]*第?[一二三四1-4]声调?|(?:[读念]作?\s*[\p{Script=Latin}'’-]*|(?!os)\p{Ll}+)轻声)$|^(?:读音|音译|音)[:：]/u;
+function spokenText(text) {
+  return String(text ?? "").replace(STAGE_CUE_RE, (_, cue) => PRONUNCIATION.test(cue.trim()) ? "" : "\u0000")
+    // oxlint-disable-next-line no-control-regex -- 与服务端一致，只合并汉字之间的 NUL 舞台提示占位符。
+    .replace(/(?<=\p{Script=Han})\u0000+(?=\p{Script=Han})/gu, "").replaceAll("\u0000", " ").replace(/\s+/g, " ").trim();
+}
+
+const tooLong = line => line.text.length > MAX_TTS_CHARS && Array.from(spokenText(line.text)).length > MAX_TTS_CHARS;
 const PREFS_KEY = "pia.ttsPrefs";
 
 const ICONS = {
@@ -56,7 +65,7 @@ function gapBefore(at) {
   const prev = ctx.lines[at - 1];
   const line = ctx.lines[at];
   // 朗读导演:接话方式 × 段落强度给的停顿倍数(高段句间停顿缩到七成)
-  const paced = pacing.get(`${ctx.scriptId}:${line.pid}`);
+  const paced = pacing.get(lineKey(line));
   if (paced && GAP_MS[paced.entry]) return Math.round(GAP_MS[paced.entry] * paced.gap);
   const entry = ctx.entryOf?.(line.pid);
   if (entry && GAP_MS[entry]) return GAP_MS[entry];
@@ -88,6 +97,7 @@ function savePrefs() {
 
 const prefs = loadPrefs();
 let chainPlayback = false;
+let autoLine = false; // 暂停后恢复取票或重试时沿用原来的单句/自动连读语义
 // 播放条里手动关过连读，本次会话点对手的 ▶ 也只试听一句。
 let manualChainOff = false;
 /** 换到的播放地址:`剧本:段落:声音:语速:指导` → { promise, at } */
@@ -135,7 +145,7 @@ function sharedAudio() {
     // 多半是票据过期(服务重启):换一次地址重放;再不行就报错
     if (!retried) {
       retried = true;
-      void playAt(index, { refresh: true, keepRetry: true });
+      void playAt(index, { auto: autoLine, refresh: true, keepRetry: true });
       return;
     }
     fail(new Error("音频播放失败"));
@@ -153,10 +163,10 @@ function sharedAudio() {
 /** 必须在点击处理里同步调用:iOS 只认用户手势里的第一次 play() */
 function unlock() {
   const el = sharedAudio();
-  if (unlocked) return;
+  if (unlocked || hasLineSource) return;
   unlocked = true;
   el.src = SILENT_WAV;
-  el.play().catch(() => {});
+  el.play().catch(() => { unlocked = false; });
 }
 
 /**
@@ -167,21 +177,30 @@ function guidanceKey(pid) {
   const item = ctx.annotationOf?.(pid);
   if (!item) return "-";
   const text = [item.voice, item.phrasing, item.performance, item.scene, item.distance].map((v) => v ?? "").join("\u0001");
+  return digest(text);
+}
+
+function digest(text) {
   let hash = 2166136261;
   for (let i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 16777619);
   return (hash >>> 0).toString(36);
 }
 
+function lineKey(line) {
+  return `${ctx.scriptId}:${line.pid}:${digest(line.text)}:${line.role}`;
+}
+
 function sourceKey(line) {
   const voiceId = ctx.voiceFor?.(line.role) ?? "";
   const speed = ctx.speedFor?.(line.role) ?? 1;
-  return { voiceId, speed, key: `${ctx.scriptId}:${line.pid}:${voiceId}:${speed}:${guidanceKey(line.pid)}` };
+  return { voiceId, speed, key: `${lineKey(line)}:${voiceId}:${speed}:${guidanceKey(line.pid)}` };
 }
 
 function abortInFlight(keepKeys = null) {
   for (const [key, controller] of inFlightControllers) {
     if (keepKeys?.has(key)) continue;
     inFlightControllers.delete(key);
+    sources.delete(key);
     controller.abort();
   }
 }
@@ -199,7 +218,7 @@ function source(line, { refresh = false, prefetch = false } = {}) {
   }
   const controller = new AbortController();
   inFlightControllers.set(key, controller);
-  const paceKey = `${ctx.scriptId}:${line.pid}`;
+  const paceKey = lineKey(line);
   const entry = {
     promise: requestLineAudio(ctx.scriptId, line.pid, {
       voiceId,
@@ -207,6 +226,7 @@ function source(line, { refresh = false, prefetch = false } = {}) {
       prefetch,
       signal: controller.signal,
     }).then((r) => {
+      controller.signal.throwIfAborted();
       directed = typeof r.entry === "string";
       if (directed) pacing.set(paceKey, { entry: r.entry, gap: Number(r.gap) > 0 ? Number(r.gap) : 1 });
       while (pacing.size > MAX_SOURCES) pacing.delete(pacing.keys().next().value);
@@ -225,8 +245,8 @@ function source(line, { refresh = false, prefetch = false } = {}) {
   return entry.promise;
 }
 
-const isMine = (line) => Boolean(line && ctx?.myRoles().includes(line.role));
-const rehearsing = () => chainPlayback && prefs.rehearse && Boolean(ctx?.myRoles().length);
+const isMine = (line) => Boolean(line && ctx?.myRoles().has(line.role));
+const rehearsing = () => chainPlayback && prefs.rehearse && Boolean(ctx?.myRoles().size);
 
 /** 连读接下来真正要读出声的那句(对戏时跳过我的台词);没有了返回 -1 */
 function upcoming(from) {
@@ -249,7 +269,7 @@ function prefetchAfter(at) {
     next = upcoming(next);
     if (next < 0) break;
     const line = ctx.lines[next];
-    if (ctx.awaitsAnnotation?.(line.pid)) continue;
+    if (tooLong(line) || ctx.awaitsAnnotation?.(line.pid)) continue;
     keep.add(sourceKey(line).key);
     targets.push(line);
   }
@@ -267,6 +287,7 @@ async function playAt(at, { auto = false, gap = 0, refresh = false, keepRetry = 
   waiting = null;
   if (!keepRetry) retried = false;
   index = at;
+  autoLine = auto;
   const line = ctx.lines[at];
   const nextKey = sourceKey(line).key;
   activeSourceKey = nextKey;
@@ -288,17 +309,7 @@ async function playAt(at, { auto = false, gap = 0, refresh = false, keepRetry = 
     prefetchAfter(at);
     return;
   }
-  const spokenLen = [...String(line.text ?? "").replace(STAGE_CUE_RE, " ").replace(/\s+/g, " ").trim()].length;
-  if (spokenLen > MAX_TTS_CHARS) {
-    if (auto && chainPlayback) {
-      ctx.onInfo?.(`已跳过「${line.role}」超过 ${MAX_TTS_CHARS} 字的长段落`);
-      if (at + 1 < ctx.lines.length) void playAt(at + 1, { auto: true, gap: GAP_MS.follow });
-      else setPhase("ended");
-      return;
-    }
-    fail(new Error(`这句超过 ${MAX_TTS_CHARS} 字,暂不支持示范朗读`));
-    return;
-  }
+  if (tooLong(line)) return handleLongLine(line, at, auto);
   // 标注进行中、这句还没标到:先等着,不合成没指导的版本;标到了(或标注结束)由 annotationsChanged 接着读
   if (ctx.awaitsAnnotation?.(line.pid)) {
     waiting = { token, at, auto, gap, since: Date.now() };
@@ -314,6 +325,7 @@ async function playAt(at, { auto = false, gap = 0, refresh = false, keepRetry = 
     ]);
   } catch (error) {
     if (token !== run) return;
+    if (error?.code === "tts_text_too_long") return handleLongLine(line, at, auto);
     if (error?.code === "tts_busy" && busy < BUSY_RETRIES) {
       // 忙:保持「加载中」,过一会儿再要这句;期间玩家换句/暂停/关掉,令牌变了就作罢
       setTimeout(() => {
@@ -332,17 +344,32 @@ async function playAt(at, { auto = false, gap = 0, refresh = false, keepRetry = 
   await playCurrentAudio(token);
 }
 
+function handleLongLine(line, at, auto) {
+  if (!auto || !chainPlayback) return fail(new Error(`这句超过 ${MAX_TTS_CHARS} 字,暂不支持示范朗读`));
+  ctx.onInfo?.(`已跳过「${line.role}」超过 ${MAX_TTS_CHARS} 字的长段落`);
+  if (at + 1 >= ctx.lines.length) return setPhase("ended");
+  const token = run;
+  queueMicrotask(() => {
+    if (token === run) void playAt(at + 1, { auto: true, gap: GAP_MS.follow });
+  });
+}
+
 async function playCurrentAudio(token) {
   setPhase("loading");
   try {
     await audio.play();
   } catch (error) {
     if (token !== run) return;
+    if (error?.name === "NotAllowedError") {
+      unlocked = false;
+      hasLineSource = false;
+    }
     if (error?.name === "AbortError") pauseLineAudio();
     else fail(error);
     return;
   }
   if (token !== run || audio.paused) return;
+  unlocked = true;
   setPhase("playing");
   prefetchAfter(index);
 }
@@ -425,7 +452,7 @@ function resumePlayback() {
   if (!ctx || isPlaybackActive()) return;
   if (phase === "paused" && hasLineSource && !audio.error) void playCurrentAudio(++run);
   else if (phase === "cue") skipForward();
-  else void playAt(index, { refresh: hasLineSource && Boolean(audio.error) });
+  else void playAt(index, { auto: autoLine, refresh: hasLineSource && Boolean(audio.error) });
 }
 
 function toggleMain() {
@@ -448,7 +475,7 @@ function renderBar() {
   if (!bar || !ctx) return;
   const line = ctx.lines[index];
   bar.querySelector(".tts-role").textContent = line?.role ?? "";
-  bar.querySelector(".tts-text").textContent = line?.text.replace(STAGE_CUE_RE, " ").replace(/\s+/g, " ").trim() ?? "";
+  bar.querySelector(".tts-text").textContent = spokenText(line?.text);
   const state = bar.querySelector(".tts-state");
   const slow = phase === "loading" && !hasLineSource && directed && Date.now() - loadingSince >= SLOW_LOADING_MS;
   const nextState = phase === "loading" && hasLineSource ? "缓冲中…" : slow ? "先排这场读法…" : phase === "loading" ? "生成中…" : phase === "waiting" ? "等这句标注…" : phase === "cue" ? "轮到你了" : phase === "paused" ? "已暂停" : "";
@@ -470,7 +497,7 @@ function renderBar() {
   const chain = bar.querySelector('[data-act="chain"]');
   chain.setAttribute("aria-pressed", String(chainPlayback));
   const rehearse = bar.querySelector('[data-act="rehearse"]');
-  rehearse.hidden = !ctx.myRoles().length || !chainPlayback;
+  rehearse.hidden = !ctx.myRoles().size || !chainPlayback;
   rehearse.setAttribute("aria-pressed", String(prefs.rehearse));
   const rate = bar.querySelector('[data-act="rate"]');
   rate.textContent = `${prefs.rate}×`;
@@ -545,20 +572,25 @@ function setButtonState(button, state) {
 /** 锁屏/耳机/通知栏的播放控制 */
 function syncMediaSession() {
   const session = navigator.mediaSession;
-  if (!session || typeof MediaMetadata === "undefined") return;
+  if (!session) return;
+  const release = phase === "idle" || phase === "ended";
+  if (!mediaBound && phase !== "playing") return;
   const line = ctx?.lines[index];
   try {
-    session.metadata = line ? new MediaMetadata({ title: `${line.role}:${line.text}`, artist: ctx.title, album: "示范朗读" }) : null;
-    session.playbackState = isPlaybackActive() ? "playing" : phase === "idle" ? "none" : "paused";
-    if (mediaBound) return;
-    mediaBound = true;
-    session.setActionHandler("play", resumePlayback);
-    session.setActionHandler("pause", pauseLineAudio);
-    session.setActionHandler("previoustrack", () => ctx && void playAt(Math.max(0, index - 1)));
-    session.setActionHandler("nexttrack", () => ctx && skipForward());
-    session.setActionHandler("stop", () => stopLineAudio());
-  } catch {
-    /* 有的浏览器不支持部分动作 */
+    if (typeof MediaMetadata !== "undefined") {
+      session.metadata = release ? null : new MediaMetadata({ title: `${line.role}:${line.text}`, artist: ctx.title, album: "示范朗读" });
+    }
+    session.playbackState = release ? "none" : isPlaybackActive() ? "playing" : "paused";
+  } catch { /* 元数据支持与动作支持相互独立 */ }
+  if (mediaBound && !release) return;
+  mediaBound = !release;
+  const handlers = {
+    play: resumePlayback, pause: pauseLineAudio, stop: stopLineAudio,
+    previoustrack: () => ctx && void playAt(Math.max(0, index - 1)),
+    nexttrack: () => ctx && skipForward(),
+  };
+  for (const [action, handler] of Object.entries(handlers)) {
+    try { session.setActionHandler(action, release ? null : handler); } catch { /* 浏览器可能只支持部分动作 */ }
   }
 }
 
@@ -570,7 +602,7 @@ function syncMediaSession() {
  */
 export function toggleLine(context, pid) {
   unlock();
-  const at = context.lines.findIndex((line) => line.pid === pid);
+  const at = context.ttsIndexByPid.get(pid) ?? -1;
   if (at < 0) return;
   const line = context.lines[at];
   const same = ctx?.scriptId === context.scriptId && ctx.lines[index]?.pid === pid;
@@ -582,8 +614,8 @@ export function toggleLine(context, pid) {
     return;
   }
   const myRoles = context.myRoles();
-  const isOpponentLine = myRoles.length > 0 && !myRoles.includes(line.role);
-  chainPlayback = prefs.rehearse && ((wasRehearsing && myRoles.length > 0) || (!manualChainOff && isOpponentLine));
+  const isOpponentLine = myRoles.size > 0 && !myRoles.has(line.role);
+  chainPlayback = prefs.rehearse && ((wasRehearsing && myRoles.size > 0) || (!manualChainOff && isOpponentLine));
   void playAt(at);
 }
 
@@ -596,7 +628,7 @@ export function playFrom(context, pid) {
   chainPlayback = true;
   unlock();
   ctx = context;
-  const at = ctx.lines.findIndex((line) => line.pid === pid);
+  const at = ctx.ttsIndexByPid.get(pid) ?? -1;
   if (at >= 0) void playAt(at, { auto: true });
 }
 
@@ -637,7 +669,11 @@ export function stopLineAudio() {
   hasLineSource = false;
   activeSourceKey = null;
   abortInFlight();
-  audio?.pause();
+  if (audio) {
+    audio.pause();
+    audio.removeAttribute("src");
+    audio.load();
+  }
   litLine?.classList.remove("tts-current");
   litLine?.parentElement?.classList.remove("is-tts-current");
   resetButton(litLine);
@@ -676,8 +712,12 @@ export function refreshLinePlayer() {
  * 标注有变化(逐条上屏、标注结束/暂停/失败):等着的那句标到了就接着读,标注停了也不再等、照常读;
  * 正在读时把刚标到的后面几句预取上(之前没标到的没预取)。
  */
-export function annotationsChanged() {
+export function annotationsChanged({ offline = false } = {}) {
   if (!ctx) return;
+  if (offline) {
+    if (phase === "waiting") pauseLineAudio();
+    return;
+  }
   if (phase === "waiting") {
     if (waiting?.token !== run || ctx.awaitsAnnotation?.(ctx.lines[waiting.at].pid)) return;
     const { at, auto, gap, since } = waiting;

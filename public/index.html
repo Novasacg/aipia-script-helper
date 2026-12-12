@@ -11,33 +11,33 @@
 <template id="shelf-assets">
 <link rel="preconnect" href="https://static.aipiaxi.com">
 <link rel="dns-prefetch" href="https://static.aipiaxi.com">
-<link rel="stylesheet" href="/css/base.css?v=8">
-<link rel="stylesheet" href="/css/app.css?v=127">
+<link rel="stylesheet" href="/css/base.css?v=9">
+<link rel="stylesheet" href="/css/app.css?v=128">
 <link rel="stylesheet" href="/css/shelf.css?v=7">
-<link rel="modulepreload" href="/js/main.js?v=172">
-<link rel="modulepreload" href="/js/shelf.js?v=17">
-<link rel="modulepreload" href="/js/api.js?v=41">
-<link rel="modulepreload" href="/js/book-cover.js?v=5">
-<link rel="modulepreload" href="/js/library-filter.js?v=5">
-<link rel="modulepreload" href="/js/settings.js?v=9">
+<link rel="modulepreload" href="/js/main.js?v=175">
+<link rel="modulepreload" href="/js/shelf.js?v=20">
+<link rel="modulepreload" href="/js/api.js?v=43">
+<link rel="modulepreload" href="/js/book-cover.js?v=6">
+<link rel="modulepreload" href="/js/library-filter.js?v=6">
+<link rel="modulepreload" href="/js/settings.js?v=10">
 <link rel="modulepreload" href="/js/theme.js?v=7">
-<link rel="modulepreload" href="/js/request-scope.js?v=1">
-<link rel="modulepreload" href="/js/http.js?v=1">
-<link rel="modulepreload" href="/js/session.js?v=3">
-<script type="module" src="/js/main.js?v=172"></script>
+<link rel="modulepreload" href="/js/request-scope.js?v=3">
+<link rel="modulepreload" href="/js/http.js?v=2">
+<link rel="modulepreload" href="/js/session.js?v=4">
+<script type="module" src="/js/main.js?v=175"></script>
 </template>
 <template id="reader-assets">
-<link id="reader-css" rel="stylesheet" href="/css/reader.css?v=2">
+<link id="reader-css" rel="stylesheet" href="/css/reader.css?v=3">
 <link id="site-fonts" rel="stylesheet" href="/css/font-assets.css?v=2" media="print">
-<link rel="modulepreload" href="/js/reader-controller.js?v=4">
-<link rel="modulepreload" href="/js/analysis-panel.js?v=17">
-<link rel="modulepreload" href="/js/reader.js?v=19">
-<link rel="modulepreload" href="/js/annotations.js?v=23">
+<link rel="modulepreload" href="/js/reader-controller.js?v=7">
+<link rel="modulepreload" href="/js/analysis-panel.js?v=19">
+<link rel="modulepreload" href="/js/reader.js?v=20">
+<link rel="modulepreload" href="/js/annotations.js?v=24">
 <link rel="modulepreload" href="/js/roles.js?v=4">
 <link rel="modulepreload" href="/js/reader-font.js?v=6">
-<link rel="modulepreload" href="/js/tts.js?v=37">
-<link rel="modulepreload" href="/js/bgm.js?v=4">
-<link rel="modulepreload" href="/js/dialog.js?v=5">
+<link rel="modulepreload" href="/js/tts.js?v=39">
+<link rel="modulepreload" href="/js/bgm.js?v=6">
+<link rel="modulepreload" href="/js/dialog.js?v=6">
 </template>
 <script>(function () {
   var token;
@@ -76,7 +76,7 @@
     var id = encodeURIComponent(rawHash);
     boot.scriptId = rawHash;
     boot.script = q(fetch('/api/scripts/' + id, { headers: h }));
-    boot.annotations = q(fetch('/api/annotations/' + id, { headers: h }));
+    boot.annotations = q(fetch('/api/annotations/' + id, { headers: h, signal: AbortSignal.timeout(20000) }));
     boot.analysis = q(fetch('/api/analysis/' + id, { headers: h }));
   }
   window.__piaBoot = boot;
@@ -344,7 +344,9 @@
 </div>
 <div id="sheet-mask" class="sheet-mask" hidden></div>
 
-<div id="status" class="status" role="status" aria-live="polite" hidden><span id="status-text"></span><button id="status-action" class="status-action" type="button" hidden></button><button id="status-close" class="status-close" type="button" aria-label="关闭提示" hidden>×</button></div>
+<div id="status-stack">
+  <div id="status" class="status" role="status" aria-live="polite" hidden><span id="status-text"></span><button id="status-action" class="status-action" type="button" hidden></button><button id="status-close" class="status-close" type="button" aria-label="关闭提示" hidden>×</button></div>
+</div>
 
 </body>
 </html>

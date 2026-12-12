@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import type { KVStore } from "../storage/types.ts";
 import { getJson, putJson } from "../storage/types.ts";
 import { withAccountWrite } from "./account-lifecycle.ts";
@@ -30,6 +31,7 @@ export interface AuditEvent {
 }
 
 interface GeoInfo {
+  cachedAt?: number;
   region: string; // 展示用:国家 省 市
   regionKey: string; // 去重用:国家/省(同省不同市不算两地区,降低误报)
 }
@@ -41,7 +43,8 @@ const isPrivate = (ip: string) =>
   ip.startsWith("10.") ||
   ip.startsWith("192.168.") ||
   /^172\.(1[6-9]|2\d|3[01])\./.test(ip) ||
-  ip.startsWith("fe80:") ||
+  ip === "::" || ip.startsWith("169.254.") || ip.startsWith("0.") ||
+  /^fe[89ab]/i.test(ip) ||
   ip.startsWith("fc") ||
   ip.startsWith("fd");
 
@@ -50,37 +53,35 @@ const GEO_TIMEOUT_MS = 3000;
 const GEO_BACKOFF_MS = 5 * 60 * 1000;
 let geoUnavailableUntil = 0;
 
-/** IP → 归属地;结果缓存到 geo:{ip},避免重复外部查询。失败返回"未知"。 */
-export async function lookupGeo(store: KVStore, ip: string): Promise<GeoInfo> {
+const GEO_TTL_MS = 30 * 24 * 3600_000;
+
+/** 默认仅查本地缓存。显式启用后才通过 HTTPS 查询，旧缓存没有时间戳视为已过期。 */
+export async function lookupGeo(store: KVStore, ip: string, enabled = false): Promise<GeoInfo> {
+  const unknown = { region: "未知", regionKey: "unknown" };
+  if (!isIP(ip) || ip.includes("%")) return unknown;
   if (isPrivate(ip)) return { region: "本地/内网", regionKey: "local" };
   const cached = await getJson<GeoInfo>(store, `geo:${ip}`);
-  if (cached) return cached;
-  let geo: GeoInfo = { region: "未知", regionKey: "unknown" };
-  if (Date.now() < geoUnavailableUntil) return geo;
+  const now = Date.now();
+  if (cached?.cachedAt && cached.cachedAt <= now && now - cached.cachedAt < GEO_TTL_MS) return cached;
+  if (!enabled || now < geoUnavailableUntil) return unknown;
   try {
-    const res = await fetch(
-      `http://ip-api.com/json/${encodeURIComponent(ip)}?fields=status,country,regionName,city&lang=zh-CN`,
-      { signal: AbortSignal.timeout(GEO_TIMEOUT_MS) },
-    );
-    const d = (await res.json()) as {
-      status?: string;
-      country?: string;
-      regionName?: string;
-      city?: string;
+    const res = await fetch(`https://ipwho.is/${encodeURIComponent(ip)}?lang=zh-CN`, {
+      signal: AbortSignal.timeout(GEO_TIMEOUT_MS), redirect: "error",
+    });
+    if (!res.ok) throw new Error("查询失败");
+    const d = await res.json() as { success?: boolean; country?: string; region?: string; city?: string };
+    if (d.success !== true || !d.country) throw new Error("无地区信息");
+    const geo = {
+      region: [d.country, d.region, d.city].filter(Boolean).join(" "),
+      regionKey: `${d.country}/${d.region ?? "?"}`,
+      cachedAt: now,
     };
-    if (d.status === "success") {
-      const parts = [d.country, d.regionName, d.city].filter(Boolean);
-      geo = {
-        region: parts.join(" ") || "未知",
-        regionKey: `${d.country ?? "?"}/${d.regionName ?? "?"}`,
-      };
-    }
+    await putJson(store, `geo:${ip}`, geo);
+    return geo;
   } catch {
     geoUnavailableUntil = Date.now() + GEO_BACKOFF_MS;
-    return geo; // 查询失败不落缓存,过了退避时间再试
+    return unknown;
   }
-  await putJson(store, `geo:${ip}`, geo);
-  return geo;
 }
 
 /* ── 行为日志(每事件一个键,键名按时间排序;读取只取最近 N 条) ── */
@@ -112,15 +113,16 @@ async function persistEvent(
 export async function logEvent(
   store: KVStore,
   evt: Omit<AuditEvent, "ts" | "region"> & { region?: string },
+  geoEnabled = false,
 ): Promise<void> {
-  const region = evt.region ?? (await lookupGeo(store, evt.ip)).region;
+  const region = evt.region ?? (await lookupGeo(store, evt.ip, geoEnabled)).region;
   await withAccountWrite(store, evt.slug, () => persistEvent(store, { ...evt, region }));
 }
 
 export async function recentEvents(store: KVStore, limit = 200): Promise<AuditEvent[]> {
   const keys = await store.list("audit:"); // 已按键名(时间)升序
   const tail = keys.slice(Math.max(0, keys.length - limit));
-  const results: (AuditEvent | null)[] = new Array(tail.length).fill(null);
+  const results: (AuditEvent | null)[] = Array.from({ length: tail.length }, () => null);
   let cursor = 0;
   const worker = async () => {
     while (cursor < tail.length) {
@@ -144,8 +146,9 @@ export async function recordLogin(
   store: KVStore,
   user: { slug: string; name: string },
   ip: string,
+  geoEnabled = false,
 ): Promise<void> {
-  const geo = await lookupGeo(store, ip);
+  const geo = await lookupGeo(store, ip, geoEnabled);
   await withAccountWrite(store, user.slug, async () => {
     const now = new Date().toISOString();
     const key = `seclogin:${user.slug}`;
@@ -193,16 +196,22 @@ export async function securitySummary(store: KVStore): Promise<SecurityRow[]> {
   const keys = await store.list("seclogin:");
   const recs = await Promise.all(keys.map((k) => getJson<LoginSecurity>(store, k)));
   const rows: SecurityRow[] = [];
+  const now = Date.now();
+  const since = now - 7 * 24 * 3600_000;
   for (const rec of recs) {
     if (!rec) continue;
     const regions = Object.values(rec.regions)
       .map((r) => ({ region: r.region, lastIp: r.lastIp, lastAt: r.lastAt, count: r.count }))
       .sort((a, b) => (a.lastAt < b.lastAt ? 1 : -1));
+    const recent = Object.entries(rec.regions).filter(([key, region]) => {
+      const last = Date.parse(region.lastAt);
+      return key !== "unknown" && key !== "local" && last >= since && last <= now;
+    });
     rows.push({
       slug: rec.slug,
       name: rec.name,
       regionCount: regions.length,
-      flagged: regions.length >= 2,
+      flagged: recent.length >= 2,
       regions,
     });
   }

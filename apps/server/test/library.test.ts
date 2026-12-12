@@ -241,16 +241,18 @@ test("GET /api/scripts 与词表接口支持 ETag 304 并在变更后刷新", as
   assert.equal(vocab304.status, 304);
 });
 
-test("index.html 内联启动脚本哈希与 CSP 一致", async () => {
-  const html = await readFile(join(process.cwd(), "public/index.html"), "utf8");
-  const csp = buildCsp();
-  const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]!);
-  assert.equal(scripts.length, 2);
-  for (const script of scripts) {
-    const hash = createHash("sha256").update(script, "utf8").digest("base64");
-    assert.ok(csp.includes(`'sha256-${hash}'`), `CSP 缺少内联脚本哈希: ${hash}`);
-  }
-});
+for (const page of ["index", "login", "admin", "studio"]) {
+  test(`${page}.html 内联启动脚本哈希与 CSP 一致`, async () => {
+    const html = await readFile(join(process.cwd(), `public/${page}.html`), "utf8");
+    const csp = buildCsp();
+    const scripts = [...html.matchAll(/<script\b(?![^>]*\bsrc\s*=)[^>]*>([\s\S]*?)<\/script>/gi)];
+    assert.equal(scripts.length, page === "index" ? 2 : 1);
+    for (const [, script] of scripts) {
+      const hash = createHash("sha256").update(script!, "utf8").digest("base64");
+      assert.ok(csp.includes(`'sha256-${hash}'`), `${page}.html 的内联脚本缺少 CSP 哈希 ${hash}`);
+    }
+  });
+}
 
 test("前端静态资源 ?v= 版本号在 HTML 与 JS 导入之间保持一致", async () => {
   const publicDir = join(process.cwd(), "public");

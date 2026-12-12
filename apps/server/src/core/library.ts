@@ -3,6 +3,7 @@ import { getJson, putJson } from "../storage/types.ts";
 import type { ReadingPos } from "../types.ts";
 import { ScriptUnavailableError, requireScript, withScriptLifecycle } from "./script-lifecycle.ts";
 import { AccountUnavailableError, withAccountWrite } from "./account-lifecycle.ts";
+import { invalidateLibraryReads } from "./script-events.ts";
 import { loadScript } from "./script-loader.ts";
 
 /**
@@ -133,6 +134,7 @@ async function writeLibraryEntry(
           ...(lastReadAt ? { lastReadAt } : {}),
           ...(readPos ? { readPos } : {}),
         });
+        invalidateLibraryReads(store, slug);
         return true;
       }),
     { allowDisabled },
@@ -178,6 +180,7 @@ export async function touchLibraryRead(
         ...(Object.keys(seqs).length ? { progressSeqs: seqs } : {}),
       };
       await putJson(store, key, next);
+      invalidateLibraryReads(store, slug);
       return normalizeEntry(next, id);
     }),
   );
@@ -221,6 +224,7 @@ export async function updateLibraryProgress(
         ...(Object.keys(nextSeqs).length ? { progressSeqs: nextSeqs } : {}),
       };
       await putJson(store, key, next);
+      invalidateLibraryReads(store, slug);
       return normalizeEntry(next, id);
     }),
   );
@@ -229,13 +233,17 @@ export async function updateLibraryProgress(
 /** 移出书架。只删这一层索引(含该用户对这本的阅读进度),绝不触碰剧本本体(本体留给管理员后台清理)。 */
 export async function removeFromLibrary(store: KVStore, slug: string, id: string): Promise<void> {
   await withAccountWrite(store, slug, () => store.delete(libKey(slug, id)));
+  invalidateLibraryReads(store, slug);
 }
 
 /** 剧本本体被彻底删除时,清掉所有用户书架里指向它的悬挂索引。 */
 export async function removeIdFromAllLibraries(store: KVStore, id: string): Promise<void> {
   const suffix = `:${id}`;
   for (const key of await store.list("lib:")) {
-    if (key.endsWith(suffix)) await store.delete(key);
+    if (key.endsWith(suffix)) {
+      await store.delete(key);
+      invalidateLibraryReads(store, key.slice(4, -suffix.length));
+    }
   }
 }
 
@@ -248,14 +256,14 @@ export async function listLibrary(store: KVStore, slug: string): Promise<LibEntr
   const prefix = libPrefix(slug);
   const keys = await store.list(prefix);
   if (!keys.length) return [];
-  const entries: LibEntry[] = Array.from({ length: keys.length });
+  const entries: LibEntry[] = [];
   let cursor = 0;
   const worker = async () => {
     while (cursor < keys.length) {
       const idx = cursor++;
       const key = keys[idx]!;
       const entry = await getJson<LibEntry>(store, key);
-      entries[idx] = normalizeEntry(entry, key.slice(prefix.length));
+      if (entry) entries.push(normalizeEntry(entry, key.slice(prefix.length)));
     }
   };
   await Promise.all(Array.from({ length: Math.min(LIBRARY_READ_CONCURRENCY, keys.length) }, worker));

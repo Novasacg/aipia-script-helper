@@ -21,14 +21,19 @@ export function withAccountLifecycle<T>(
 export function withAccountWrite<T>(
   store: KVStore,
   slug: string,
-  operation: () => Promise<T>,
-  options: { allowDisabled?: boolean } = {},
+  operation: (credentialVersion: number) => Promise<T>,
+  options: { allowDisabled?: boolean; expectedCredentialVersion?: number } = {},
 ): Promise<T> {
   return withAccountLifecycle(store, slug, async () => {
+    let version = 0;
     if (slug !== "__shared__") {
-      const user = await getJson<{ enabled?: boolean }>(store, `user:${slug}`);
-      if (!user || (!options.allowDisabled && user.enabled === false)) throw new AccountUnavailableError();
+      const user = await getJson<{ enabled?: boolean; credentialVersion?: number }>(store, `user:${slug}`);
+      if (!user || (!options.allowDisabled && !user.enabled)) throw new AccountUnavailableError();
+      version = user.credentialVersion ?? 0;
     }
-    return operation();
+    if (options.expectedCredentialVersion !== undefined && version !== options.expectedCredentialVersion) {
+      throw new AccountUnavailableError();
+    }
+    return operation(version);
   });
 }

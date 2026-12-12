@@ -19,11 +19,14 @@ export function safeScriptImageSrc(raw) {
 }
 
 /**
- * 渲染 ScriptDoc 到容器;返回 { lineEls: Map<段落id, 台词行元素> } 供标注注入。
+ * 渲染正文，同时保留段落索引、顶层列表项与折叠组内的段落顺序。
  */
 export function renderScript(container, doc) {
   container.textContent = "";
   const lineEls = new Map();
+  const paragraphs = new Map();
+  const blocks = [];
+  const folded = new Map();
   const colorOf = new Map(doc.roles.map((r) => [r.name, roleColor(r.colorIndex)]));
   // 角色名列宽取主要角色里最长的名字(2–4 字),台词起始位置对齐;更长的名字自然顶开
   const nameLen = (name) => [...name].length;
@@ -41,6 +44,7 @@ export function renderScript(container, doc) {
     const item = document.createElement("li");
     item.append(element);
     cues.append(item);
+    blocks.push(item);
   }
   let fold = null;
 
@@ -195,6 +199,7 @@ export function renderScript(container, doc) {
     }
     // 分析证据使用稳定的正文 #index 定位；所有可见段落都可被点击跳转，不只台词。
     el.dataset.paragraphIndex = String(p.index);
+    paragraphs.set(p.index, el);
     const range = rangeOf(p.index);
     if (!range) {
       fold = null;
@@ -208,14 +213,16 @@ export function renderScript(container, doc) {
       summary.className = "clutter-summary";
       details.append(summary);
       appendCue(details);
+      folded.set(details, []);
       fold = { range, details, summary, count: 0 };
     }
     fold.details.append(el);
+    folded.get(fold.details).push(el);
     if (p.type !== "boundary") fold.count++;
     fold.summary.textContent = `制作信息 · ${fold.count} 段`;
   }
   if (cues.childElementCount) container.append(cues);
-  return { lineEls };
+  return { lineEls, paragraphs, blocks, folded };
 }
 
 function appendOriginalText(el, paragraph) {

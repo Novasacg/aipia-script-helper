@@ -38,27 +38,47 @@ function sliceJsonObject(text: string, fromIndex: number): string | null {
   return null;
 }
 
-/** 递归找出既有字符串 content、又有数组 role 的节点(即剧本对象);取 content 最长者 */
-function findArticleNode(obj: unknown): { content: string; role: unknown[] } | null {
-  let best: { content: string; role: unknown[] } | null = null;
-  const visit = (node: unknown) => {
-    if (!node || typeof node !== "object") return;
-    const rec = node as Record<string, unknown>;
-    if (typeof rec.content === "string" && Array.isArray(rec.role)) {
-      if (!best || rec.content.length > best.content.length) {
-        best = { content: rec.content, role: rec.role };
-      }
-    }
-    for (const v of Object.values(rec)) {
-      if (v && typeof v === "object") visit(v);
-    }
-  };
-  visit(obj);
-  return best;
+interface Candidate {
+  content: string;
+  role: unknown[];
+  id?: string;
+  detail: boolean;
 }
 
-export function extractAipiaxiState(fullHtml: string): AipiaxiState | null {
+const MAX_NODES = 20_000;
+const MAX_DEPTH = 40;
+
+/** 只检查有限个节点。截断搜索时不把仅见的一份无编号内容认作唯一候选。 */
+function collectArticles(root: unknown, candidates: Candidate[]): boolean {
+  const queue = [{ value: root, depth: 0, detail: false }];
+  let scanned = 0;
+  let complete = true;
+  for (let cursor = 0; cursor < queue.length; cursor++) {
+    const { value, depth, detail } = queue[cursor];
+    if (!value || typeof value !== "object") continue;
+    const rec = value as Record<string, unknown>;
+    if (typeof rec.content === "string" && rec.content.trim() && Array.isArray(rec.role)) {
+      const id = rec.id ?? rec.articleId ?? rec.article_id ?? rec.scriptId;
+      candidates.push({
+        content: rec.content, role: rec.role, detail,
+        id: id == null || id === "" ? undefined : typeof id === "string" || typeof id === "number" ? String(id) : "",
+      });
+    }
+    for (const key in rec) {
+      if (++scanned > MAX_NODES) return false;
+      const child = rec[key];
+      if (!Object.hasOwn(rec, key) || !child || typeof child !== "object") continue;
+      if (depth >= MAX_DEPTH) { complete = false; continue; }
+      queue.push({ value: child, depth: depth + 1, detail: /^(?:article|article[_-]?detail|detail)$/i.test(key) });
+    }
+  }
+  return complete;
+}
+
+export function extractAipiaxiState(fullHtml: string, scriptId?: string): AipiaxiState | null {
   const markers = ["__INITIAL_PINIA_DATA__", "__INITIAL_DATA__", "__INITIAL_STATE__"];
+  const candidates: Candidate[] = [];
+  let complete = true;
   for (const marker of markers) {
     const at = fullHtml.indexOf(marker);
     if (at < 0) continue;
@@ -70,13 +90,15 @@ export function extractAipiaxiState(fullHtml: string): AipiaxiState | null {
     } catch {
       continue;
     }
-    const article = findArticleNode(parsed);
-    if (!article || !article.content) continue;
-    const roleNames = article.role
-      .map((r) => (r && typeof r === "object" ? (r as Record<string, unknown>).name : null))
-      .filter((n): n is string => typeof n === "string" && n.trim().length > 0)
-      .map((n) => n.trim());
-    return { content: article.content, roleNames };
+    if (!collectArticles(parsed, candidates)) complete = false;
   }
-  return null;
+  const exact = scriptId ? candidates.filter(c => c.id === scriptId) : [];
+  const article = exact.find(c => c.detail) ?? exact[0] ??
+    (complete && candidates.length === 1 && (!scriptId || candidates[0].id === undefined) ? candidates[0] : undefined);
+  if (!article) return null;
+  const roleNames = article.role.slice(0, 500)
+    .map(r => (r && typeof r === "object" ? (r as Record<string, unknown>).name : null))
+    .filter((n): n is string => typeof n === "string" && n.trim().length > 0)
+    .map(n => n.trim());
+  return { content: article.content, roleNames };
 }

@@ -59,7 +59,7 @@ test("100002:prelude/lyrics/heading/hr/图片/音效", async () => {
   const doc = await parseLessonFixture();
 
   const roleNames = doc.roles.map((r) => r.name);
-  assert.ok(roleNames.includes("小松") && roleNames.includes("小竹"), `角色表: ${roleNames}`);
+  assert.ok(roleNames.includes("小松") && roleNames.includes("小竹"), `角色表: ${roleNames.join("、")}`);
 
   const prelude = doc.paragraphs.filter((p) => p.type === "prelude");
   assert.ok(prelude.length >= 2, "应有至少两幕 prelude");
@@ -142,7 +142,7 @@ test("老编辑器:从页面 JSON 提取正文并识别台词", async () => {
     parts.knownRoles,
   );
   const roleNames = doc.roles.map((r) => r.name);
-  assert.ok(roleNames.includes("元冽") && roleNames.includes("王鹤儒"), `角色: ${roleNames}`);
+  assert.ok(roleNames.includes("元冽") && roleNames.includes("王鹤儒"), `角色: ${roleNames.join("、")}`);
   const dialogues = doc.paragraphs.filter((p) => p.type === "dialogue");
   assert.equal(dialogues.length, 2, "应识别 2 句台词");
   assert.ok(doc.paragraphs.some((p) => p.type === "narration" && p.text.includes("荒山野岭")), "旁白应保留");

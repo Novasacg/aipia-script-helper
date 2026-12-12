@@ -2,7 +2,8 @@ import type { KVStore } from "../storage/types.ts";
 import { getJson, putJson } from "../storage/types.ts";
 import { sha256Hex } from "./hash.ts";
 import { SerialLock } from "./serial-lock.ts";
-import { legacySessionKey, sessionKey } from "./session-key.ts";
+import { withAccountWrite } from "./account-lifecycle.ts";
+import { isExpired, isSessionToken, legacySessionKey, sessionKey } from "./session-key.ts";
 
 /**
  * 书签导入凭据(v2):每个账号最多一个，独立于主会话，90 天有效。
@@ -25,6 +26,7 @@ export interface BookmarkletState {
 }
 
 interface TokenMeta {
+  credentialVersion?: number;
   hash: string;
   createdAt: string;
   expiresAt: string;
@@ -66,19 +68,20 @@ export async function rotateBookmarkletToken(
   store: KVStore,
   slug: string,
   now = Date.now(),
+  expectedCredentialVersion?: number,
 ): Promise<{ token: string; expiresAt: string }> {
   if (slug === SHARED_SLUG) throw new SharedIdentityUnsupportedError();
-  return withSlugLock(store, slug, async () => {
+  return withAccountWrite(store, slug, (credentialVersion) => withSlugLock(store, slug, async () => {
     const previous = await getJson<TokenMeta>(store, metaKey(slug));
     const token = `pia-b-${randomHex(24)}`;
     const hash = await hashBookmarkletToken(token);
     const expiresAt = new Date(now + BOOKMARKLET_TOKEN_TTL_MS).toISOString();
     await putJson(store, hashKey(hash), { slug, expiresAt } satisfies HashRecord);
-    await putJson(store, metaKey(slug), { hash, createdAt: new Date(now).toISOString(), expiresAt } satisfies TokenMeta);
+    await putJson(store, metaKey(slug), { hash, credentialVersion, createdAt: new Date(now).toISOString(), expiresAt } satisfies TokenMeta);
     if (previous?.hash && previous.hash !== hash) await store.delete(hashKey(previous.hash));
     await store.delete(legacyKey(slug));
     return { token, expiresAt };
-  });
+  }), { expectedCredentialVersion });
 }
 
 /** 吊销当前凭据(停用书签、账号停用/改密/删除)。幂等。 */
@@ -96,29 +99,33 @@ export async function deleteBookmarkletData(store: KVStore, slug: string): Promi
   await store.delete(legacyKey(slug));
 }
 
-export async function bookmarkletState(store: KVStore, slug: string, now = Date.now()): Promise<BookmarkletState> {
+export async function bookmarkletState(store: KVStore, slug: string, now = Date.now(), version?: number): Promise<BookmarkletState> {
   if (slug === SHARED_SLUG) return { status: "unsupported", expiresAt: null };
   const [meta, legacy] = await Promise.all([
     getJson<TokenMeta>(store, metaKey(slug)),
     getJson<{ revokedAt: string }>(store, legacyKey(slug)),
   ]);
   const extra = legacy ? { legacyRevoked: true } : {};
-  if (!meta) return { status: "none", expiresAt: null, ...extra };
-  const expired = new Date(meta.expiresAt).getTime() < now;
+  if (!meta || (version !== undefined && (meta.credentialVersion ?? 0) !== version)) return { status: "none", expiresAt: null, ...extra };
+  const expired = isExpired(meta.expiresAt, now);
   return { status: expired ? "expired" : "active", expiresAt: meta.expiresAt, ...extra };
 }
 
 /** 导入路由用：凭据有效时返回所属账号 slug(账号状态由调用方复核)。 */
 export async function resolveBookmarkletToken(store: KVStore, token: string, now = Date.now()): Promise<string | null> {
+  return (await resolveBookmarkletCredential(store, token, now))?.slug ?? null;
+}
+
+export async function resolveBookmarkletCredential(store: KVStore, token: string, now = Date.now()) {
   if (!/^pia-b-[a-f0-9]{48}$/.test(token)) return null;
   const hash = await hashBookmarkletToken(token);
   const record = await getJson<HashRecord>(store, hashKey(hash));
-  if (!record) return null;
+  if (!record || isExpired(record.expiresAt, now)) return null;
   const meta = await getJson<TokenMeta>(store, metaKey(record.slug));
   // 只认账号当前那一个凭据：重新生成后旧哈希即使残留也无效。
   if (!meta || meta.hash !== hash) return null;
-  if (new Date(meta.expiresAt).getTime() < now) return null;
-  return record.slug;
+  if (isExpired(meta.expiresAt, now)) return null;
+  return { slug: record.slug, credentialVersion: meta.credentialVersion ?? 0 };
 }
 
 /**
@@ -132,7 +139,7 @@ export async function purgeLegacyBookmarkletSessions(store: KVStore): Promise<{ 
   for (const key of await store.list(LEGACY_SESSION_PREFIX)) {
     const record = await getJson<{ slug?: string; parentToken?: string }>(store, key).catch(() => null);
     let slug = record?.slug;
-    if (!slug && record?.parentToken?.startsWith("pia-s-")) {
+    if (!slug && record?.parentToken && isSessionToken(record.parentToken)) {
       // 父会话可能已迁移为哈希键,也可能还是 v1 明文键
       for (const key of [await sessionKey(record.parentToken), legacySessionKey(record.parentToken)]) {
         slug = (await getJson<{ slug?: string }>(store, key).catch(() => null))?.slug;

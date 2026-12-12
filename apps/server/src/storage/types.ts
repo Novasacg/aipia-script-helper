@@ -4,6 +4,8 @@
  */
 export interface KVStore {
   get(key: string): Promise<string | null>;
+  /** 在进程内剧本锁之后取得，同步独立 CLI 和服务端的最终提交。 */
+  withScriptLock?<T>(id: string, operation: () => Promise<T>): Promise<T>;
   put(key: string, value: string): Promise<void>;
   delete(key: string): Promise<void>;
   /** 返回以 prefix 开头的所有 key(已排序) */
@@ -20,6 +22,23 @@ export async function getJson<T>(store: KVStore, key: string): Promise<T | null>
   }
 }
 
+/** 对需读改写的数据区分缺失与损坏，避免用默认值覆盖坏文件。诊断不包含原文。 */
+export async function readJsonRecord<T extends object>(
+  store: KVStore, key: string, valid: (record: T) => boolean,
+): Promise<T | null> {
+  const raw = await store.get(key);
+  if (raw === null) return null;
+  try {
+    const record = JSON.parse(raw);
+    if (record && typeof record === "object" && !Array.isArray(record) && valid(record)) return record;
+  } catch {
+    // 下面统一诊断，JSON.parse 的错误信息可能包含密钥。
+  }
+  const message = `[storage] ${key} 数据损坏，已阻止覆盖`;
+  console.warn(message);
+  throw new Error(message);
+}
+
 export async function putJson(store: KVStore, key: string, value: unknown): Promise<void> {
   await store.put(key, JSON.stringify(value));
 }
@@ -29,6 +48,8 @@ export async function putJson(store: KVStore, key: string, value: unknown): Prom
  * key 是 `/` 分隔的路径,每段只许字母数字和 `._-`,如 `studio/226466/takes/ab12cd34ef56ab78.mp3`。
  */
 export interface BlobStore {
+  putStream?(key: string, chunks: AsyncIterable<Uint8Array>, contentType: string): Promise<void>;
+  getStream?(key: string): Promise<{ stream: ReadableStream<Uint8Array>; contentType: string } | null>;
   put(key: string, bytes: Uint8Array, contentType: string): Promise<void>;
   get(key: string): Promise<{ bytes: Uint8Array<ArrayBuffer>; contentType: string } | null>;
   delete(key: string): Promise<void>;

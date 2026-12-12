@@ -1,4 +1,4 @@
-import { closeModal, openModal, wireModalDialog } from "./dialog.js?v=5";
+import { closeModal, openModal, wireModalDialog } from "./dialog.js?v=6";
 
 /**
  * 标签编辑弹窗:普通用户「标签纠错」(提交建议)与管理员「编辑标签」(直接保存)共用。
@@ -102,27 +102,32 @@ export function openTagDialog({ vocab, title, current, mode = "suggest", onSubmi
 
     let result = null;
     let submitting = false;
+    let request = null;
     let closed = false;
     const closeBtns = [...dialog.querySelectorAll("[data-close]")];
     const setSubmitting = (busy) => {
       submitting = busy;
       submitBtn.disabled = busy;
       submitBtn.textContent = busy ? (mode === "edit" ? "保存中…" : "提交中…") : submitLabel;
-      for (const b of closeBtns) b.disabled = busy;
-      dialog.setAttribute("closedby", busy ? "none" : "any");
+      dialog.setAttribute("aria-busy", String(busy));
+      for (const field of dialog.querySelectorAll("fieldset, textarea")) field.disabled = busy;
+      if (!busy) syncMax();
+    };
+    const cancel = () => {
+      request?.abort();
+      closeModal(dialog);
     };
     wireModalDialog(dialog, {
-      onCancel() {
-        if (!submitting) closeModal(dialog);
-      },
+      onCancel: cancel,
       onClose() {
         closed = true;
+        request?.abort();
         dialog.remove();
         resolve(result);
       },
     });
     for (const button of closeBtns) {
-      button.onclick = () => { if (!submitting) closeModal(dialog); };
+      button.onclick = cancel;
     }
     dialog.querySelector("form").addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -144,14 +149,16 @@ export function openTagDialog({ vocab, title, current, mode = "suggest", onSubmi
       clearError();
       setSubmitting(true);
       try {
-        const submitted = await onSubmit(value);
-        if (closed) return;
+        request = new AbortController();
+        const signal = AbortSignal.any([request.signal, AbortSignal.timeout(20_000)]);
+        const submitted = await onSubmit(value, { signal });
+        if (closed || request.signal.aborted) return;
         result = submitted === undefined ? value : submitted;
         closeModal(dialog);
       } catch (err) {
-        if (closed) return;
+        if (closed || request?.signal.aborted) return;
         setSubmitting(false);
-        errorEl.textContent = err?.message || "提交失败，请重试";
+        errorEl.textContent = err?.name === "TimeoutError" ? "提交超时，请检查网络后重试" : err?.message || "提交失败，请重试";
         errorEl.hidden = false;
       }
     });

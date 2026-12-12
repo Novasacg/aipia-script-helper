@@ -13,9 +13,15 @@ export function bookmarkletHref(token) {
   if (!/^pia-b-[a-f0-9]+$/.test(token)) return "#";
   const endpoint = `${location.origin}/api/import`;
   const host = location.host;
-  const code = `(()=>{
-var H=location.hostname;
-if(H!=="aipiaxi.com"&&H!=="www.aipiaxi.com"&&H!=="m.aipiaxi.com"){alert("请在支持的剧本详情页(aipiaxi.com)使用此书签");return;}
+  const code = String.raw`(()=>{
+function article(){
+  if(!["https://aipiaxi.com","https://www.aipiaxi.com","https://m.aipiaxi.com"].includes(location.origin))return "";
+  var path=location.pathname;
+  var m=path.match(/^\/article-detail\/(\d{1,64})\/?$/)||path.match(/^\/article\/(\d{1,64})\/detail\/?$/)||path.match(/^\/Index\/post\/id\/(\d{1,64})\/?$/i);
+  return m?m[1]:"";
+}
+var id=article(),url=location.origin+location.pathname;
+if(!id){alert("请在支持的剧本详情页(aipiaxi.com)使用此书签");return;}
 if(globalThis.__piaImportBusy)return;
 globalThis.__piaImportBusy=true;
 var E=${JSON.stringify(endpoint)},T=${JSON.stringify(token)},O=${JSON.stringify(host)};
@@ -26,12 +32,13 @@ b.textContent="走本记导入:等待页面加载…";document.body.appendChild(
 function done(msg,state){globalThis.__piaImportBusy=false;b.style.background=state==="ok"?"#2f7d52":state==="warn"?"#b7791f":"#c0392b";b.textContent="走本记导入:"+msg;setTimeout(function(){b.remove();},state==="ok"?4000:state==="warn"?6000:10000);}
 var n=0,last=-1,stable=0;
 var t=setInterval(function(){
+  if(article()!==id){clearInterval(t);done("剧本页面已切换，请重新点击书签","warn");return;}
   n++;
   var len=(document.body.innerText||"").length;
   if(len>200){if(len===last)stable++;else stable=0;last=len;b.textContent="走本记导入:读取中("+len+" 字),确认加载完整…";}
   if((len>200&&stable>=2)||n>80){
     clearInterval(t);b.textContent="走本记导入:上传中…";
-    fetch(E,{method:"POST",headers:{"content-type":"application/json","x-pia-bookmarklet-token":T},body:JSON.stringify({url:location.href,title:document.title,html:document.documentElement.outerHTML})})
+    fetch(E,{method:"POST",headers:{"content-type":"application/json","x-pia-bookmarklet-token":T},body:JSON.stringify({url:url,title:document.title,html:document.documentElement.outerHTML})})
     .then(function(r){return typeof r.text==="function"?r.text().then(function(txt){var d=null;try{d=JSON.parse(txt);}catch(_){}return {s:r.status,d:d};}):r.json().then(function(d){return {s:r.status,d:d};},function(){return {s:r.status,d:null};});})
     .then(function(x){var d=x.d;if(d&&d.ok&&d.kept){done(d.message||("已加入书架《"+d.title+"》(保留站内已有版本)"),"warn");}else if(d&&d.ok){done("已导入《"+d.title+"》"+d.dialogueCount+"句台词","ok");}else{done(x.s===401?"书签已失效(可能已过期、被停用或已重新生成),请到 "+O+" 书架页「书签导入全文」重新生成，并替换书签栏里的旧书签":("失败 — "+((d&&d.error)||("HTTP "+x.s))),"err");}})
     .catch(function(e){done("无法连接服务器 — "+e+"(请确认能访问 "+O+")","err");});

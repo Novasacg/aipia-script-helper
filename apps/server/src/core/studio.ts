@@ -3,7 +3,11 @@ import { getJson, putJson, type BlobStore, type KVStore } from "../storage/types
 import type { AnnotationItem, ScriptDoc } from "../types.ts";
 import { annotationCacheIdentity, loadAnnotationCache } from "./annotation-cache.ts";
 import type { AnnotationJobRegistry } from "./annotation-jobs.ts";
-import { parseMp3 } from "./mp3-frames.ts";
+import { parseMp3Strict } from "./mp3-frames.ts";
+import {
+  captureScriptGeneration, isCurrentScriptGeneration, requireCurrentScript, scriptSnapshotEpoch,
+  ScriptUnavailableError, withCurrentScriptGeneration, type ScriptGenerationToken,
+} from "./script-lifecycle.ts";
 import { ScopedSerialLock } from "./serial-lock.ts";
 import { getSettings, resolveTaskConfig, resolveTtsConfig } from "./settings.ts";
 import {
@@ -18,11 +22,12 @@ import {
 } from "./tts.ts";
 import type { TtsGate } from "./tts-gate.ts";
 import { speechRate, type SpeechFeatures } from "./tts-select.ts";
-import { resolveLineVoice } from "./voice-library.ts";
+import { resolveLineVoice, VOICE_ID_RE } from "./voice-library.ts";
 import {
   breakAtTurns,
   CRY_SPEED,
   directedTtsRequest,
+  directorIndex,
   ENERGY,
   SHOUT_DB,
   type Energy,
@@ -98,6 +103,8 @@ export interface StudioCanvas {
 
 export interface StudioProject {
   v: 1;
+  canvasRev?: number;
+  rolesRev?: number;
   scriptId: string;
   title: string;
   contentHash: string;
@@ -124,6 +131,7 @@ export interface LineOverrides {
 export interface Take {
   id: string;
   key: string;
+  subtitleText?: string;
   origin: "synth" | "cache";
   createdAt: string;
   voiceId: string;
@@ -144,6 +152,8 @@ export interface StudioLine {
   selected: string | null;
   locked: boolean;
   error?: string;
+  errorKey?: string;
+  revision?: number;
   updatedAt: string;
 }
 
@@ -175,9 +185,9 @@ const SPEED_MAX_EXPLICIT = 1.5;
 const PAUSE_SCALE_MIN = 0.25;
 const PAUSE_SCALE_MAX = 3;
 const ENERGIES: readonly Energy[] = ["low", "mid", "high"];
-const MAX_NODES = 500;
-const MAX_EDGES = 3000;
-const MAX_SCENE_POSITIONS = 2000;
+export const MAX_NODES = 500;
+export const MAX_EDGES = 3000;
+export const MAX_SCENE_POSITIONS = 2000;
 const MAX_OPAQUE_NODE_CHARS = 4000;
 const MAX_NAME_CHARS = 40;
 const ID_RE = /^[A-Za-z0-9_-]{1,40}$/;
@@ -285,7 +295,7 @@ export function isStudioVolume(value: unknown): value is number {
 }
 
 function cleanVoiceId(value: unknown): string | undefined {
-  return typeof value === "string" && value.trim() && value.length <= 80 ? value.trim() : undefined;
+  return typeof value === "string" && VOICE_ID_RE.test(value.trim()) ? value.trim() : undefined;
 }
 
 function cleanStyleParams(raw: unknown): StyleParams {
@@ -319,7 +329,7 @@ export function cleanCanvas(raw: unknown): StudioCanvas {
     y: finite(vp.y) ? vp.y : 0,
     zoom: finite(vp.zoom) ? Math.min(4, Math.max(0.1, vp.zoom)) : 1,
   };
-  const scenes: StudioCanvas["scenes"] = {};
+  const scenes: StudioCanvas["scenes"] = Object.create(null);
   if (r.scenes && typeof r.scenes === "object") {
     for (const [id, pos] of Object.entries(r.scenes as Record<string, unknown>).slice(0, MAX_SCENE_POSITIONS)) {
       const p = pos && typeof pos === "object" ? pos as Record<string, unknown> : {};
@@ -364,9 +374,9 @@ export function cleanCanvas(raw: unknown): StudioCanvas {
 
 export function cleanRoles(raw: unknown, roleNames: readonly string[]): Record<string, StudioRole> {
   const r = raw && typeof raw === "object" ? raw as Record<string, unknown> : {};
-  const roles: Record<string, StudioRole> = {};
+  const roles: Record<string, StudioRole> = Object.create(null);
   for (const name of roleNames) {
-    const v = r[name] && typeof r[name] === "object" ? r[name] as Record<string, unknown> : null;
+    const v = Object.hasOwn(r, name) && r[name] && typeof r[name] === "object" ? r[name] as Record<string, unknown> : null;
     if (!v) continue;
     const role: StudioRole = {};
     const voiceId = cleanVoiceId(v.voiceId);
@@ -382,7 +392,7 @@ export function cleanRoles(raw: unknown, roleNames: readonly string[]): Record<s
  * 不合法的值整批拒绝(StudioInputError),不悄悄丢掉。
  */
 export function applyOverridePatch(current: LineOverrides, patch: unknown): LineOverrides {
-  if (!patch || typeof patch !== "object") throw new StudioInputError("覆盖项格式不对");
+  if (!patch || typeof patch !== "object" || Array.isArray(patch)) throw new StudioInputError("覆盖项格式不对");
   const p = patch as Record<string, unknown>;
   const next: LineOverrides = { ...current };
   const unset = (value: unknown) => value === null || value === "";
@@ -390,7 +400,7 @@ export function applyOverridePatch(current: LineOverrides, patch: unknown): Line
     if (!(field in p)) return;
     const value = p[field];
     if (unset(value)) delete next[field];
-    else if (typeof value === "string" && [...value].length <= max) next[field] = value;
+    else if (typeof value === "string" && Array.from(value).length <= max) next[field] = value;
     else throw new StudioInputError(`${label}最多 ${max} 字`);
   };
   text("text", TTS_MAX_TEXT_CHARS, "台词");
@@ -431,25 +441,103 @@ export function applyOverridePatch(current: LineOverrides, patch: unknown): Line
 
 const studioLocks = new ScopedSerialLock<KVStore, string>();
 
+/** 控制锁只串行调度/删除。进度、行和工程提交统一按剧本生命周期 → 存储键加锁。 */
+export const studioControl = new ScopedSerialLock<KVStore, string>();
+export interface StudioGeneration extends ScriptGenerationToken {
+  readonly projectEpoch: number;
+}
+
+interface ProjectState {
+  epoch: number;
+  deleting: boolean;
+  canvasWriteSeqs: Map<string, number>;
+  seq: number;
+  changes: string[];
+}
+const projectStates = new WeakMap<KVStore, Map<string, ProjectState>>();
+const projectSnapshots = new WeakMap<StudioProject, number>();
+
+function stateFor(store: KVStore, id: string): ProjectState {
+  let states = projectStates.get(store);
+  if (!states) projectStates.set(store, states = new Map());
+  let state = states.get(id);
+  if (!state) states.set(id, state = { epoch: 0, deleting: false, canvasWriteSeqs: new Map(), seq: 0, changes: [] });
+  return state;
+}
+
+export const studioProjectEpoch = (store: KVStore, id: string) => projectStates.get(store)?.get(id)?.epoch ?? 0;
+export const canvasSequences = (store: KVStore, id: string) => stateFor(store, id).canvasWriteSeqs;
+
+export function studioChanges(store: KVStore, id: string, since = 0) {
+  const state = projectStates.get(store)?.get(id);
+  const changeSeq = state?.seq ?? 0;
+  const recent = state?.changes ?? [];
+  const count = changeSeq - since;
+  const reset = !Number.isSafeInteger(count) || count < 0 || count > recent.length;
+  return { changeSeq, changedPids: [...new Set(reset ? recent : recent.slice(recent.length - count))], reset };
+}
+
+export function assertStudioCurrent(store: KVStore, token: StudioGeneration): void {
+  const state = projectStates.get(store)?.get(token.id);
+  if (!isCurrentScriptGeneration(store, token) || state?.deleting || token.projectEpoch !== (state?.epoch ?? 0)) {
+    throw new ScriptUnavailableError();
+  }
+}
+
+export async function captureStudioGeneration(store: KVStore, id: string): Promise<StudioGeneration> {
+  const projectEpoch = studioProjectEpoch(store, id);
+  const token = { ...await captureScriptGeneration(store, id), projectEpoch };
+  assertStudioCurrent(store, token);
+  return token;
+}
+
+export function withStudioGeneration<T>(store: KVStore, token: StudioGeneration, fn: () => Promise<T>): Promise<T> {
+  return withCurrentScriptGeneration(store, token, async () => {
+    assertStudioCurrent(store, token);
+    return fn();
+  });
+}
+
+export async function getOrCreateProject(store: KVStore, project: StudioProject, generation?: StudioGeneration) {
+  const id = project.scriptId;
+  const token = generation ?? await captureStudioGeneration(store, id);
+  if (token.id !== id) throw new ScriptUnavailableError();
+  return withStudioGeneration(store, token, () => studioLocks.run(store, projectKey(id), async () => {
+    await requireCurrentScript(store, id, project.contentHash);
+    const existing = await loadProject(store, id);
+    if (existing) return { project: existing, created: false };
+    await putJson(store, projectKey(id), project);
+    projectSnapshots.set(project, token.projectEpoch);
+    return { project, created: true };
+  }));
+}
+
 export function emptyCanvas(): StudioCanvas {
   return { viewport: { x: 0, y: 0, zoom: 1 }, scenes: {}, nodes: [{ id: "output", type: "output", x: 0, y: 0 }], edges: [] };
 }
 
 export async function loadProject(store: KVStore, id: string): Promise<StudioProject | null> {
+  const epoch = studioProjectEpoch(store, id);
   const project = await getJson<StudioProject>(store, projectKey(id));
-  return project?.v === 1 ? project : null;
+  if (project?.v !== 1) return null;
+  projectSnapshots.set(project, epoch);
+  project.canvasRev ??= 0;
+  project.rolesRev ??= 0;
+  return project;
 }
 
 /** 读改写工程(串行,免得同时合成的几句互相盖掉累计数);工程不在返回 null */
-export function updateProject(store: KVStore, id: string, mutate: (project: StudioProject) => void): Promise<StudioProject | null> {
-  return studioLocks.run(store, projectKey(id), async () => {
+export async function updateProject(store: KVStore, id: string, mutate: (project: StudioProject) => boolean | void, generation?: StudioGeneration): Promise<StudioProject | null> {
+  const token = generation ?? await captureStudioGeneration(store, id);
+  if (id !== token.id) throw new ScriptUnavailableError();
+  return withStudioGeneration(store, token, () => studioLocks.run(store, projectKey(id), async () => {
     const project = await loadProject(store, id);
     if (!project) return null;
-    mutate(project);
+    if (mutate(project) === false) return project;
     project.updatedAt = new Date().toISOString();
     await putJson(store, projectKey(id), project);
     return project;
-  });
+  }));
 }
 
 export function emptyLine(pid: string): StudioLine {
@@ -457,32 +545,47 @@ export function emptyLine(pid: string): StudioLine {
 }
 
 export async function loadLine(store: KVStore, id: string, pid: string): Promise<StudioLine | null> {
-  return getJson<StudioLine>(store, lineKey(id, pid));
+  const line = await getJson<StudioLine>(store, lineKey(id, pid));
+  if (line) normalizeSelection(line);
+  return line;
 }
 
 export async function loadLines(store: KVStore, id: string): Promise<Map<string, StudioLine>> {
   const lines = new Map<string, StudioLine>();
   for (const key of await store.list(linePrefix(id))) {
     const line = await getJson<StudioLine>(store, key);
-    if (line?.pid) lines.set(line.pid, line);
+    if (line?.pid) { normalizeSelection(line); lines.set(line.pid, line); }
   }
   return lines;
 }
 
+function normalizeSelection(line: StudioLine) {
+  if (line.selected !== null && !line.takes.some(t => t.id === line.selected)) line.selected = null;
+}
+
 /** 读改写一句(串行);mutate 返回 false 表示不用存 */
-export function updateLine(
+export async function updateLine(
   store: KVStore,
   id: string,
   pid: string,
-  mutate: (line: StudioLine) => boolean | void,
+  mutate: (line: StudioLine) => boolean | void | Promise<boolean | void>,
+  generation?: StudioGeneration,
 ): Promise<StudioLine> {
-  return studioLocks.run(store, lineKey(id, pid), async () => {
+  const token = generation ?? await captureStudioGeneration(store, id);
+  if (id !== token.id) throw new ScriptUnavailableError();
+  return withStudioGeneration(store, token, () => studioLocks.run(store, lineKey(id, pid), async () => {
     const line = (await loadLine(store, id, pid)) ?? emptyLine(pid);
-    if (mutate(line) === false) return line;
+    if (await mutate(line) === false) return line;
+    normalizeSelection(line);
+    line.revision = (line.revision ?? 0) + 1;
     line.updatedAt = new Date().toISOString();
     await putJson(store, lineKey(id, pid), line);
+    const state = stateFor(store, id);
+    state.seq++;
+    state.changes.push(pid);
+    if (state.changes.length > 512) state.changes.shift();
     return line;
-  });
+  }));
 }
 
 /**
@@ -498,20 +601,48 @@ export function addTakes(line: StudioLine, takes: Take[], select: number): Take[
     if (at < 0) break;
     dropped.push(...line.takes.splice(at, 1));
   }
+  normalizeSelection(line);
   return dropped;
 }
 
-/** 删工程:KV 和音频文件都删 */
+/** 先让旧操作失效，清理期间不接受新工程。调用者不在剧本锁里等待任务结束。 */
+export async function removeStudioData(
+  store: KVStore, blobs: BlobStore | undefined, id: string, token: StudioGeneration,
+  purge?: () => Promise<void>,
+): Promise<string[]> {
+  const state = stateFor(store, id);
+  await withStudioGeneration(store, token, async () => {
+    state.deleting = true;
+    state.epoch++;
+    state.canvasWriteSeqs.clear();
+    state.changes.length = 0;
+    state.seq++;
+  });
+  try {
+    const files = blobs ? await blobs.list(projectBlobPrefix(id)) : [];
+    if (purge) await purge(); // 硬删剧本已在同一剧本锁内删完所有 Studio KV
+    else await withCurrentScriptGeneration(store, token, async () => {
+      for (const key of [...await store.list(linePrefix(id)), ...await store.list(exportPrefix(id))]) await store.delete(key);
+      await store.delete(jobKey(id));
+      await store.delete(projectKey(id));
+    });
+    return files;
+  } finally {
+    state.deleting = false;
+  }
+}
+
 export async function deleteStudioProject(store: KVStore, blobs: BlobStore | undefined, id: string): Promise<void> {
-  for (const key of [...await store.list(linePrefix(id)), ...await store.list(exportPrefix(id))]) await store.delete(key);
-  await store.delete(jobKey(id));
-  await store.delete(projectKey(id));
-  if (blobs) for (const key of await blobs.list(projectBlobPrefix(id))) await blobs.delete(key);
+  const token = await captureStudioGeneration(store, id);
+  const files = await studioControl.run(store, id, () => removeStudioData(store, blobs, id, token));
+  if (blobs) for (const key of files) await blobs.delete(key);
 }
 
 // —— 生效请求 ——
 
 export interface StudioContext {
+  generation?: StudioGeneration;
+  indexes?: ReturnType<typeof studioIndexes>;
   doc: ScriptDoc;
   project: StudioProject;
   /** 后台设置合进 .env 之后的语音配置 */
@@ -525,14 +656,24 @@ export interface StudioContext {
   directed: boolean;
 }
 
-export async function loadStudioContext(env: StudioEnv, doc: ScriptDoc, project: StudioProject): Promise<StudioContext> {
+export function contextGeneration(store: KVStore, ctx: Pick<StudioContext, "doc" | "project" | "generation">): StudioGeneration {
+  return ctx.generation ?? { store, id: ctx.doc.id, epoch: scriptSnapshotEpoch(ctx.doc),
+    projectEpoch: projectSnapshots.get(ctx.project) ?? studioProjectEpoch(store, ctx.doc.id) };
+}
+
+export async function loadStudioContext(env: StudioEnv, doc: ScriptDoc, project: StudioProject, token?: StudioGeneration): Promise<StudioContext> {
+  const generation = token ?? contextGeneration(env.store, { doc, project });
+  assertStudioCurrent(env.store, generation);
   const settings = await getSettings(env.store);
   const ttsConfig = resolveTtsConfig(env.config, settings);
   const identity = await annotationCacheIdentity(doc);
   const { key: annKey, doc: ann } = await loadAnnotationCache(env.store, doc.id, identity);
   const job = env.annotationJobs?.get(annKey) ?? null;
   const { scenes, lines } = studioStructure(doc);
+  assertStudioCurrent(env.store, generation);
   return {
+    generation,
+    indexes: studioIndexes(project, doc, lines),
     doc,
     project,
     ttsConfig,
@@ -545,29 +686,40 @@ export async function loadStudioContext(env: StudioEnv, doc: ScriptDoc, project:
   };
 }
 
-/** 风格节点 + 逐句覆盖项合起来的参数:场次上的风格 → 句子上的风格 → 这句自己的,后面的盖过前面的 */
-export function layeredParams(project: StudioProject, sceneId: string, pid: string, overrides: LineOverrides): StyleParams {
-  const styles = new Map(project.canvas.nodes.flatMap((n) => n.type === "style" ? [[n.id, (n as StyleNode).params] as const] : []));
-  const layer = (match: (to: EdgeTarget) => boolean): StyleParams => {
-    const merged: StyleParams = {};
-    for (const edge of project.canvas.edges) {
-      const params = styles.get(edge.from);
-      if (params && match(edge.to)) Object.assign(merged, params);
-    }
-    return merged;
-  };
+function studioIndexes(project: StudioProject, doc: ScriptDoc, lines: SpeakableLine[]) {
+  return { ...styleIndexes(project), lineByPid: new Map(lines.map(l => [l.pid, l])), blockByIndex: directorIndex(doc).blockByIndex };
+}
+
+export function styleIndexes(project: StudioProject) {
+  const styleById = new Map<string, StyleParams>();
+  const sceneStyle = new Map<string, StyleParams>();
+  const lineStyle = new Map<string, StyleParams>();
+  for (const node of project.canvas.nodes) if (node.type === "style") styleById.set(node.id, (node as StyleNode).params);
+  for (const { from, to } of project.canvas.edges) {
+    const params = styleById.get(from);
+    if (!params || to.kind === "node") continue;
+    const index = to.kind === "line" ? lineStyle : sceneStyle;
+    const key = to.kind === "line" ? to.pid : to.id;
+    index.set(key, Object.assign(index.get(key) ?? {}, params));
+  }
+  return { styleById, sceneStyle, lineStyle };
+}
+
+/** 同层后连的优先，逐句风格盖场次，人工覆盖项最后生效。 */
+export function layeredParams(project: StudioProject, sceneId: string, pid: string, overrides: LineOverrides, indexes = styleIndexes(project)): StyleParams {
   const own: StyleParams = {};
   for (const field of ["energy", "speed", "voiceId", "volumeDb"] as const) {
     if (overrides[field] !== undefined) (own as Record<string, unknown>)[field] = overrides[field];
   }
   return {
-    ...layer((to) => to.kind === "scene" && to.id === sceneId),
-    ...layer((to) => to.kind === "line" && to.pid === pid),
+    ...indexes.sceneStyle.get(sceneId),
+    ...indexes.lineStyle.get(pid),
     ...own,
   };
 }
 
 export interface EffectiveLine {
+  subtitleText?: string;
   pid: string;
   request: TtsRequest & { speed: number };
   /** 带这句声音的语音配置 */
@@ -608,8 +760,17 @@ export async function resolveLine(
   line: StudioLine | null,
   direction: LineDirection | null,
 ): Promise<EffectiveLine | LineProblem> {
+  try {
+    return await resolveOne(ctx, sl, line, direction);
+  } catch (error) {
+    console.warn("[studio] 单句设置解析失败", sl.pid, error);
+    return { pid: sl.pid, problem: "这句的设置或说戏数据异常" };
+  }
+}
+
+async function resolveOne(ctx: StudioContext, sl: SpeakableLine, line: StudioLine | null, direction: LineDirection | null): Promise<EffectiveLine | LineProblem> {
   const o = line?.overrides ?? {};
-  const params = layeredParams(ctx.project, sl.sceneId, sl.pid, o);
+  const params = layeredParams(ctx.project, sl.sceneId, sl.pid, o, ctx.indexes);
   const text = o.text ?? sl.text;
   let request: TtsRequest | null = null;
   let pace = 1;
@@ -670,11 +831,11 @@ export async function resolveLine(
     }
   }
   if (!request) return { pid: sl.pid, problem: "这句没有可朗读的文字" };
-  if ([...request.text].length > TTS_MAX_TEXT_CHARS) return { pid: sl.pid, problem: `这句超过 ${TTS_MAX_TEXT_CHARS} 字,无法合成` };
+  if (Array.from(request.text).length > TTS_MAX_TEXT_CHARS) return { pid: sl.pid, problem: `这句超过 ${TTS_MAX_TEXT_CHARS} 字,无法合成` };
 
-  const role = ctx.project.roles[sl.role] ?? {};
+  const role = Object.hasOwn(ctx.project.roles, sl.role) ? ctx.project.roles[sl.role] ?? {} : {};
   const roleSpeed = params.speed ?? role.speed ?? 1;
-  const maxSpeed = params.speed !== undefined ? SPEED_MAX_EXPLICIT : SPEED_MAX_DEFAULT;
+  const maxSpeed = params.speed !== undefined || role.speed !== undefined ? SPEED_MAX_EXPLICIT : SPEED_MAX_DEFAULT;
   const speed = Math.min(maxSpeed, Math.max(SPEED_MIN, Math.round(lineSpeed(roleSpeed, request.text) * pace * 100) / 100));
   const voiceId = resolveLineVoice(ctx.ttsConfig, params.voiceId ?? role.voiceId);
   const config: AppConfig = { ...ctx.ttsConfig, ttsVoiceId: voiceId };
@@ -682,6 +843,7 @@ export async function resolveLine(
   return {
     pid: sl.pid,
     request: full,
+    subtitleText: text,
     config,
     voiceId,
     key: await ttsCacheKey(ctx.doc.id, config, full),
@@ -736,7 +898,7 @@ export function lineStatus(line: StudioLine | null, eff: EffectiveLine | LinePro
   if (isProblem(eff)) return "invalid";
   const selected = line?.takes.find((take) => take.id === line.selected);
   if (selected && selected.key === eff.key) return "ready";
-  if (line?.error) return "failed";
+  if (line?.error && (!line.errorKey || line.errorKey === eff.key)) return "failed";
   return selected ? "stale" : "missing";
 }
 
@@ -749,10 +911,16 @@ export async function storeTake(
   origin: Take["origin"],
   features?: SpeechFeatures,
 ): Promise<Take> {
-  const parsed = parseMp3(bytes);
+  const parsed = parseMp3Strict(bytes);
   if (!parsed) throw new Error("合成出来的音频不是 MP3");
   const id = randomId();
-  await env.blobs.put(takeBlobKey(scriptId, id), bytes, "audio/mpeg");
+  const file = takeBlobKey(scriptId, id);
+  try {
+    await env.blobs.put(file, bytes, "audio/mpeg");
+  } catch (error) {
+    await env.blobs.delete(file).catch(() => {});
+    throw error;
+  }
   return {
     id,
     key: eff.key,
@@ -761,6 +929,7 @@ export async function storeTake(
     voiceId: eff.voiceId,
     speed: eff.request.speed,
     text: eff.request.text,
+    subtitleText: eff.subtitleText ?? eff.request.text,
     instructions: eff.request.instructions,
     levelDb: eff.request.levelDb ?? 0,
     crying: Boolean(eff.request.crying),
@@ -775,6 +944,8 @@ export function newProject(doc: ScriptDoc, createdBy: string, roles: Record<stri
   const now = new Date().toISOString();
   return {
     v: 1,
+    canvasRev: 0,
+    rolesRev: 0,
     scriptId: doc.id,
     title: doc.title,
     contentHash: doc.contentHash,

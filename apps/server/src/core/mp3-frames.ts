@@ -116,6 +116,36 @@ export function parseMp3(bytes: Uint8Array): ParsedMp3 | null {
   return info && frames.length ? { info, frames } : null;
 }
 
+/** 制作台只接受连续完整的帧。保留 parseMp3 的宽容扫描给旧调用者。 */
+export function inspectMp3(bytes: Uint8Array): ParsedMp3 | { error: "truncated" | "unexpected_bytes" | "format_changed" | "empty"; offset: number } {
+  let at = id3v2Size(bytes);
+  if (at > bytes.length) return { error: "truncated", offset: 0 };
+  const frames: Mp3Frame[] = [];
+  let info: Mp3Info | null = null;
+  while (at < bytes.length) {
+    if (bytes.length - at === 128 && String.fromCharCode(...bytes.subarray(at, at + 3)) === "TAG") break;
+    const h = readHeader(bytes, at);
+    if (!h) return { error: bytes[at] === 0xff && at + 4 > bytes.length ? "truncated" : "unexpected_bytes", offset: at };
+    if (at + h.length > bytes.length) return { error: "truncated", offset: at };
+    if (info && (info.version !== h.version || info.sampleRate !== h.sampleRate || info.channels !== h.channels)) {
+      return { error: "format_changed", offset: at };
+    }
+    if (info || !isTagFrame(bytes, at, h)) {
+      info ??= { version: h.version, channels: h.channels, sampleRate: h.sampleRate, samplesPerFrame: h.samplesPerFrame };
+      frames.push({ offset: at, length: h.length });
+    }
+    at += h.length;
+  }
+  return info ? { info, frames } : { error: "empty", offset: at };
+}
+
+export function parseMp3Strict(bytes: Uint8Array, expected?: { bytes: number; frames: number }): ParsedMp3 | null {
+  if (expected && bytes.length !== expected.bytes) return null;
+  const result = inspectMp3(bytes);
+  if ("error" in result || (expected && result.frames.length !== expected.frames)) return null;
+  return result;
+}
+
 /** 帧数 → 秒 */
 export function framesToSeconds(info: Pick<Mp3Info, "sampleRate" | "samplesPerFrame">, count: number): number {
   return count * info.samplesPerFrame / info.sampleRate;
@@ -188,7 +218,7 @@ function copyFrame(src: Uint8Array, frame: Mp3Frame, out: Uint8Array, at: number
  * (part2_3_length = 0,解码出来就是静音)。
  */
 export function silentFrame(src: Uint8Array, reference: Mp3Frame): Uint8Array {
-  const header = src.slice(reference.offset, reference.offset + 4);
+  const header = new Uint8Array(src.subarray(reference.offset, reference.offset + 4));
   header[1]! |= 0x01; // 不带 CRC
   header[2]! &= ~0x02; // 不填充
   const h = readHeader(header, 0);
@@ -196,6 +226,22 @@ export function silentFrame(src: Uint8Array, reference: Mp3Frame): Uint8Array {
   const frame = new Uint8Array(h.length);
   frame.set(header, 0);
   return frame;
+}
+
+/** 逐帧调增益，聚合后再交给写入端；不保留前一句的原始字节。 */
+export function* mp3Chunks(bytes: Uint8Array, parsed: ParsedMp3, steps: number): Generator<Uint8Array> {
+  let chunk = new Uint8Array(64 * 1024);
+  let at = 0;
+  for (const frame of parsed.frames) {
+    if (at + frame.length > chunk.length) {
+      yield chunk.subarray(0, at);
+      chunk = new Uint8Array(64 * 1024);
+      at = 0;
+    }
+    copyFrame(bytes, frame, chunk, at, steps);
+    at += frame.length;
+  }
+  if (at) yield chunk.slice(0, at);
 }
 
 /** 拼接的一段:一句的音频(可调音量),或若干帧静音 */

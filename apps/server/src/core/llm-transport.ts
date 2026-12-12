@@ -1,3 +1,5 @@
+import { createSseParser, LlmResponseLimitError, LLM_RESPONSE_LIMIT } from "./llm-stream.ts";
+
 export const LLM_REQUEST_TIMEOUT_MS = 280_000;
 export const LLM_ERROR_BODY_LIMIT_BYTES = 4 * 1024;
 
@@ -8,6 +10,7 @@ export interface LlmTransportRequest {
   body: string;
   headers: Record<string, string>;
   htmlErrorMessage: string;
+  responseByteLimit?: number;
   /** 整个 complete 共用的 deadline signal，由调用方只创建一次。 */
   signal?: AbortSignal;
 }
@@ -66,7 +69,7 @@ export function createLlmDeadlineSignal(
   return controller.signal;
 }
 
-async function abortableDelay(milliseconds: number, signal?: AbortSignal): Promise<void> {
+export async function abortableDelay(milliseconds: number, signal?: AbortSignal): Promise<void> {
   throwIfAborted(signal);
   await new Promise<void>((resolve, reject) => {
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -90,6 +93,14 @@ async function abortableDelay(milliseconds: number, signal?: AbortSignal): Promi
   });
 }
 
+/** Retry-After 支持秒数和 HTTP 日期，单次退避最多 30 秒。 */
+export function retryDelayMs(fallback: number, retryAfter?: string | null): number {
+  const header = retryAfter?.trim() ?? "";
+  const delay = /^\d+$/.test(header) ? Number(header) * 1000 : Date.parse(header) - Date.now();
+  const base = delay >= 0 ? delay : fallback;
+  return Math.min(30_000, base + Math.floor(Math.random() * Math.min(500, base / 5)));
+}
+
 function cancelBody(body: ReadableStream<Uint8Array> | null): void {
   if (!body) return;
   try {
@@ -104,7 +115,34 @@ function declaredLengthExceeds(headers: Headers, limit: number): boolean {
   return Boolean(value && /^\d+$/.test(value) && BigInt(value) > BigInt(limit));
 }
 
-async function readErrorBodyWithinLimit(response: Response, limit: number): Promise<string> {
+/** 同时检查头部和实际读取字节，覆盖分块传输和透明解压。超限时终止上游。 */
+export function limitResponseBody(response: Response, limit: number, signal?: AbortSignal, checkSse = false): Response {
+  if (!response.body) return response;
+  const tooLarge = new LlmResponseLimitError();
+  if (declaredLengthExceeds(response.headers, limit)) {
+    cancelBody(response.body);
+    throw tooLarge;
+  }
+  let bytes = 0;
+  // SDK 自行读流时也执行同样的 SSE 边界检查。
+  const parser = checkSse ? createSseParser(() => {}) : null;
+  const decoder = new TextDecoder();
+  const body = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      bytes += chunk.byteLength;
+      if (bytes > limit) throw tooLarge;
+      parser?.push(decoder.decode(chunk, { stream: true }));
+      controller.enqueue(chunk);
+    },
+    flush() {
+      parser?.push(decoder.decode());
+      parser?.finish();
+    },
+  }), { signal });
+  return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
+}
+
+async function readErrorBodyWithinLimit(response: Response, limit: number, signal?: AbortSignal): Promise<string> {
   if (!response.body) return "";
   if (declaredLengthExceeds(response.headers, limit)) {
     cancelBody(response.body);
@@ -112,12 +150,16 @@ async function readErrorBodyWithinLimit(response: Response, limit: number): Prom
   }
 
   const reader = response.body.getReader();
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  signal?.addEventListener("abort", cancel, { once: true });
   const chunks: Uint8Array[] = [];
   let total = 0;
   let complete = false;
   try {
+    throwIfAborted(signal);
     while (total < limit) {
       const { done, value } = await reader.read();
+      throwIfAborted(signal);
       if (done) {
         complete = true;
         break;
@@ -130,6 +172,7 @@ async function readErrorBodyWithinLimit(response: Response, limit: number): Prom
       if (value.byteLength >= remaining) break;
     }
   } finally {
+    signal?.removeEventListener("abort", cancel);
     if (!complete) {
       try {
         void reader.cancel().catch(() => {});
@@ -166,10 +209,16 @@ function secretHeaderValues(headers: Record<string, string>): string[] {
   return [...values].sort((left, right) => right.length - left.length);
 }
 
-function redactSecrets(text: string, headers: Record<string, string>): string {
+/** 在截断前处理原始密钥及网关回显的其他常见凭据。 */
+export function redactSecrets(text: string, ...secrets: string[]): string {
   let safe = text;
-  for (const secret of secretHeaderValues(headers)) safe = safe.replaceAll(secret, "[REDACTED]");
-  return safe;
+  for (const secret of secrets) {
+    if (secret) safe = safe.replaceAll(secret, "[REDACTED]");
+  }
+  return safe
+    .replace(/\b(?:Bearer|Basic)\s+[^\s"',;]+/gi, "[REDACTED]")
+    .replace(/((?:authorization|(?:x-goog-|x-|xi-)?api[ _-]?key|access[ _-]?token|password|token|secret|key)["']?\s*[:=]\s*["']?)[^\s"',;&}]+/gi, "$1[REDACTED]")
+    .replace(/\b(?:sk-[\w-]{6,}|AIza[\w-]{10,})/g, "[REDACTED]");
 }
 
 /** OpenAI Chat / Responses / Gemini 共用的连接、重试与错误体边界。 */
@@ -200,7 +249,7 @@ export async function startLlmStream(
         isTerminalTransportError(error) ||
         attempt >= retryDelays.length
       ) throw error;
-      await abortableDelay(retryDelays[attempt]!, request.signal);
+      await abortableDelay(retryDelayMs(retryDelays[attempt]!), request.signal);
       continue;
     }
 
@@ -209,30 +258,25 @@ export async function startLlmStream(
         cancelBody(response.body);
         throw new Error(request.htmlErrorMessage);
       }
-      return response;
+      return limitResponseBody(response, Math.min(request.responseByteLimit ?? LLM_RESPONSE_LIMIT, LLM_RESPONSE_LIMIT), request.signal);
     }
 
     if ((response.status === 429 || response.status >= 500) && attempt < retryDelays.length) {
       // 还有重试机会时不等待可能无尽的错误正文；先释放连接再退避。
       cancelBody(response.body);
-      await abortableDelay(retryDelays[attempt]!, request.signal);
+      await abortableDelay(retryDelayMs(retryDelays[attempt]!, response.headers.get("retry-after")), request.signal);
       continue;
     }
 
     let detail: string;
     try {
-      detail = await readErrorBodyWithinLimit(response, errorBodyLimit);
-    } catch (error) {
-      if (
-        request.signal?.aborted ||
-        isAbortLike(error) ||
-        isTerminalTransportError(error) ||
-        attempt >= retryDelays.length
-      ) throw error;
-      await abortableDelay(retryDelays[attempt]!, request.signal);
-      continue;
+      detail = await readErrorBodyWithinLimit(response, errorBodyLimit, request.signal);
+    } catch {
+      throwIfAborted(request.signal);
+      // 收到状态码后已完成重试判定，读取错误诊断失败不能再次发起请求。
+      detail = "[上游错误正文读取失败]";
     }
-    detail = redactSecrets(detail, request.headers).slice(0, 300);
+    detail = redactSecrets(detail, ...secretHeaderValues(request.headers)).slice(0, 300);
 
     throw new Error(`LLM HTTP ${response.status}: ${detail}`);
   }

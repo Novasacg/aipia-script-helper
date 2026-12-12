@@ -25,7 +25,7 @@ export function createRequestScope() {
 
     advance() {
       epoch += 1;
-      for (const token of [...controllersByEpoch.keys()]) {
+      for (const token of Array.from(controllersByEpoch.keys())) {
         if (token !== epoch) cancelEpoch(token);
       }
       return epoch;
@@ -58,6 +58,17 @@ export function createRequestScope() {
         active.delete(controller);
         if (active.size === 0) controllersByEpoch.delete(token);
       };
+    },
+
+    async run(token, request) {
+      const controller = new AbortController();
+      const unregister = this.register(token, controller);
+      try {
+        controller.signal.throwIfAborted();
+        return await request(controller.signal);
+      } finally {
+        unregister();
+      }
     },
 
     cancel(token = epoch) {

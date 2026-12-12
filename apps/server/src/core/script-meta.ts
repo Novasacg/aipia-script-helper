@@ -31,6 +31,10 @@ export type ScriptSummaryBase = Omit<ScriptSummary, "hasAnnotations" | "tags" | 
 const parsedMetaMemo = new WeakMap<KVStore, Map<string, { raw: string; meta: ScriptMetaRecord }>>();
 const META_MEMO_MAX = 4_000;
 
+export function evictScriptMeta(store: KVStore, id: string): void {
+  parsedMetaMemo.get(store)?.delete(id);
+}
+
 export function scriptMetaToBase(meta: ScriptMetaRecord): ScriptSummaryBase {
   return {
     id: meta.id,
@@ -62,6 +66,7 @@ export async function buildScriptMeta(doc: ScriptDoc): Promise<ScriptMetaRecord>
 }
 
 export async function saveScriptMeta(store: KVStore, doc: ScriptDoc): Promise<ScriptMetaRecord> {
+  evictScriptMeta(store, doc.id);
   const meta = await buildScriptMeta(doc);
   await putJson(store, scriptMetaKey(doc.id), meta);
   return meta;

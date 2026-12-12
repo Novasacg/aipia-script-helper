@@ -41,11 +41,23 @@ function approxBytes(value: string | null): number {
   return value === null ? 64 : value.length * 2 + 64;
 }
 
+/** KVStore 以 UTF-16 字典序排列。上界跳过整个前缀区间，包括含 U+FFFF 的键。 */
+function lowerBound(keys: string[], prefix: string, upper = false): number {
+  let lo = 0;
+  let hi = keys.length;
+  while (lo < hi) {
+    const mid = lo + Math.floor((hi - lo) / 2);
+    if (keys[mid] < prefix || (upper && keys[mid].startsWith(prefix))) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
 /**
  * 平台无关的写穿(write-through) 分层 LRU 缓存包装器:
  * - 小对象(书架/标签/封面/摘要/会话)与大对象(剧本正文/标注)分桶淘汰,大正文不会挤掉书架热元数据。
  * - 并发读同一 key / 命名空间列表时合并为一次底层 IO(single-flight),写删立即失效。
- * - 通过逐 key/命名空间的版本号防止慢速并发读把旧数据写回缓存。
+ * - 只允许仍在登记的读写回填。每个 Promise / 写标记唯一，旧操作不会因计数表回收而重新生效。
  */
 export class CachedStore implements KVStore {
   private readonly inner: KVStore;
@@ -62,10 +74,9 @@ export class CachedStore implements KVStore {
   private readonly smallValues = new Map<string, ValueEntry>();
   private readonly largeValues = new Map<string, ValueEntry>();
   private readonly lists = new Map<string, ListEntry>();
-  private readonly keySeq = new Map<string, number>();
-  private readonly listSeq = new Map<string, number>();
-  private readonly inflightGets = new Map<string, { seq: number; promise: Promise<string | null> }>();
-  private readonly inflightLists = new Map<string, { seq: number; promise: Promise<string[]> }>();
+  private readonly writes = new Map<string, symbol>();
+  private readonly inflightGets = new Map<string, Promise<string | null>>();
+  private readonly inflightLists = new Map<string, Promise<string[]>>();
   private smallBytes = 0;
   private largeBytes = 0;
 
@@ -87,17 +98,11 @@ export class CachedStore implements KVStore {
     return ttl && ttl > 0 ? Date.now() + ttl : Infinity;
   }
 
-  private bumpKeySeq(key: string): number {
-    const next = (this.keySeq.get(key) ?? 0) + 1;
-    this.keySeq.set(key, next);
-    this.inflightGets.delete(key);
-    if (this.keySeq.size > this.maxEntries * 4) this.keySeq.clear();
-    return next;
-  }
-
-  private bumpListSeq(ns: string): void {
+  private invalidateList(ns: string, putKey?: string): void {
     if (!ns) return;
-    this.listSeq.set(ns, (this.listSeq.get(ns) ?? 0) + 1);
+    const cached = this.lists.get(ns);
+    if (putKey && cached && cached.expiresAt > Date.now() &&
+        cached.keys[lowerBound(cached.keys, putKey)] === putKey) return;
     this.lists.delete(ns);
     this.inflightLists.delete(ns);
   }
@@ -157,65 +162,67 @@ export class CachedStore implements KVStore {
     return { hit: false };
   }
 
+  withScriptLock<T>(id: string, operation: () => Promise<T>): Promise<T> {
+    if (!this.inner.withScriptLock) return operation();
+    return this.inner.withScriptLock(id, () => {
+      // 等锁期间 CLI 或另一个服务可能已经落盘。取消旧回填资格，锁内读改写必须回源。
+      for (const ns of ["script", "article", "tags", "clutter"]) {
+        const key = ns + ":" + id;
+        this.inflightGets.delete(key);
+        this.removeCachedValue(key);
+      }
+      return operation();
+    });
+  }
+
   async get(key: string): Promise<string | null> {
     const cached = this.readCachedValue(key);
     if (cached.hit) return cached.value;
-    const seq = this.keySeq.get(key) ?? 0;
     const inflight = this.inflightGets.get(key);
-    if (inflight && inflight.seq === seq) return inflight.promise;
+    if (inflight) return inflight;
     const promise = this.inner.get(key).then((value) => {
-      if ((this.keySeq.get(key) ?? 0) === seq) {
+      if (this.inflightGets.get(key) === promise) {
         this.setCachedValue(key, value);
       }
       return value;
     }).finally(() => {
-      if (this.inflightGets.get(key)?.promise === promise) {
+      if (this.inflightGets.get(key) === promise) {
         this.inflightGets.delete(key);
       }
     });
-    this.inflightGets.set(key, { seq, promise });
+    this.inflightGets.set(key, promise);
     return promise;
   }
 
-  async put(key: string, value: string): Promise<void> {
-    const ns = namespaceOf(key);
-    const seq = this.bumpKeySeq(key);
-    this.removeCachedValue(key);
-    this.bumpListSeq(ns);
-    let ok = false;
-    try {
-      await this.inner.put(key, value);
-      ok = true;
-    } finally {
-      this.bumpListSeq(ns);
-      const current = this.keySeq.get(key) ?? 0;
-      this.bumpKeySeq(key);
-      if (ok && current === seq) {
-        this.setCachedValue(key, value);
-      } else {
-        this.removeCachedValue(key);
-      }
-    }
+  put(key: string, value: string): Promise<void> {
+    return this.write(key, value);
   }
 
-  async delete(key: string): Promise<void> {
+  delete(key: string): Promise<void> {
+    return this.write(key, null);
+  }
+
+  private async write(key: string, value: string | null): Promise<void> {
     const ns = namespaceOf(key);
-    const seq = this.bumpKeySeq(key);
-    this.removeCachedValue(key);
-    this.bumpListSeq(ns);
+    const marker = Symbol();
+    this.writes.set(key, marker);
+    const invalidate = () => {
+      this.inflightGets.delete(key);
+      this.removeCachedValue(key);
+      this.invalidateList(ns, value === null ? undefined : key);
+    };
+    invalidate();
     let ok = false;
     try {
-      await this.inner.delete(key);
+      if (value === null) await this.inner.delete(key);
+      else await this.inner.put(key, value);
       ok = true;
     } finally {
-      this.bumpListSeq(ns);
-      const current = this.keySeq.get(key) ?? 0;
-      this.bumpKeySeq(key);
-      if (ok && current === seq) {
-        this.setCachedValue(key, null);
-      } else {
-        this.removeCachedValue(key);
-      }
+      invalidate();
+      // 同键写交叠且完成顺序不确定时，下次读回源确认。
+      const current = this.writes.get(key);
+      this.writes.delete(key);
+      if (ok && current === marker) this.setCachedValue(key, value);
     }
   }
 
@@ -225,7 +232,7 @@ export class CachedStore implements KVStore {
     const sliceKeys = (all: string[]) =>
       prefix.length === ns.length + 1
         ? all.slice()
-        : all.filter((k) => k.startsWith(prefix));
+        : all.slice(lowerBound(all, prefix), lowerBound(all, prefix, true));
     const hit = this.lists.get(ns);
     if (hit) {
       if (hit.expiresAt === Infinity || Date.now() < hit.expiresAt) {
@@ -233,22 +240,21 @@ export class CachedStore implements KVStore {
       }
       this.lists.delete(ns);
     }
-    const seq = this.listSeq.get(ns) ?? 0;
     const inflight = this.inflightLists.get(ns);
-    if (inflight && inflight.seq === seq) {
-      return sliceKeys(await inflight.promise);
+    if (inflight) {
+      return sliceKeys(await inflight);
     }
     const promise = this.inner.list(`${ns}:`).then((all) => {
-      if ((this.listSeq.get(ns) ?? 0) === seq) {
+      if (this.inflightLists.get(ns) === promise) {
         this.lists.set(ns, { keys: all, expiresAt: this.expiryFor(ns) });
       }
       return all;
     }).finally(() => {
-      if (this.inflightLists.get(ns)?.promise === promise) {
+      if (this.inflightLists.get(ns) === promise) {
         this.inflightLists.delete(ns);
       }
     });
-    this.inflightLists.set(ns, { seq, promise });
+    this.inflightLists.set(ns, promise);
     return sliceKeys(await promise);
   }
 }

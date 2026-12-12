@@ -27,8 +27,9 @@ export const isVoiceGender = (value: unknown): value is VoiceGender => value ===
 
 /** 去控制字符、合并空白、按字符(不是 UTF-16 码元)截断 */
 export function clipVoiceText(value: unknown, max: number): string {
+  // oxlint-disable-next-line no-control-regex -- 声音名称只清理 C0 控制字符和 DEL，保留其余 Unicode 字符。
   const text = typeof value === "string" ? value.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim() : "";
-  return [...text].slice(0, max).join("");
+  return Array.from(text).slice(0, max).join("");
 }
 
 export function httpsUrlOrNull(value: unknown): string | null {
@@ -68,11 +69,12 @@ interface VoiceChoiceConfig {
 }
 
 /** 玩家没选、或选的声音已被移出音色库时用的声音:后台/.env 的默认声音,没有就用库里第一个 */
-export const fallbackVoiceId = (config: VoiceChoiceConfig): string => config.ttsVoiceId || config.ttsVoiceLibrary[0]?.voiceId || "";
+export const fallbackVoiceId = (config: VoiceChoiceConfig): string =>
+  VOICE_ID_RE.test(config.ttsVoiceId) ? config.ttsVoiceId : config.ttsVoiceLibrary.find(v => VOICE_ID_RE.test(v.voiceId))?.voiceId ?? "";
 
 /** 声音能不能用:默认声音或音色库里的;别的一律不认,免得接口被拿去用任意声音合成 */
 export const isAllowedVoice = (config: VoiceChoiceConfig, voiceId: string): boolean =>
-  Boolean(voiceId) && (voiceId === fallbackVoiceId(config) || config.ttsVoiceLibrary.some((v) => v.voiceId === voiceId));
+  VOICE_ID_RE.test(voiceId) && (voiceId === fallbackVoiceId(config) || config.ttsVoiceLibrary.some((v) => v.voiceId === voiceId));
 
 /** 这句用哪个声音:玩家选的能用就用,否则回落默认声音 */
 export function resolveLineVoice(config: VoiceChoiceConfig, requested: unknown): string {

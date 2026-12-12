@@ -1,11 +1,13 @@
-import { closeModal, openModal, wireModalDialog } from "./dialog.js?v=5";
+import { closeModal, openModal, wireModalDialog } from "./dialog.js?v=6";
 
 export const formatLimitValue = (n) => (n === 0 ? "不限" : n ?? "");
 export function parseLimitText(raw) {
   const text = String(raw ?? "").trim();
   if (!text) return null;
   if (/^(?:不限|无限|无限制|∞)$/.test(text)) return 0;
-  return /^\d+$/.test(text) ? Number(text) : NaN;
+  if (!/^\d{1,16}$/.test(text)) return NaN;
+  const n = Number(text);
+  return Number.isSafeInteger(n) && n >= 0 ? n : NaN;
 }
 export function validateLimitInput(input) {
   const ok = !Number.isNaN(parseLimitText(input.value));
@@ -41,10 +43,40 @@ export const coalesceFrame = (fn, sizeOf, signal) => {
   };
 };
 
+/** 按表单实际值比较，保留显式清空的 null。音色库按内容和顺序比较。 */
+export function changedFields(draft) {
+  if (!draft.baseline) return {};
+  return Object.fromEntries(Object.entries(draft.read()).filter(([key, value]) => {
+    const original = draft.baseline[key];
+    return Array.isArray(value) ? JSON.stringify(value) !== JSON.stringify(original) : value !== original;
+  }));
+}
+
 export function createAdminUi(root, signal) {
   const $ = (id) => root.querySelector(`#${CSS.escape(id)}`);
   let statusTimer;
-  signal.addEventListener("abort", () => clearTimeout(statusTimer), { once: true });
+  let passwordText = "";
+  function clearStatus() {
+    clearTimeout(statusTimer);
+    const el = $("admin-status");
+    const copy = el.querySelector(".status-action");
+    if (copy) copy.onclick = null;
+    passwordText = "";
+    const text = el.querySelector(".status-text")?.firstChild;
+    if (text) text.textContent = "";
+    el.replaceChildren();
+    el.hidden = true;
+  }
+  signal.addEventListener("abort", clearStatus, { once: true });
+
+  const handle = (action) => async (...args) => {
+    if (signal.aborted) return;
+    try {
+      await action(...args);
+    } catch (error) {
+      if (!signal.aborted) showStatus(`操作失败，${error.message}`, true);
+    }
+  };
   const dialogSessions = new WeakMap();
 
   function setDialogBusy(dialog, busy) {
@@ -85,13 +117,13 @@ export function createAdminUi(root, signal) {
       return;
     }
     const el = $("admin-status");
-    clearTimeout(statusTimer);
+    clearStatus();
     const keepOpen = sticky || Boolean(copyText);
     if (!keepOpen) {
       el.classList.remove("is-sticky");
       el.textContent = message;
       el.hidden = false;
-      statusTimer = setTimeout(() => (el.hidden = true), 5000);
+      statusTimer = setTimeout(clearStatus, 5000);
       return;
     }
     el.classList.add("is-sticky");
@@ -101,6 +133,7 @@ export function createAdminUi(root, signal) {
     span.textContent = message;
     el.append(span);
     if (copyText) {
+      passwordText = copyText;
       const copyBtn = document.createElement("button");
       copyBtn.type = "button";
       copyBtn.className = "status-action";
@@ -108,11 +141,13 @@ export function createAdminUi(root, signal) {
       copyBtn.onclick = async () => {
         let ok = false;
         try {
-          await navigator.clipboard.writeText(copyText);
+          if (!copyBtn.isConnected || !passwordText) return;
+          await navigator.clipboard.writeText(passwordText);
           ok = true;
         } catch {
+          if (!copyBtn.isConnected) return;
           const ta = document.createElement("textarea");
-          ta.value = copyText;
+          ta.value = passwordText;
           ta.readOnly = true;
           ta.style.position = "fixed";
           ta.style.opacity = "0";
@@ -124,23 +159,28 @@ export function createAdminUi(root, signal) {
         copyBtn.textContent = ok ? "已复制 ✓" : "请手动复制";
       };
       el.append(copyBtn);
+      statusTimer = setTimeout(clearStatus, 60_000);
     }
     const closeBtn = document.createElement("button");
     closeBtn.type = "button";
     closeBtn.className = "status-close";
     closeBtn.setAttribute("aria-label", "关闭提示");
     closeBtn.textContent = "×";
-    closeBtn.onclick = () => { el.hidden = true; };
+    closeBtn.onclick = clearStatus;
     el.append(closeBtn);
     el.hidden = false;
   }
 
   root.querySelectorAll(".admin-dialog").forEach((dialog) => {
     signal.addEventListener("abort", () => closeAdminDialog(dialog), { once: true });
-    wireModalDialog(dialog, { onCancel: () => closeAdminDialog(dialog) });
+    const dismiss = () => {
+      if (dialog.id === "script-delete-dialog" && dialog.getAttribute("aria-busy") === "true") return;
+      closeAdminDialog(dialog);
+    };
+    wireModalDialog(dialog, { onCancel: dismiss });
     for (const button of dialog.querySelectorAll("[data-close-dialog]")) {
-      button.onclick = () => closeAdminDialog(dialog);
+      button.onclick = dismiss;
     }
   });
-  return { $, root, showStatus, openAdminDialog, closeAdminDialog, currentDialogSession, ownsDialog, setDialogBusy };
+  return { $, root, handle, clearStatus, showStatus, openAdminDialog, closeAdminDialog, currentDialogSession, ownsDialog, setDialogBusy };
 }

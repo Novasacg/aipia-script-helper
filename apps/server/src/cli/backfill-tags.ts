@@ -14,55 +14,43 @@
  * 先做零成本预检:逐本比对输入指纹,全部是最新时直接退出，不创建模型客户端、不联网。
  * 每本最多调用模型 2 次(generateTags 内部),失败不重试，也不会循环。
  */
-import { activeLlmKey, loadConfig, type AppConfig } from "../config.ts";
-import { configForTask } from "../core/settings.ts";
-import { generateTags, knownUpstreamTags, loadTags, saveAiTags, tagInputFingerprint, TAG_PROMPT_VERSION, type TagDoc } from "../core/tags.ts";
+import { loadConfig, type AppConfig } from "../config.ts";
 import { FsStore } from "../storage/fs-store.ts";
-import { getJson, type KVStore } from "../storage/types.ts";
-import type { ArticleRecord, ScriptDoc } from "../types.ts";
+import type { KVStore } from "../storage/types.ts";
+import { parseBackfillOptions, runBackfillJobs, type BackfillOptions } from "./backfill-common.ts";
+import {
+  buildTagContext, generateTags, loadTags, loadUpstreamTags, saveAiTags, tagInputFingerprint,
+  TAG_PROMPT_VERSION, TAG_SYSTEM_PROMPT, type TagDoc,
+} from "../core/tags.ts";
 
-interface Options {
-  generate: boolean;
-  force: boolean;
-  ids: string[];
-  limit: number;
-  maxGenerate: number;
-  concurrency: number;
-  maxTokens: number;
-  maxFailures: number;
-}
+export const parseBackfillArgs = parseBackfillOptions;
 
-function positive(v: string, name: string): number {
-  const n = Number(v);
-  if (!Number.isInteger(n) || n < 1) throw new Error(`${name} 需要正整数`);
-  return n;
-}
-
-export function parseBackfillArgs(args: string[]): Options {
-  const o: Options = {
-    generate: false, force: false, ids: [], limit: Infinity, maxGenerate: Infinity,
-    concurrency: 4, maxTokens: 1_000_000, maxFailures: 5,
-  };
-  for (const a of args) {
-    const [k, v = ""] = a.split("=", 2);
-    if (k === "--generate") o.generate = true;
-    else if (k === "--force") o.force = true;
-    else if (k === "--ids") o.ids = v.split(",").map((s) => s.trim()).filter(Boolean);
-    else if (k === "--limit") o.limit = positive(v, k);
-    else if (k === "--max-generate") o.maxGenerate = positive(v, k);
-    else if (k === "--concurrency") o.concurrency = Math.min(8, positive(v, k));
-    else if (k === "--max-tokens") o.maxTokens = positive(v, k);
-    else if (k === "--max-failures") o.maxFailures = positive(v, k);
-    else throw new Error(`未知参数:${a}`);
-  }
-  return o;
-}
-
-interface Pending {
-  id: string;
-  doc: ScriptDoc;
-  prev: TagDoc | null;
-  upstreamTags: string[] | null;
+export function runBackfill(
+  store: KVStore, base: AppConfig, opts: BackfillOptions, generate: typeof generateTags = generateTags,
+) {
+  const counters = { manual: 0, upToDate: 0, tagged: 0, eraNull: 0, missing: 0 };
+  return runBackfillJobs<TagDoc>(store, base, opts, "tag", counters, generate !== generateTags, async doc => {
+    const prev = await loadTags(store, doc.id);
+    if (prev?.source === "manual") { counters.manual++; return null; }
+    const upstream = await loadUpstreamTags(store, doc.id, prev);
+    if (!opts.force && prev?.tagPromptVersion === TAG_PROMPT_VERSION &&
+        prev.inputFingerprint === await tagInputFingerprint(doc, upstream)) {
+      counters.upToDate++;
+      if (prev.era === null) counters.eraNull++;
+      return null;
+    }
+    return {
+      get input() { return TAG_SYSTEM_PROMPT + buildTagContext(doc, upstream); },
+      generate: (config, client) => generate(doc, config, upstream, client),
+      async save(tags) {
+        const saved = await saveAiTags(store, doc.id, tags);
+        if (saved === "saved") {
+          counters.tagged++;
+          if (tags.era === null) counters.eraNull++;
+        } else counters[saved]++;
+      },
+    };
+  });
 }
 
 async function main() {
@@ -70,106 +58,6 @@ async function main() {
   const base = loadConfig(process.env);
   const result = await runBackfill(new FsStore(base.dataDir), base, opts);
   if (result.aborted) process.exitCode = 2;
-}
-
-/** 可测试的主体:generate 可注入(测试里替换成假模型)。返回统计。 */
-export async function runBackfill(
-  store: KVStore,
-  base: AppConfig,
-  opts: Options,
-  generate: typeof generateTags = generateTags,
-): Promise<{ stats: Record<string, number | boolean>; aborted: boolean; modelCalls: number }> {
-  const startedAt = Date.now();
-  let modelCalls = 0;
-
-  let ids = opts.ids.length ? opts.ids : (await store.list("script:")).map((k) => k.slice("script:".length));
-  ids.sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
-  if (Number.isFinite(opts.limit)) ids = ids.slice(0, opts.limit);
-
-  const stats = {
-    total: ids.length, manual: 0, upToDate: 0, pending: 0, tagged: 0, failed: 0, eraNull: 0, missing: 0,
-    skippedCap: 0, skippedBudget: 0, aborted: false,
-  };
-  const tokens = { input: 0, output: 0, cacheRead: 0 };
-  const failures: string[] = [];
-
-  // ── 阶段 1:零成本预检(只读本地文件、算指纹)──
-  const pending: Pending[] = [];
-  for (const id of ids) {
-    const doc = await getJson<ScriptDoc>(store, `script:${id}`);
-    if (!doc) continue;
-    const prev = await loadTags(store, id);
-    if (prev?.source === "manual") { stats.manual++; continue; }
-    const article = await getJson<ArticleRecord>(store, `article:${id}`);
-    // 已打过标签的本:当时用的上游 tag 已存进标签(空数组不存);新本优先用入库时保存的上游 tag
-    const known = knownUpstreamTags(prev, article?.upstreamTags);
-    const fp = await tagInputFingerprint(doc, known ?? []);
-    if (!opts.force && prev && prev.tagPromptVersion === TAG_PROMPT_VERSION && prev.inputFingerprint === fp) {
-      stats.upToDate++;
-      if (prev.era === null) stats.eraNull++;
-      continue;
-    }
-    pending.push({ id, doc, prev, upstreamTags: known });
-  }
-  stats.pending = pending.length;
-
-  const report = (extra: Record<string, unknown> = {}) => console.log(JSON.stringify({
-    mode: opts.generate ? "generate" : "dry-run", stats, tokens,
-    elapsedSec: Math.round((Date.now() - startedAt) / 1000), failures: failures.slice(0, 30),
-    pendingIds: opts.generate ? undefined : pending.slice(0, 50).map((p) => p.id), ...extra,
-  }));
-
-  if (!pending.length) {
-    console.log(`[tags] 全部 ${stats.total} 本标签都是最新(人工 ${stats.manual}),无需调用模型`);
-    report();
-    return { stats, aborted: false, modelCalls };
-  }
-  if (!opts.generate) {
-    report();
-    return { stats, aborted: false, modelCalls };
-  }
-
-  // ── 阶段 2:有待处理才创建模型配置 ──
-  const config = await configForTask(store, base, "tag");
-  if (!activeLlmKey(config)) throw new Error("分类标签任务没有可用的模型密钥");
-  const queue = pending.slice(0, Number.isFinite(opts.maxGenerate) ? opts.maxGenerate : pending.length);
-  stats.skippedCap = pending.length - queue.length;
-  console.log(`[tags] 待处理 ${pending.length} 本,本次生成 ${queue.length} 本(模型 ${config.model})`);
-
-  let cursor = 0;
-  let consecutiveFailures = 0;
-  async function worker() {
-    while (cursor < queue.length && !stats.aborted) {
-      const item = queue[cursor++];
-      if (tokens.input + tokens.output >= opts.maxTokens) { stats.skippedBudget++; continue; }
-      try {
-        modelCalls++;
-        const tags = await generate(item.doc, config, item.upstreamTags ?? []);
-        tokens.input += tags.usage?.inputTokens ?? 0;
-        tokens.output += tags.usage?.outputTokens ?? 0;
-        tokens.cacheRead += tags.usage?.cacheReadTokens ?? 0;
-        consecutiveFailures = 0;
-        const saved = await saveAiTags(store, item.id, tags);
-        if (saved === "saved") {
-          stats.tagged++;
-          if (tags.era === null) stats.eraNull++;
-          console.log(`[tags] ${item.id} ${item.prev ? "更新" : "新增"} era=${tags.era ?? "null"} genres=${tags.genres.join(",") || "-"}`);
-        } else if (saved === "manual") stats.manual++;
-        else stats.missing++; // 生成期间剧本被彻底删除
-      } catch (error) {
-        stats.failed++;
-        failures.push(`${item.id}: ${error instanceof Error ? error.message : String(error)}`);
-        if (++consecutiveFailures >= opts.maxFailures) {
-          stats.aborted = true;
-          console.error(`[tags] 连续失败 ${consecutiveFailures} 本，中止本次运行`);
-        }
-      }
-    }
-  }
-  await Promise.all(Array.from({ length: Math.min(opts.concurrency, queue.length) }, worker));
-  console.log(`[tags] 完成：生成 ${stats.tagged},失败 ${stats.failed},超出上限留待下次 ${stats.skippedCap + stats.skippedBudget},已是最新 ${stats.upToDate},tokens ${tokens.input}+${tokens.output}`);
-  report();
-  return { stats, aborted: stats.aborted, modelCalls };
 }
 
 if (import.meta.main) {

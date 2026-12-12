@@ -1,10 +1,9 @@
 import { activeLlmKey, type AppConfig } from "../config.ts";
 import type { KVStore } from "../storage/types.ts";
-import { getJson } from "../storage/types.ts";
-import type { ArticleRecord, ScriptDoc } from "../types.ts";
+import { readCachedScriptDoc } from "./script-lifecycle.ts";
 import { clutterIsCurrent, generateClutter, saveClutter } from "./clutter.ts";
 import { configForTask } from "./settings.ts";
-import { generateTags, knownUpstreamTags, loadTags, saveAiTags, tagInputFingerprint, TAG_PROMPT_VERSION } from "./tags.ts";
+import { generateTags, loadUpstreamTags, loadTags, saveAiTags, tagInputFingerprint, TAG_PROMPT_VERSION } from "./tags.ts";
 
 export type AutoTagOutcome = "tagged" | "up-to-date" | "manual" | "missing" | "no-key" | "failed";
 
@@ -40,10 +39,15 @@ export class AutoTagger {
     if (this.#queued.has(id)) return false;
     this.#queued.add(id);
     this.#queue.push(id);
+    this.#start();
+    return true;
+  }
+
+  #start(): void {
     this.#running ??= this.#drain().finally(() => {
       this.#running = null;
+      if (this.#queue.length) this.#start();
     });
-    return true;
   }
 
   /** 测试用:等队列清空 */
@@ -52,8 +56,8 @@ export class AutoTagger {
   }
 
   async #drain(): Promise<void> {
-    while (this.#queue.length) {
-      const id = this.#queue.shift()!;
+    for (let cursor = 0; cursor < this.#queue.length; cursor++) {
+      const id = this.#queue[cursor];
       this.#queued.delete(id);
       let outcome: AutoTagOutcome;
       try {
@@ -75,23 +79,22 @@ export class AutoTagger {
       this.clutterOutcomes.push({ id, outcome: clutter });
       if (this.clutterOutcomes.length > 200) this.clutterOutcomes.splice(0, this.clutterOutcomes.length - 200);
     }
+    this.#queue.length = 0;
   }
 
   async tagOne(id: string): Promise<AutoTagOutcome> {
     const { store } = this.#opts;
-    const doc = await getJson<ScriptDoc>(store, `script:${id}`);
+    const doc = await readCachedScriptDoc(store, id);
     if (!doc) return "missing";
     const prev = await loadTags(store, id);
     if (prev?.source === "manual") return "manual";
-    const article = await getJson<ArticleRecord>(store, `article:${id}`);
-    // 上游 tag 只用入库时浏览器一并取回、存在 article 里的;服务器不再去爱Pia戏补抓
-    const upstreamTags = knownUpstreamTags(prev, article?.upstreamTags);
-    const fp = await tagInputFingerprint(doc, upstreamTags ?? []);
+    const upstreamTags = await loadUpstreamTags(store, id, prev);
+    const fp = await tagInputFingerprint(doc, upstreamTags);
     if (prev && prev.tagPromptVersion === TAG_PROMPT_VERSION && prev.inputFingerprint === fp) return "up-to-date";
 
     const config = await configForTask(store, this.#opts.config, "tag");
     if (!activeLlmKey(config)) return "no-key";
-    const tags = await (this.#opts.generate ?? generateTags)(doc, config, upstreamTags ?? []);
+    const tags = await (this.#opts.generate ?? generateTags)(doc, config, upstreamTags);
     const saved = await saveAiTags(store, id, tags);
     if (saved !== "saved") return saved;
     this.#log(`[auto-tag] ${id} era=${tags.era ?? "null"} genres=${tags.genres.join(",") || "-"} tokens=${tags.usage?.inputTokens ?? 0}+${tags.usage?.outputTokens ?? 0}`);
@@ -100,7 +103,7 @@ export class AutoTagger {
 
   async clutterOne(id: string): Promise<AutoTagOutcome> {
     const { store } = this.#opts;
-    const doc = await getJson<ScriptDoc>(store, `script:${id}`);
+    const doc = await readCachedScriptDoc(store, id);
     if (!doc) return "missing";
     if (await clutterIsCurrent(store, doc)) return "up-to-date";
     const config = await configForTask(store, this.#opts.config, "clutter");

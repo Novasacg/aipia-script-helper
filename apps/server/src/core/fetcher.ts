@@ -1,3 +1,4 @@
+export const SCRIPT_ID_RE = /^[\w-]{1,64}$/;
 const ARTICLE_HOSTS = new Set(["www.aipiaxi.com", "aipiaxi.com", "m.aipiaxi.com"]);
 /**
  * 浏览器交来的详情请求体上限。服务器不再自己连爱Pia戏(新服务器 IP 被它的阿里云高防拦了,且不必在服务器上保管
@@ -44,6 +45,11 @@ function extractIdFromUrlString(raw: string): string | null {
 
 /** 从纯数字 ID、aipiaxi 链接(含无协议头)或分享文案中提取剧本 ID */
 export function extractArticleId(input: string): string | null {
+  const id = extractUnboundedArticleId(input);
+  return id && SCRIPT_ID_RE.test(id) ? id : null;
+}
+
+function extractUnboundedArticleId(input: string): string | null {
   const s = normalizeDigits(input).trim();
   if (!s) return null;
   if (/^\d+$/.test(s)) return s;
@@ -104,8 +110,9 @@ export function articleDetailFromBrowser(
 
 /** 本号先校验。已有剧本只取封面时，保留已有正文，也省去构造整本 HTML。 */
 export function prepareBrowserArticle(id: string, value: unknown) {
+  if (!SCRIPT_ID_RE.test(id)) throw new PublicFetchError("本号无效");
   const upstreamId = value && typeof value === "object" ? (value as Record<string, unknown>).id : undefined;
-  if (upstreamId !== undefined && String(upstreamId) !== id) {
+  if (upstreamId !== undefined && ((typeof upstreamId !== "number" && typeof upstreamId !== "string") || String(upstreamId) !== id)) {
     throw new PublicFetchError("浏览器取回的不是这个本号的剧本");
   }
   return () => {

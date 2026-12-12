@@ -28,8 +28,8 @@ for (const format of ["chat", "responses"] as const) {
       assert.ok(typeof init.body === "string");
       sent.push(JSON.parse(init.body).service_tier);
       const payload = format === "chat"
-        ? { service_tier: report, choices: [{delta: { content: '{}' }, finish_reason: "stop"}] }
-        : { type: "response.completed", response: { status: "completed", service_tier: report, output: [] } };
+        ? { service_tier: report, choices: [{delta: { content: '{"ok":true}' }, finish_reason: "stop"}] }
+        : { type: "response.completed", response: { status: "completed", service_tier: report, output_text: '{"ok":true}' } };
       return new Response(`data: ${JSON.stringify(payload)}\n\n`, {headers: {"content-type":"text/event-stream"}});
     });
     const probe = async (preset: string) => {

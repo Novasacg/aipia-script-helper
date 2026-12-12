@@ -1,3 +1,4 @@
+import { addUsage } from "./llm-usage.ts";
 import { z } from "zod";
 import type { AppConfig, OpenAIReasoningEffort } from "../config.ts";
 import type { AnnotationDoc, AnnotationItem, ScriptDoc, StoredIntensityCurve } from "../types.ts";
@@ -6,6 +7,7 @@ import { createLlmClient } from "./llm.ts";
 import {
   DEFAULT_FIRST_CHUNK_REPLY,
   formatCacheHitRate,
+  supportsFirstChunkReplay,
   llmReasoningFingerprint,
   promptCacheKey,
   reasoningOutputBudget,
@@ -21,6 +23,7 @@ import {
   buildHintNote,
   buildScriptContext,
   JSON_FORMAT_NOTE,
+  normalizedHint,
   PHRASING_MAX_CHARS,
   PROMPT_VERSION,
   SYSTEM_PROMPT,
@@ -178,13 +181,16 @@ class AsyncQueue<T> {
   }
 }
 
-/**
- * 单次 LLM 请求:流式接收,每解析出一条完整标注立刻回调 onItem。
- * 返回本次实际收到的行号集合;截断的尾部由调用方按缺行补请求。
- */
+type IndexedScript = {
+  byIndex: Map<number, ScriptDoc["paragraphs"][number]>;
+  phrasingTokens: Map<number, number>;
+};
+
+/** 预览可以随时发送。只有 complete 正常返回的本轮结果能交给续标进度。 */
 async function requestChunk(
   client: LlmClient,
   doc: ScriptDoc,
+  indexed: IndexedScript,
   provider: AppConfig["provider"],
   model: string,
   context: string,
@@ -203,13 +209,14 @@ async function requestChunk(
   contextCacheName?: string,
   firstChunkInstruction?: string,
   onWarmAnchor?: (instruction: string) => void,
-): Promise<{ received: Set<number>; instruction: string; truncated: boolean }> {
+): Promise<Map<number, AnnotationItem>> {
   const wanted = new Set(indices);
-  const received = new Set<number>();
+  const received = new Map<number, AnnotationItem>();
+  const phrasingTokens = Math.ceil(indices.reduce((sum, i) => sum + (indexed.phrasingTokens.get(i) ?? 0), 0));
   const instruction = buildChunkInstruction(doc, indices, curve && ((index) => {
     const point = curve.get(index);
     return point ? curveTag(point) : "";
-  }))
+  }), indexed.byIndex)
     + (curve ? CURVE_INSTRUCTION_NOTE : "") + buildHintNote(hint) + (repair ? ANNOTATION_REPAIR_NOTE : "");
   let anchored = Boolean(firstChunkInstruction);
   const markAnchored = () => {
@@ -224,7 +231,9 @@ async function requestChunk(
     if (!wanted.has(a.index) || received.has(a.index)) return;
     const item = normalizeAnnotationItem(a);
     if (!item) return;
-    received.add(a.index);
+    const point = curve?.get(a.index);
+    if (point) item.intensity = point.intensity;
+    received.set(a.index, item);
     // 流式阶段已收到有效条目，说明上游预填充已完成并写下前缀缓存；即便随后断流也可安全复用锚点。
     markAnchored();
     onItem(a.index, item);
@@ -245,40 +254,27 @@ async function requestChunk(
       firstChunkReply: repair ? REPAIR_FIRST_CHUNK_REPLY : DEFAULT_FIRST_CHUNK_REPLY,
       // 可见输出约 360 token/行(三项 + voice),phrasing 再把台词抄一遍(按字数加),封顶 10k;
       // 再按思考强度追加 reasoning 余量,防止高强度时被截断。
-      maxOutputTokens: reasoningOutputBudget(Math.min(10_000, Math.max(1_600, indices.length * 360 + phrasingTokens(doc, indices))), effort),
+      maxOutputTokens: reasoningOutputBudget(Math.min(10_000, Math.max(1_600, indices.length * 360 + phrasingTokens)), effort),
       signal,
     },
     (delta) => parser.feed(delta),
   );
-  if (result.text) {
-    for (const obj of annotationObjectsFromText(result.text)) acceptObject(obj);
+  // 明确的长度截断终态允许保留已闭合元素。正常终态以完整正文为准，连缺失行也重新计算。
+  if (!result.truncated || result.text) {
+    received.clear();
+    if (result.text) for (const obj of annotationObjectsFromText(result.text)) acceptObject(obj);
   }
   if (result.usage.inputTokens > 0 || (!result.truncated && received.size > 0)) {
     markAnchored();
   }
-  usage.inputTokens += result.usage.inputTokens;
-  usage.outputTokens += result.usage.outputTokens;
-  usage.cacheReadTokens += result.usage.cacheReadTokens;
-  usage.cacheWriteTokens += result.usage.cacheWriteTokens;
+  addUsage(usage, result.usage);
   if (result.usage.inputTokens > 0 || result.usage.outputTokens > 0 || result.usage.cacheReadTokens > 0) {
     const hitRate = formatCacheHitRate(provider, result.usage);
     console.log(
       `[annotate] ${doc.id} chunk=${chunkIndex + 1}/${totalChunks} attempt=${attempt + 1} lines=${received.size}/${indices.length} model=${model} replay=${replay ? 1 : 0} in=${result.usage.inputTokens} cached=${result.usage.cacheReadTokens}(${hitRate}) write=${result.usage.cacheWriteTokens} out=${result.usage.outputTokens} ${result.timing?.totalMs ?? 0}ms${result.truncated ? " truncated" : ""}`,
     );
   }
-  return { received, instruction, truncated: result.truncated };
-}
-
-/** phrasing 照抄台词的输出量:一个汉字约 1.5 token(含停连记号);四十字以上的长台词 voice 要写整段走向,再多约 200 token */
-function phrasingTokens(doc: ScriptDoc, indices: number[]): number {
-  const wanted = new Set(indices);
-  let tokens = 0;
-  for (const paragraph of doc.paragraphs) {
-    if (!wanted.has(paragraph.index)) continue;
-    const chars = [...paragraph.text].length;
-    tokens += Math.min(PHRASING_MAX_CHARS, chars) * 1.5 + (chars >= 40 ? 200 : 0);
-  }
-  return Math.ceil(tokens);
+  return received;
 }
 
 function annotationObjectsFromText(text: string): unknown[] {
@@ -286,7 +282,10 @@ function annotationObjectsFromText(text: string): unknown[] {
   try {
     value = parseJsonValue(text);
   } catch {
-    return [];
+    // 带有多段说明的中转可能无法整体解析，只在终态正文内重新定位正式数组。
+    const rows: unknown[] = [];
+    new StreamArrayParser(row => rows.push(row)).feed(text);
+    return rows;
   }
   if (Array.isArray(value)) return value;
   if (!value || typeof value !== "object") return [];
@@ -305,7 +304,13 @@ export function annotationComplete(skipped: string[]): boolean {
   return skipped.length === 0;
 }
 
+type Row = { id: string; item: AnnotationItem };
+type ChunkUpdate = Row | { batch: Row[] };
+
 export interface AnnotateOptions {
+  existingUsage?: LlmUsage;
+  /** 每次请求通过终态校验后，串行通知持久化方。预览不走此路径。 */
+  onConfirmed?: (batch: readonly Row[], usage: LlmUsage) => Promise<void>;
   hint?: string;
   existingItems?: Record<string, AnnotationItem>;
   client?: LlmClient;
@@ -324,26 +329,24 @@ export async function* annotateScript(
   const { hint, existingItems, client: clientOverride, signal, planCurve } = options;
   let curve = options.curve;
   const client = clientOverride ?? createLlmClient(config);
-  const indexToId = new Map(doc.paragraphs.map((p) => [p.index, p.id]));
-  const items: Record<string, AnnotationItem> = { ...(existingItems ?? {}) };
+  const indexed: IndexedScript = { byIndex: new Map(), phrasingTokens: new Map() };
+  for (const paragraph of doc.paragraphs) {
+    indexed.byIndex.set(paragraph.index, paragraph);
+    const chars = Array.from(paragraph.text).length;
+    indexed.phrasingTokens.set(paragraph.index, Math.min(PHRASING_MAX_CHARS, chars) * 1.5 + (chars >= 40 ? 200 : 0));
+  }
+  const items: Record<string, AnnotationItem> = Object.create(null);
   const skipped: string[] = [];
   // 干音(预录音效)台词不标注;续标时跳过已标注的行,只标缺失的
   const allDialogue = doc.paragraphs.filter((p) => p.type === "dialogue" && !p.voiceEffect);
   if (allDialogue.length === 0) throw new Error("该剧本没有可标注的台词行");
   const total = allDialogue.length;
-  const todo = allDialogue.filter((p) => !items[p.id]).map((p) => p.index);
-  let done = total - todo.length; // 续标时从已标数起算
-
-  // 全部已标过(续标但无缺失)→ 直接完成
-  if (todo.length === 0) {
-    const empty: LlmUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
-    yield {
-      type: "done",
-      doc: finalizeDoc(doc, config, items, skipped, empty, curve),
-      fromCache: false,
-    };
-    return;
+  // 旧版断流可能留下“全部行都有”的 partial，不能在无模型确认时直接转正。
+  if (existingItems && allDialogue.some(p => !Object.hasOwn(existingItems, p.id))) {
+    for (const p of allDialogue) if (Object.hasOwn(existingItems, p.id)) items[p.id] = existingItems[p.id]!;
   }
+  const todo = allDialogue.filter(p => !Object.hasOwn(items, p.id)).map(p => p.index);
+  let done = total - todo.length;
 
   const workController = new AbortController();
   let hasAuthoritativeError = false;
@@ -373,8 +376,10 @@ export async function* annotateScript(
 
   const usage: LlmUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
 
+  if (options.existingUsage) addUsage(usage, options.existingUsage);
+
   type ChunkJob = {
-    queue: AsyncQueue<{ id: string; item: AnnotationItem }>;
+    queue: AsyncQueue<ChunkUpdate>;
     task: Promise<void>;
     error: () => unknown;
   };
@@ -391,14 +396,15 @@ export async function* annotateScript(
   let anchorKey = "";
   let firstChunkInstruction: string | undefined;
   const recordWarmAnchor = (instruction: string) => {
-    if (firstChunkInstruction) return;
+    if (!anchorKey || firstChunkInstruction) return;
     firstChunkInstruction = instruction;
-    if (anchorKey) annotationWarmAnchors.set(anchorKey, instruction);
+    annotationWarmAnchors.set(anchorKey, instruction);
   };
 
   const startChunkJob = (chunkIndex: number, chunk: number[]): ChunkJob => {
-    const queue = new AsyncQueue<{ id: string; item: AnnotationItem }>();
-    const ready = new Map<number, { id: string; item: AnnotationItem }>();
+    const queue = new AsyncQueue<ChunkUpdate>();
+    const ready = new Map<number, Row>();
+    const shown = new Map<number, AnnotationItem>();
     let nextPosition = 0;
     let taskError: unknown;
     const flushReady = (skipGaps = false) => {
@@ -411,15 +417,23 @@ export async function* annotateScript(
           continue;
         }
         ready.delete(index);
+        shown.set(index, next.item);
         nextPosition += 1;
         queue.push(next);
       }
     };
     const onItem = (index: number, item: AnnotationItem) => {
       if (workController.signal.aborted) return;
-      const id = indexToId.get(index);
-      if (!id || items[id]) return;
-      items[id] = item;
+      const id = indexed.byIndex.get(index)?.id;
+      if (!id) return;
+      const previous = shown.get(index);
+      if (previous) {
+        if (JSON.stringify(previous) !== JSON.stringify(item)) {
+          shown.set(index, item);
+          queue.push({ id, item });
+        }
+        return;
+      }
       ready.set(index, { id, item });
       flushReady();
     };
@@ -431,9 +445,10 @@ export async function* annotateScript(
         for (let attempt = 0; attempt < 2; attempt++) {
           ensureNotAborted();
           try {
-            const { received } = await requestChunk(
+            const received = await requestChunk(
               client,
               doc,
+              indexed,
               config.provider,
               config.model,
               context,
@@ -453,16 +468,21 @@ export async function* annotateScript(
               firstChunkInstruction,
               recordWarmAnchor,
             );
-            // 若上次全部条目已到但缺少协议终态，重请求仍须确认完整输出，不能以空响应洗成成功。
-            if (verificationError && pending.some((index) => !received.has(index))) throw verificationError;
+            const batch: Row[] = [];
+            for (const [index, item] of received) {
+              const id = indexed.byIndex.get(index)!.id;
+              items[id] = item;
+              batch.push({ id, item });
+            }
+            queue.push({ batch });
+            pending = pending.filter(index => !received.has(index));
+            if (verificationError && pending.length) throw verificationError;
           } catch (error) {
             if (workController.signal.aborted || attempt > 0 || !isRetryableLlmReadError(error)) throw error;
-            const missing = chunk.filter((index) => !items[indexToId.get(index)!]);
-            pending = missing.length ? missing : chunk;
-            if (!missing.length) verificationError = error;
+            // 本轮预览全部未经确认，必须重试整轮，不能只重试尚未预览的行。
+            verificationError = error;
             continue;
           }
-          pending = chunk.filter((index) => !items[indexToId.get(index)!]);
           if (pending.length === 0) break;
         }
       } catch (err) {
@@ -486,6 +506,19 @@ export async function* annotateScript(
     }
   };
 
+  const displayed = new Set<string>();
+  async function* drain(job: ChunkJob): AsyncGenerator<AnnotateEvent> {
+    for (let next = await job.queue.next(); next !== null; next = await job.queue.next()) {
+      if ("batch" in next) {
+        await options.onConfirmed?.(next.batch, { ...usage });
+      } else {
+        if (!displayed.has(next.id)) done++;
+        displayed.add(next.id);
+        yield { type: "item", id: next.id, item: next.item, done, total };
+      }
+    }
+  }
+
   // 首块预热写稳缓存后并发预取最多 prefetchLimit 组;消费仍按 chunkIndex 顺序,后组先完成也不会越序上屏。
   try {
     yield { type: "progress", done, total };
@@ -497,13 +530,15 @@ export async function* annotateScript(
       } catch (error) {
         // 排曲线失败不拖垮标注:照常标,只是没有曲线
         if (workController.signal.aborted) throw error;
-        console.warn("[annotate] intensity curve failed, annotating without it", { scriptId: doc.id }, error);
+        console.warn("[annotate] intensity curve failed, annotating without it", { scriptId: doc.id });
       }
       if (curve) yield { type: "curve", curve: storeCurve(curve) };
     }
-    const curveKey = curve ? await sha256Hex(JSON.stringify(storeCurve(curve))) : "";
-    anchorKey = `${cacheKey}|${annotationConfigFingerprint(config)}|${(hint ?? "").trim()}|${curveKey}`;
-    firstChunkInstruction = annotationWarmAnchors.get(anchorKey);
+    if (supportsFirstChunkReplay(config)) {
+      const curveKey = curve ? await sha256Hex(JSON.stringify(storeCurve(curve))) : "";
+      anchorKey = [cacheKey, annotationConfigFingerprint(config), await sha256Hex(normalizedHint(hint)), curveKey].join("|");
+      firstChunkInstruction = annotationWarmAnchors.get(anchorKey);
+    }
     if (chunks.length >= 2 && client.createContextCache) {
       try {
         contextCache = await client.createContextCache({
@@ -525,12 +560,7 @@ export async function* annotateScript(
       const job = jobs.get(chunkIndex) ?? startChunkJob(chunkIndex, chunk);
       jobs.set(chunkIndex, job);
 
-      for (let next = await job.queue.next(); next !== null; next = await job.queue.next()) {
-        // 任务可能在已解析出部分条目后失败：先排空已接收队列，
-        // 再抛首个权威错误，让上层能把这些可用进度落成 partial。
-        done += 1;
-        yield { type: "item", id: next.id, item: next.item, done, total };
-      }
+      yield* drain(job);
       await job.task;
       const taskError = job.error();
       if (hasAuthoritativeError) throw authoritativeError;
@@ -540,8 +570,8 @@ export async function* annotateScript(
       fillPrefetch();
 
       for (const index of chunk) {
-        const id = indexToId.get(index);
-        if (id && !items[id]) skipped.push(id);
+        const id = indexed.byIndex.get(index)?.id;
+        if (id && !Object.hasOwn(items, id)) skipped.push(id);
       }
     }
   } catch (error) {
@@ -550,12 +580,7 @@ export async function* annotateScript(
     // 预取组也可能已产出有效条目。失败时按组序排空所有队列，交给路由落 partial；
     // 不能只保存当前组，否则后组已消耗 token 的结果会丢失并在续标时重复生成。
     if (!signal?.aborted) {
-      for (const job of jobs.values()) {
-        for (let next = await job.queue.next(); next !== null; next = await job.queue.next()) {
-          done += 1;
-          yield { type: "item", id: next.id, item: next.item, done, total };
-        }
-      }
+      for (const job of jobs.values()) yield* drain(job);
     }
     throw authoritativeError;
   } finally {

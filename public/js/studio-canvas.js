@@ -1,4 +1,4 @@
-import { element as h, span, action } from "./studio-dom.js?v=1";
+import { element as h, span, action } from "./studio-dom.js?v=2";
 
 function setText(el, value) {
   if (el.textContent !== value) el.textContent = value;
@@ -10,35 +10,45 @@ export function setPlayButton(button, playing, label) {
 }
 
 function lineCard(pid) {
-  const main = h("button", { class: "line-main" }, span("who"), span("text"),
-    h("span", { class: "meta" }, h("span", { class: "edited", title: "这句有逐句设置" }, "改"),
-      span("dots"), h("span", { class: "lock", title: "已锁定" }, "锁"), span("st")));
-  return h("div", { class: "line", "data-pid": pid }, action("play", "▶", "play"), main);
+  const play = action("play", "▶", "play");
+  const who = span("who"), text = span("text"), dots = span("dots"), status = span("st");
+  const edited = h("span", { class: "edited", title: "这句有逐句设置" }, "改");
+  const lock = h("span", { class: "lock", title: "已锁定" }, "锁");
+  const main = h("button", { class: "line-main" }, who, text, h("span", { class: "meta" }, edited, dots, lock, status));
+  const el = h("div", { class: "line", "data-pid": pid }, play, main);
+  return { el, play, main, who, text, edited, lock, status, dots, signature: null };
 }
 
-function patchLine(el, line, state, status) {
+function patchLine(card, line, state, status) {
   const selected = state.selected.has(line.pid);
   const playing = state.player?.pid === line.pid;
+  const focused = state.focus?.kind === "line" && state.focus.id === line.pid;
+  const color = (state.roleColors.get(line.role) ?? 0) % 10;
+  const text = line.overrides.text ?? line.text;
+  const edited = Boolean(Object.keys(line.overrides).length);
+  const signature = [selected, playing, focused, color, text, edited, line.role, line.index, line.status,
+    line.synthesizing, line.error, line.locked, line.selected,
+    ...line.takes.map((take) => (take.id === line.selected ? 2 : 0) + Number(!!take.current))];
+  if (card.signature?.length === signature.length && signature.every((value, i) => value === card.signature[i])) return;
+  card.signature = signature;
+  const { el, play, main, dots } = card;
   const classes = ["line", "st-" + (line.synthesizing ? "busy" : line.status)];
   if (selected) classes.push("selected");
-  if (state.focus?.kind === "line" && state.focus.id === line.pid) classes.push("focused");
+  if (focused) classes.push("focused");
   if (line.locked) classes.push("locked");
   if (playing) classes.push("playing");
   const className = classes.join(" ");
   if (el.className !== className) el.className = className;
-  el.style.setProperty("--role-c", `var(--role-${(state.roleColors.get(line.role) ?? 0) % 10})`);
-  const play = el.querySelector(".play");
+  el.style.setProperty("--role-c", `var(--role-${color})`);
   play.disabled = !line.selected;
   setPlayButton(play, playing, `第 ${line.index} 段`);
-  el.querySelector(".line-main").setAttribute("aria-pressed", String(selected));
-  setText(el.querySelector(".who"), line.role);
-  setText(el.querySelector(".text"), line.overrides.text ?? line.text);
-  el.querySelector(".edited").hidden = !Object.keys(line.overrides).length;
-  el.querySelector(".lock").hidden = !line.locked;
-  const st = el.querySelector(".st");
-  setText(st, status.icon);
-  st.title = line.error ? `${status.label}:${line.error}` : status.label;
-  const dots = el.querySelector(".dots");
+  main.setAttribute("aria-pressed", String(selected));
+  setText(card.who, line.role);
+  setText(card.text, text);
+  card.edited.hidden = !edited;
+  card.lock.hidden = !line.locked;
+  setText(card.status, status.icon);
+  card.status.title = line.error ? `${status.label}:${line.error}` : status.label;
   while (dots.childElementCount > line.takes.length) dots.lastElementChild.remove();
   line.takes.forEach((take, i) => {
     const dot = dots.children[i] ?? dots.appendChild(span("dot"));
@@ -66,7 +76,7 @@ function nodeCard(node) {
 
 function reconcile(parent, children) {
   const keep = new Set(children);
-  for (const el of [...parent.children]) if (!keep.has(el)) el.remove();
+  for (const el of Array.from(parent.children)) if (!keep.has(el)) el.remove();
   children.forEach((el, i) => {
     if (el !== parent.children[i]) parent.insertBefore(el, parent.children[i] ?? null);
   });
@@ -75,13 +85,32 @@ function reconcile(parent, children) {
 export function createCanvasLayer(layer, { statusOf, paramSummary, fmtTime, fmtDuration, sceneWidth }) {
   let signature;
   let scenes = new Map(), lines = new Map(), nodes = new Map();
+  let groups = new Map();
   function position(el, pos, dragging) {
     if (el === dragging) return;
     el.style.left = pos.x + "px";
     el.style.top = pos.y + "px";
   }
-  return (state, dragging) => {
-    const groups = new Map(state.view.scenes.map((scene) => [scene.id, []]));
+  function patchLines(state, pids) {
+    for (const pid of pids) {
+      const card = lines.get(pid);
+      const line = state.lines.get(pid);
+      if (card && line) patchLine(card, line, state, statusOf(line));
+    }
+  }
+  function updateSceneCount(el, group) {
+    const ready = group.filter((line) => line.status === "ready").length;
+    setText(el.querySelector(".hint"), `${group.length} 句 · 就绪 ${ready}`);
+  }
+  function patchSceneCounts(state, changed) {
+    const affected = new Set();
+    for (const pid of changed) affected.add(state.lines.get(pid)?.sceneId);
+    for (const id of affected) {
+      if (groups.has(id)) updateSceneCount(scenes.get(id), groups.get(id));
+    }
+  }
+  function patch(state, dragging) {
+    groups = new Map(state.view.scenes.map((scene) => [scene.id, []]));
     for (const line of state.view.lines) groups.get(line.sceneId)?.push(line);
     const topology = JSON.stringify([
       [...groups].map(([id, group]) => [id, !!state.canvas.scenes[id].collapsed, group.map((l) => l.pid)]),
@@ -96,7 +125,7 @@ export function createCanvasLayer(layer, { statusOf, paramSummary, fmtTime, fmtD
         reconcile(el.querySelector(".scene-body"), visible.map(({ pid }) => {
           const card = lines.get(pid) ?? lineCard(pid);
           nextLines.set(pid, card);
-          return card;
+          return card.el;
         }));
         return [id, el];
       }));
@@ -121,7 +150,7 @@ export function createCanvasLayer(layer, { statusOf, paramSummary, fmtTime, fmtD
       el.style.width = sceneWidth + "px";
       el.classList.toggle("collapsed", !!pos.collapsed);
       setText(el.querySelector("strong"), scene.title);
-      setText(el.querySelector(".hint"), `${group.length} 句 · 就绪 ${group.filter((l) => l.status === "ready").length}`);
+      updateSceneCount(el, group);
       el.querySelector('[data-act="synth-scene"]').disabled = !state.view.tts.enabled;
       const collapse = el.querySelector('[data-act="collapse"]');
       collapse.setAttribute("aria-label", pos.collapsed ? "展开" : "折叠");
@@ -129,6 +158,8 @@ export function createCanvasLayer(layer, { statusOf, paramSummary, fmtTime, fmtD
       setText(collapse, pos.collapsed ? "▸" : "▾");
       if (!pos.collapsed) for (const line of group) patchLine(lines.get(line.pid), line, state, statusOf(line));
     }
+    const counts = new Map();
+    for (const edge of state.canvas.edges) counts.set(edge.from, (counts.get(edge.from) ?? 0) + 1);
     for (const node of state.canvas.nodes) {
       const el = nodes.get(node.id);
       position(el, node, dragging);
@@ -141,7 +172,7 @@ export function createCanvasLayer(layer, { statusOf, paramSummary, fmtTime, fmtD
         const summary = paramSummary(node.params);
         setText(body, summary || "还没设参数");
         body.classList.toggle("hint", !summary);
-        setText(body.nextElementSibling, `连着 ${state.canvas.edges.filter((e) => e.from === node.id).length} 处`);
+        setText(body.nextElementSibling, `连着 ${counts.get(node.id) ?? 0} 处`);
       } else {
         setText(el.querySelector("strong"), "整本");
         const latest = state.view.exports[0];
@@ -149,5 +180,12 @@ export function createCanvasLayer(layer, { statusOf, paramSummary, fmtTime, fmtD
         setText(body, latest ? `${fmtTime(latest.createdAt)} 导出 · ${fmtDuration(latest.duration)} · ${latest.lines} 句${latest.missing.length ? ` · 缺 ${latest.missing.length} 句` : ""}` : "还没导出过");
       }
     }
-  };
+  }
+  return Object.assign(patch, {
+    patchLines,
+    patchSceneCounts,
+    lineElement: (pid) => lines.get(pid)?.el,
+    nodeElement: (id) => nodes.get(id),
+    sceneHead: (id) => scenes.get(id)?.firstElementChild,
+  });
 }

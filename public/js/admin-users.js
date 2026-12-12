@@ -1,5 +1,5 @@
-import { askConfirm, askPassword } from "./dialog.js?v=5";
-import { coalesceFrame, escapeHtml, fmtTime, formatLimit, formatLimitValue, parseLimitText, validateLimitInput } from "./admin-ui.js?v=4";
+import { askConfirm, askPassword } from "./dialog.js?v=6";
+import { coalesceFrame, escapeHtml, fmtTime, formatLimit, formatLimitValue, parseLimitText, validateLimitInput } from "./admin-ui.js?v=6";
 
 export function createAdminUsers({ ui, req, mutate, me, signal, defaultLimit, refreshUsers }) {
   const { $, root, showStatus, currentDialogSession, ownsDialog, openAdminDialog, closeAdminDialog, setDialogBusy } = ui;
@@ -10,6 +10,26 @@ export function createAdminUsers({ ui, req, mutate, me, signal, defaultLimit, re
     return [...crypto.getRandomValues(new Uint8Array(10))].map((b) => chars[b % chars.length]).join("");
   };
   const parseLimitInput = (el) => parseLimitText(el.value);
+  const identified = () => me?.isAdmin === true && Boolean(me.slug);
+  function syncIdentity() {
+    $("user-identity-warning").hidden = identified();
+    $("btn-new-user").disabled = !identified();
+  }
+  syncIdentity();
+  $("retry-identity").onclick = ui.handle(async () => {
+    $("retry-identity").disabled = true;
+    try {
+      const current = await req("/api/me");
+      if (!current.slug || current.isAdmin !== true) throw new Error("无法确认当前管理员身份");
+      me = current;
+      $("admin-who").textContent = `当前管理员:${me.name}`;
+      syncIdentity();
+      renderUsers();
+      showStatus("当前管理员身份已确认");
+    } finally {
+      $("retry-identity").disabled = false;
+    }
+  });
   const pendingQuotaSaves = new Map(); // `${slug}:${field}` -> raw string value in flight
   function makeUserLimitInput(user, field, effectiveField, label) {
     const key = `${user.slug}:${field}`;
@@ -21,7 +41,7 @@ export function createAdminUsers({ ui, req, mutate, me, signal, defaultLimit, re
     input.dataset.quotaKey = key;
     const pendingVal = pendingQuotaSaves.get(key);
     input.value = pendingVal !== undefined ? pendingVal : formatLimitValue(user[field]);
-    input.disabled = pendingVal !== undefined;
+    input.disabled = !identified() || pendingVal !== undefined;
     // 未单独设置时,占位文字显示「默认 N」,和手填的值一眼区分
     input.placeholder = `默认 ${formatLimit(user[effectiveField])}`;
     input.title = `${label}每日上限;留空跟随站点默认,填「不限」或 0 为不限`;
@@ -80,14 +100,14 @@ export function createAdminUsers({ ui, req, mutate, me, signal, defaultLimit, re
   let userRows = [];
 
   async function loadUsers() {
-    userRows = await req("/api/admin/users");
+    userRows = (await req("/api/admin/users")).map((user) => ({ ...user, search: user.name.toLowerCase() }));
     renderUsers();
   }
 
   function renderUsers() {
     const query = $("user-search").value.trim().toLowerCase();
     const status = $("user-status").value;
-    const users = userRows.filter((user) => (!query || user.name.toLowerCase().includes(query)) &&
+    const users = userRows.filter((user) => (!query || user.search.includes(query)) &&
       (!status || (status === "admin" ? user.isAdmin : status === "enabled" ? user.enabled : !user.enabled)));
     $("user-count").textContent = `${users.length} / ${userRows.length} 人`;
     const tbody = $("user-table").querySelector("tbody");
@@ -230,6 +250,7 @@ export function createAdminUsers({ ui, req, mutate, me, signal, defaultLimit, re
         }
       };
       for (const button of [btnToggle, btnAdmin, btnPass, btnDel]) {
+        if (!identified()) button.disabled = true;
         button.setAttribute("aria-label", `${button.textContent} · ${u.name}`);
         tdOps.append(button);
       }
@@ -298,9 +319,7 @@ export function createAdminUsers({ ui, req, mutate, me, signal, defaultLimit, re
     const flaggedOnly = $("sec-flagged-only").checked;
     const rows = securityRows
       .filter((r) => (!flaggedOnly || r.flagged) && (
-        !q
-        || (r.name || "").toLowerCase().includes(q)
-        || (r.regions ?? []).some((x) => (x.region || "").toLowerCase().includes(q) || (x.lastIp || "").toLowerCase().includes(q))
+        !q || r.search.includes(q)
       ))
       .sort((a, b) => (securitySortDir === "desc" ? b.regionCount - a.regionCount : a.regionCount - b.regionCount));
     $("security-table").querySelector("[aria-sort]").setAttribute("aria-sort", securitySortDir === "desc" ? "descending" : "ascending");
@@ -329,7 +348,9 @@ export function createAdminUsers({ ui, req, mutate, me, signal, defaultLimit, re
   }
 
   async function loadSecurity() {
-    securityRows = await req("/api/admin/security");
+    securityRows = (await req("/api/admin/security")).map((row) => ({
+      ...row, search: [row.name, ...(row.regions ?? []).flatMap((r) => [r.region, r.lastIp])].join("\n").toLowerCase(),
+    }));
     // 导航栏小红点:有疑似共享就亮
     const flagged = securityRows.some((r) => r.flagged);
     root.querySelector('.nav-item[data-tab="users"]')?.classList.toggle("has-alert", flagged);

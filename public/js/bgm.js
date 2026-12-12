@@ -7,7 +7,7 @@ function normalizeCue(text) {
   return String(text ?? "")
     .toLowerCase()
     .replace(/^(?:bgm|背景音乐|音乐|配乐)\s*[:：\-—·.\s]*/i, "")
-    .replace(/[《》【】\[\]()（）「」『』""''·—\-_\s.,，。!！?？]/g, "");
+    .replace(/[《》【】[\]()（）「」『』""''·—\-_\s.,，。!！?？]/g, "");
 }
 
 function readLoopPref() {
@@ -262,7 +262,7 @@ export function createBgmPlayer(panel, { onTracksChange } = {}) {
 
   return {
     clear, stop,
-    refresh: () => void load(),
+    refresh: (expectedId = scriptId) => { if (String(expectedId) === scriptId) void load(); },
     hasTracks: () => tracks.length > 0,
     playByCue,
     setScript(doc) {

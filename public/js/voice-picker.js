@@ -1,4 +1,4 @@
-import { closeModal, openModal, wireModalDialog } from "./dialog.js?v=5";
+import { closeModal, openModal, wireModalDialog } from "./dialog.js?v=6";
 
 /**
  * 后台「示范朗读」的声音挑选窗口:声音库有几百上千个,下拉框找不动。
@@ -92,7 +92,8 @@ export function openVoicePicker({ title, voices, chosen = [], multi = false, max
   return new Promise((resolve) => {
     const id = `voice-picker-${++seq}`;
     const picked = new Set(chosen);
-    let visibleLimit = MAX_ROWS;
+    const rendered = new Map();
+    let rows = [];
     const haystacks = new Map(voices.map((v) => [v, [
       v.name, v.voiceId, v.description ?? "", ...voiceTraits(v), TTS_CATEGORY[v.category] ?? "", v.category ?? "",
       v.gender ?? "", v.age ?? "", v.accent ?? "", ...(v.tone ?? []), v.languageCode ?? "",
@@ -130,6 +131,7 @@ export function openVoicePicker({ title, voices, chosen = [], multi = false, max
     const filterToggle = dialog.querySelector(".vp-filter-toggle");
     const status = dialog.querySelector(".vp-status");
 
+    const compact = matchMedia("(max-width: 560px), (max-height: 500px)");
     const selects = new Map();
     const filterBox = dialog.querySelector(".vp-filters");
     for (const filter of FILTERS) {
@@ -209,47 +211,51 @@ export function openVoicePicker({ title, voices, chosen = [], multi = false, max
         actions.append(synth);
       }
 
-      const has = picked.has(v.voiceId);
-      const full = multi && picked.size >= max;
-      const pick = actionButton(
-        has ? (multi ? "已加入" : "当前") : full ? "已满" : multi ? "加入" : "选这个",
-        `${multi ? "加入" : "选择"} ${v.name}`,
-        () => {
-          if (!multi) {
-            onPick(v);
-            closeModal(dialog);
-            return;
-          }
-          picked.add(v.voiceId);
+      const pick = actionButton("", `${multi ? "加入" : "选择"} ${v.name}`, () => {
+        if (!multi) {
           onPick(v);
-          setStatus(picked.size >= max ? `✓ 已加入「${v.name}」,已满 ${max} 个` : `✓ 已加入「${v.name}」`, true);
-          render();
-          // 优先把焦点放到同行的「移出」按钮或下一行的「加入」按钮,不跳回付费的「试读中文」
-          const rowEl = list.querySelector(`[data-voice="${CSS.escape(v.voiceId)}"]`);
-          const nextFocus = rowEl?.querySelector(".vp-remove")
-            ?? rowEl?.nextElementSibling?.querySelector(".vp-pick:not(:disabled)")
-            ?? done;
-          nextFocus?.focus();
-        },
-      );
-      pick.className = `${has || full ? "ghost " : ""}mini vp-pick`;
-      pick.disabled = has || full;
+          closeModal(dialog);
+          return;
+        }
+        picked.add(v.voiceId);
+        onPick(v);
+        setStatus(picked.size >= max ? `✓ 已加入「${v.name}」,已满 ${max} 个` : `✓ 已加入「${v.name}」`, true);
+        syncSelection(v.voiceId, picked.size === max);
+        (li.querySelector(".vp-remove:not([hidden])") ?? li.nextElementSibling?.querySelector(".vp-pick:not(:disabled)") ?? done).focus();
+      });
       actions.append(pick);
-      if (multi && has && onRemove) {
-        const remove = actionButton("移出", `移出 ${v.name}`, () => {
+      let remove = null;
+      if (multi && onRemove) {
+        remove = actionButton("移出", `移出 ${v.name}`, () => {
           picked.delete(v.voiceId);
           onRemove(v);
-          setStatus(`已移出「${v.name}」`, null);
-          render();
-          list.querySelector(`[data-voice="${CSS.escape(v.voiceId)}"] .vp-pick:not(:disabled)`)?.focus();
+          setStatus(`已移出「${v.name}」`);
+          syncSelection(v.voiceId, picked.size === max - 1);
+          pick.focus();
         });
         remove.className = "ghost mini vp-remove";
         actions.append(remove);
       }
       li.dataset.voice = v.voiceId;
       li.append(main, actions);
+      rendered.set(v.voiceId, { pick, remove });
+      syncSelection(v.voiceId);
       return li;
     };
+
+    function syncSelection(id, limitChanged = false) {
+      const full = multi && picked.size >= max;
+      const update = (key, { pick, remove }) => {
+        const has = picked.has(key);
+        pick.textContent = has ? (multi ? "已加入" : "当前") : full ? "已满" : multi ? "加入" : "选这个";
+        pick.className = `${has || full ? "ghost " : ""}mini vp-pick`;
+        pick.disabled = has || full;
+        if (remove) remove.hidden = !has;
+      };
+      if (limitChanged) {
+        for (const [key, controls] of rendered) if (key === id || !picked.has(key)) update(key, controls);
+      } else update(id, rendered.get(id));
+    }
 
     const syncFilterToggle = () => {
       let active = 0;
@@ -260,11 +266,17 @@ export function openVoicePicker({ title, voices, chosen = [], multi = false, max
       filterToggle.hidden = selects.size === 0;
     };
 
-    function render() {
-      const rows = matches();
-      const shown = Math.min(rows.length, visibleLimit);
-      list.textContent = "";
-      for (const v of rows.slice(0, shown)) list.append(row(v));
+    function render(append = false) {
+      if (!append) {
+        rows = matches();
+        rendered.clear();
+        list.replaceChildren();
+      }
+      const start = list.childElementCount;
+      const shown = Math.min(rows.length, start + MAX_ROWS);
+      const fragment = document.createDocumentFragment();
+      for (let i = start; i < shown; i++) fragment.append(row(rows[i]));
+      list.append(fragment);
       count.textContent = rows.length === voices.length ? `共 ${voices.length} 个` : `找到 ${rows.length} 个 / 共 ${voices.length} 个`;
       const remaining = rows.length - shown;
       more.hidden = remaining <= 0;
@@ -275,10 +287,13 @@ export function openVoicePicker({ title, voices, chosen = [], multi = false, max
       syncFilterToggle();
     }
 
-    const resetPageAndRender = () => {
-      visibleLimit = MAX_ROWS;
-      render();
+    const resetPageAndRender = () => render();
+    const syncLayout = () => {
+      filterBox.dataset.open = String(!compact.matches);
+      syncFilterToggle();
     };
+    compact.addEventListener("change", syncLayout);
+    syncLayout();
     search.addEventListener("input", resetPageAndRender);
     filterBox.addEventListener("change", resetPageAndRender);
     filterToggle.onclick = () => {
@@ -287,19 +302,18 @@ export function openVoicePicker({ title, voices, chosen = [], multi = false, max
     };
     loadMoreBtn.onclick = () => {
       const prevCount = list.childElementCount;
-      visibleLimit += MAX_ROWS;
-      render();
+      render(true);
       list.children[prevCount]?.querySelector("button")?.focus({ preventScroll: true });
     };
     dialog.querySelector(".vp-reset").onclick = () => {
       search.value = "";
       for (const select of selects.values()) select.value = "";
-      visibleLimit = MAX_ROWS;
       render();
       search.focus();
     };
     dialog.querySelectorAll("[data-close]").forEach((button) => { button.onclick = () => closeModal(dialog); });
     wireModalDialog(dialog, { onClose() {
+      compact.removeEventListener("change", syncLayout);
       onClose?.();
       dialog.remove();
       resolve();

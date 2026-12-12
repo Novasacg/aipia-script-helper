@@ -12,8 +12,9 @@ function safeCoverSrc(raw, { mini = false } = {}) {
   if (!value) return "";
   try {
     const url = new URL(value, location.href);
-    if (url.origin === location.origin && !url.pathname.startsWith("/api/")) return value;
-    if (url.protocol !== "https:") return "";
+    if (url.username || url.password || !["http:", "https:"].includes(url.protocol)) return "";
+    if (url.origin === location.origin) return /^\/api(?:\/|$)/i.test(url.pathname) ? "" : url.href;
+    if (!["https://static.aipiaxi.com", "https://img.baidu.com"].includes(url.origin)) return "";
     const width = mini ? 120 : 360;
     return /^https:\/\/static\.aipiaxi\.com\//i.test(value) && !/[?#]/.test(value)
       ? `${value}?imageView2/2/w/${width}/format/webp/q/80` : value;

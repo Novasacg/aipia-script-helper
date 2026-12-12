@@ -1,9 +1,9 @@
-import { askChoice, askConfirm, closeModal, openModal, wireModalDialog } from "./dialog.js?v=5";
-import { cleanDescription } from "./http.js?v=1";
-import { getAnnPrefs } from "./settings.js?v=9";
+import { askChoice, askConfirm, closeModal, openModal, wireModalDialog } from "./dialog.js?v=6";
+import { cleanDescription } from "./http.js?v=2";
+import { getAnnPrefs } from "./settings.js?v=10";
 import { roleColor } from "./roles.js?v=4";
 import { paginateContent } from "./pdf-pagination.js?v=2";
-import { safeScriptImageSrc } from "./reader.js?v=19";
+import { safeScriptImageSrc } from "./reader.js?v=20";
 
 /**
  * 导出 PDF
@@ -462,54 +462,59 @@ function buildExportRoot(snapshot, prefs) {
 function mountExportRoot(root) {
   const host = el("div", "pia-export-host");
   host.setAttribute("aria-hidden", "true");
+  host.inert = true;
   host.append(root);
   document.body.append(host);
   return host;
 }
 
-async function waitForPaint(root) {
-  // Lazy images may not have loaded in the reader. Fix their dimensions before
-  // measuring page boundaries, and do not let a failed image hold up an export.
-  await Promise.all([...root.querySelectorAll("img")].map(async (img) => {
-    let timer;
-    try {
-      await Promise.race([
-        img.decode(),
-        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Image timeout")), 8_000); }),
-      ]);
-    } catch {
-      img.replaceWith(el("div", "export-img-ph", "[图片加载失败]"));
-    } finally {
-      clearTimeout(timer);
-    }
-  }));
-  if (document.fonts?.ready) {
-    try {
-      await document.fonts.ready;
-    } catch {
-      /* ignore */
-    }
+// decode、字体和截图组件没有统一的原生取消接口。结束任一等待时立即注销计时与监听。
+async function bounded(promise, signal, ms) {
+  if (signal.aborted) throw new ExportCancelledError();
+  let timer, cancel;
+  try {
+    return await Promise.race([promise, new Promise((_, reject) => {
+      cancel = () => reject(new ExportCancelledError());
+      signal.addEventListener("abort", cancel, { once: true });
+      timer = setTimeout(() => reject(new Error("导出准备超时")), ms);
+    })]);
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", cancel);
   }
-  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-  // 给 woff2 分片一点落地时间
-  await new Promise((r) => setTimeout(r, 80));
 }
 
-async function readPicture(src, mono) {
+async function waitForPaint(root, signal) {
+  await Promise.all([...root.querySelectorAll("img")].map(async (img) => {
+    try {
+      await bounded(img.decode(), signal, 8000);
+    } catch (error) {
+      img.removeAttribute("src");
+      if (signal.aborted) throw error;
+      img.replaceWith(el("div", "export-img-ph", "[图片加载失败]"));
+    }
+  }));
+  try {
+    if (document.fonts?.ready) await bounded(document.fonts.ready, signal, 5000);
+  } catch (error) {
+    if (signal.aborted) throw error;
+    // 字体超时后使用系统字体，继续排版。
+  }
+  await bounded(new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))), signal, 3000);
+  await bounded(new Promise(resolve => setTimeout(resolve, 80)), signal, 1000);
+}
+
+async function readPicture(src, mono, signal) {
   const safeSrc = safeScriptImageSrc(src);
   if (!safeSrc) return null;
   const img = new Image();
   img.crossOrigin = "anonymous";
   img.referrerPolicy = "no-referrer";
   img.src = safeSrc;
-  let timer;
+  const canvas = document.createElement("canvas");
   try {
-    await Promise.race([
-      img.decode(),
-      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("图片加载超时")), 8000); }),
-    ]);
+    await bounded(img.decode(), signal, 8000);
     const ratio = Math.min(1, 1800 / Math.max(img.naturalWidth, img.naturalHeight));
-    const canvas = document.createElement("canvas");
     canvas.width = Math.max(1, Math.round(img.naturalWidth * ratio));
     canvas.height = Math.max(1, Math.round(img.naturalHeight * ratio));
     const ctx = canvas.getContext("2d");
@@ -525,12 +530,13 @@ async function readPicture(src, mono) {
       ctx.putImageData(pixels, 0, 0);
     }
     const data = canvas.toDataURL("image/jpeg", 0.9);
-    canvas.width = canvas.height = 0;
     return { width: img.naturalWidth, data };
-  } catch {
+  } catch (error) {
+    if (signal.aborted) throw error;
     return null;
   } finally {
-    clearTimeout(timer);
+    img.removeAttribute("src");
+    canvas.width = canvas.height = 0;
   }
 }
 
@@ -584,7 +590,7 @@ async function runTextDownload(snapshot, prefs) {
     for (let i = 0; i < sources.length; i += 3) {
       if (abort.signal.aborted) throw new ExportCancelledError();
       await Promise.all(sources.slice(i, i + 3).map(async (src) => {
-        pictures.set(src, await readPicture(src, prefs.color === "mono"));
+        pictures.set(src, await readPicture(src, prefs.color === "mono", abort.signal));
       }));
     }
     if (abort.signal.aborted) throw new ExportCancelledError();
@@ -668,22 +674,6 @@ function pickScale(prefs, totalHeightPx) {
   return 2;
 }
 
-function canvasToJpeg(canvas, quality = 0.88) {
-  return canvas.toDataURL("image/jpeg", quality);
-}
-
-/** 从整幅 canvas 切一页(源坐标为未乘 devicePixelRatio 的 CSS 像素 * scale) */
-function sliceCanvas(source, sx, sy, sw, sh) {
-  const out = document.createElement("canvas");
-  out.width = Math.max(1, Math.floor(sw));
-  out.height = Math.max(1, Math.floor(sh));
-  const ctx = out.getContext("2d");
-  ctx.fillStyle = "#ffffff";
-  ctx.fillRect(0, 0, out.width, out.height);
-  ctx.drawImage(source, sx, sy, sw, sh, 0, 0, out.width, out.height);
-  return out;
-}
-
 function measurePageBands(root) {
   const rootTop = root.getBoundingClientRect().top;
   const band = (rect, inset = 0) => ({ top: rect.top - rootTop - inset, bottom: rect.bottom - rootTop + inset });
@@ -720,13 +710,13 @@ async function runImageDownload(snapshot, prefs) {
     showExportProgress("准备导出…", { onCancel });
     const root = buildExportRoot(snapshot, prefs);
     host = mountExportRoot(root);
-    const { jsPDF, html2canvas } = await loadPdfLibs();
+    const { jsPDF, html2canvas } = await bounded(loadPdfLibs(), abort.signal, 20_000);
     if (abort.signal.aborted) throw new ExportCancelledError();
 
     const page = pageSpec(prefs.layout);
     const contentHeightMm = page.heightMm - page.marginY * 2;
     for (const img of root.querySelectorAll("img")) img.style.maxHeight = `${contentHeightMm - 1}mm`;
-    await waitForPaint(root);
+    await waitForPaint(root, abort.signal);
     if (abort.signal.aborted) throw new ExportCancelledError();
     const missingImages = root.querySelectorAll(".export-img-ph, .script-img-fallback").length;
     if (missingImages) {
@@ -763,6 +753,10 @@ async function runImageDownload(snapshot, prefs) {
       allowTaint: false,
       logging: false,
       imageTimeout: 8_000,
+      ignoreElements(node) {
+        if (node === host || host.contains(node)) return false;
+        return !node.matches("head, body, style, link[rel=stylesheet], meta[charset]");
+      },
       onclone: (clonedDoc) => {
         const clonedRoot = clonedDoc.querySelector(".pia-export-root");
         if (!clonedRoot) return;
@@ -777,66 +771,55 @@ async function runImageDownload(snapshot, prefs) {
     const canOneShot =
       contentWidthPx * scale <= maxEdge && totalHeightPx * scale <= maxEdge;
 
-    if (canOneShot) {
-      showExportProgress("正在渲染整本…", { onCancel });
-      await new Promise((r) => requestAnimationFrame(r));
-      if (abort.signal.aborted) throw new ExportCancelledError();
-      const full = await html2canvas(root, {
-        ...h2cOpts,
-        width: contentWidthPx,
-        height: totalHeightPx,
-        windowWidth: contentWidthPx,
-        windowHeight: totalHeightPx,
-      });
-      for (let pageIndex = 0; pageIndex < totalPages; pageIndex++) {
-        if (abort.signal.aborted) {
-          full.width = 0;
-          full.height = 0;
-          throw new ExportCancelledError();
+    // html2canvas 异常时不会自行移除克隆 iframe。每次只回收这次调用创建的容器。
+    const render = async (canvas, y, height) => {
+      const before = new Set(document.querySelectorAll("iframe.html2canvas-container"));
+      try {
+        canvas.width = Math.max(1, Math.floor(contentWidthPx * scale));
+        canvas.height = Math.max(1, Math.floor(height * scale));
+        await bounded(html2canvas(root, {
+          ...h2cOpts, canvas, x: 0, y, width: contentWidthPx, height,
+          windowWidth: contentWidthPx, windowHeight: height,
+          scrollX: 0, scrollY: -y,
+        }), abort.signal, 45_000);
+      } finally {
+        for (const frame of document.querySelectorAll("iframe.html2canvas-container")) {
+          if (!before.has(frame)) frame.remove();
         }
-        showExportProgress(`正在生成 PDF… ${pageIndex + 1}/${totalPages} 页`, { onCancel });
-        const { y, height: sliceH } = pages[pageIndex];
-        const slice = sliceCanvas(
-          full,
-          0,
-          y * scale,
-          contentWidthPx * scale,
-          sliceH * scale,
-        );
-        const imgH = (sliceH / contentWidthPx) * imgW;
-        const data = canvasToJpeg(slice);
-        if (pageIndex > 0) pdf.addPage(page.format);
-        pdf.addImage(data, "JPEG", page.marginX, page.marginY, imgW, imgH, undefined, "FAST");
-        slice.width = 0;
-        slice.height = 0;
-        await new Promise((r) => setTimeout(r, 0));
       }
-      full.width = 0;
-      full.height = 0;
-    } else {
+    };
+    const full = canOneShot ? document.createElement("canvas") : null;
+    try {
+      if (full) {
+        showExportProgress("正在渲染整本…", { onCancel });
+        await bounded(new Promise(resolve => requestAnimationFrame(resolve)), abort.signal, 3000);
+        await render(full, 0, totalHeightPx);
+      }
       for (let pageIndex = 0; pageIndex < totalPages; pageIndex++) {
         if (abort.signal.aborted) throw new ExportCancelledError();
         showExportProgress(`正在生成 PDF… ${pageIndex + 1}/${totalPages} 页`, { onCancel });
-        const { y, height: sliceH } = pages[pageIndex];
-        const canvas = await html2canvas(root, {
-          ...h2cOpts,
-          x: 0,
-          y,
-          width: contentWidthPx,
-          height: sliceH,
-          windowWidth: contentWidthPx,
-          windowHeight: sliceH,
-          scrollX: 0,
-          scrollY: -y,
-        });
-        const imgH = (sliceH / contentWidthPx) * imgW;
-        const data = canvasToJpeg(canvas);
-        if (pageIndex > 0) pdf.addPage(page.format);
-        pdf.addImage(data, "JPEG", page.marginX, page.marginY, imgW, imgH, undefined, "FAST");
-        canvas.width = 0;
-        canvas.height = 0;
-        await new Promise((r) => setTimeout(r, 0));
+        const { y, height } = pages[pageIndex];
+        const canvas = document.createElement("canvas");
+        try {
+          if (full) {
+            canvas.width = full.width;
+            canvas.height = Math.max(1, Math.floor(height * scale));
+            const ctx = canvas.getContext("2d");
+            ctx.fillStyle = "#ffffff";
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            ctx.drawImage(full, 0, -y * scale);
+          } else await render(canvas, y, height);
+          if (abort.signal.aborted) throw new ExportCancelledError();
+          const data = canvas.toDataURL("image/jpeg", 0.88);
+          if (pageIndex > 0) pdf.addPage(page.format);
+          pdf.addImage(data, "JPEG", page.marginX, page.marginY, imgW, height * imgW / contentWidthPx, undefined, "FAST");
+        } finally {
+          canvas.width = canvas.height = 0;
+        }
+        await new Promise(resolve => setTimeout(resolve, 0));
       }
+    } finally {
+      if (full) full.width = full.height = 0;
     }
     if (abort.signal.aborted) throw new ExportCancelledError();
 
@@ -848,6 +831,7 @@ async function runImageDownload(snapshot, prefs) {
       showExportProgress("已取消导出", 1400);
       return;
     }
+    host?.remove();
     console.error("[export-pdf]", err);
     hideExportProgress();
     const msg = err instanceof Error ? err.message : String(err);
@@ -877,7 +861,8 @@ async function runSystemPrint(snapshot, prefs) {
   const added = [];
   let pageStyle = null;
   let host = null;
-  const prevTitle = document.title;
+  const abort = new AbortController();
+  let prevTitle, printUrl, printView;
   const printTitle = snapshot.doc.title || "剧本";
   let fallbackTimer;
   let done = false;
@@ -888,7 +873,8 @@ async function runSystemPrint(snapshot, prefs) {
     added.forEach((name) => document.body.classList.remove(name));
     pageStyle?.remove();
     host?.remove();
-    if (document.title === printTitle) document.title = prevTitle;
+    if (document.title === printTitle && location.href === printUrl &&
+        document.documentElement.dataset.view === printView) document.title = prevTitle;
     window.removeEventListener("afterprint", cleanup);
     if (mql) mql.removeEventListener?.("change", onPrintMedia);
     clearTimeout(fallbackTimer);
@@ -899,6 +885,7 @@ async function runSystemPrint(snapshot, prefs) {
     if (e && e.matches === false) cleanup();
   };
   try {
+    fallbackTimer = setTimeout(() => abort.abort(), 20_000);
     const root = snapshot.main.cloneNode(true);
     applyCreditsPref(root, Boolean(prefs.credits));
     if (prefs.analysis && snapshot.analysis) {
@@ -949,9 +936,14 @@ async function runSystemPrint(snapshot, prefs) {
         #pia-print-host { display: block !important; position: static; width: auto; z-index: auto; }
       }`;
     document.head.appendChild(pageStyle);
-    showExportProgress("正在准备打印…");
-    await waitForPaint(root);
+    showExportProgress("正在准备打印…", { onCancel: () => abort.abort() });
+    await waitForPaint(root, abort.signal);
     hideExportProgress();
+    clearTimeout(fallbackTimer);
+    if (abort.signal.aborted) throw new ExportCancelledError();
+    printUrl = location.href;
+    printView = document.documentElement.dataset.view;
+    prevTitle = document.title;
     document.title = printTitle;
     window.addEventListener("afterprint", cleanup);
     mql?.addEventListener?.("change", onPrintMedia);
@@ -959,9 +951,10 @@ async function runSystemPrint(snapshot, prefs) {
     window.print();
     await finished;
   } catch (error) {
-    console.error("[system-print]", error);
     hideExportProgress();
     cleanup();
+    if (abort.signal.aborted) return showExportProgress("已取消打印", 1400);
+    console.error("[system-print]", error);
     showExportProgress("系统打印失败,请重试", 3000);
   }
 }

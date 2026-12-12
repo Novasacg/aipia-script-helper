@@ -1,3 +1,5 @@
+import { generationInput } from "../http/generation-input.ts";
+import { redactSecrets } from "../core/llm-transport.ts";
 import { Hono } from "hono";
 import { modelRateLimiter } from "../http/rate-limit.ts";
 import type { AppDeps, AppEnv } from "../http/context.ts";
@@ -14,7 +16,7 @@ import {
 import { recordAction } from "../http/audit.ts";
 import { consumeQuota, getUsedToday, refundQuota } from "../core/quota.ts";
 import { loadScript } from "../core/script-service.ts";
-import { ScriptUnavailableError } from "../core/script-lifecycle.ts";
+import { captureScriptGeneration, ScriptUnavailableError } from "../core/script-lifecycle.ts";
 import {
   loadReviewCacheState,
   persistReviewCache,
@@ -25,6 +27,8 @@ import { configForTask } from "../core/settings.ts";
 import { analysisView, scriptReviewView } from "../http/views.ts";
 import { streamAnalysis, type AnalysisResult } from "../http/analysis-stream.ts";
 import type { AnalysisDoc, ScriptReviewDoc } from "../types.ts";
+
+type SharedResult<T> = T & { fromCache?: true };
 
 class AnalysisQuotaError extends Error {
   readonly slug: string;
@@ -40,8 +44,8 @@ export function analysisRoutes(deps: AppDeps): Hono<AppEnv> {
   const { store, config } = deps;
   const limiter = modelRateLimiter("analysis");
   const reviewLimiter = modelRateLimiter("review");
-  const inflight = new Map<string, AnalysisFlight<AnalysisDoc, AnalysisDraft>>();
-  const reviewInflight = new Map<string, AnalysisFlight<ScriptReviewDoc>>();
+  const inflight = new Map<string, AnalysisFlight<SharedResult<AnalysisDoc>, AnalysisDraft>>();
+  const reviewInflight = new Map<string, AnalysisFlight<SharedResult<ScriptReviewDoc>>>();
 
   app.get("/:id", async (c) => {
     const doc = await loadScript(store, c.req.param("id"));
@@ -52,14 +56,17 @@ export function analysisRoutes(deps: AppDeps): Hono<AppEnv> {
   });
 
   app.post("/:id", limiter, async (c) => {
-    const doc = await loadScript(store, c.req.param("id"));
+    const body = await generationInput(c);
+    if (!body) return c.json({ error: "请提供有效的 JSON 对象和正确的字段类型" }, 400);
+    const generation = await captureScriptGeneration(store, c.req.param("id"));
+    const doc = await loadScript(store, generation.id);
     if (!doc) return c.json({ error: "未找到该剧本" }, 404);
-    const body = await c.req.json().catch(() => ({}));
     const force = body.force === true;
     const llmConfig = await configForTask(store, config, "analysis");
     const cacheIdentity = await analysisCacheIdentity(doc);
-    const key = cacheIdentity.key;
+    const key = generation.epoch + ":" + cacheIdentity.key;
 
+    if (cacheIdentity.epoch !== generation.epoch) return c.json({ error: "剧本已更新" }, 404);
     const cached = await loadAnalysisCacheState(store, cacheIdentity, { migrate: !force });
     if (!cached.scriptCurrent) return c.json({ error: "未找到该剧本" }, 404);
     if (!force && cached.doc) return c.json({ ...analysisView(cached.doc), fromCache: true });
@@ -72,12 +79,23 @@ export function analysisRoutes(deps: AppDeps): Hono<AppEnv> {
     // 发起新任务前先做一次只读额度预检,防止已耗尽额度的用户把并发进来的其他用户拖进共享 429 失败
     if (!identity.isAdmin && userLimit > 0 && !inflight.has(key)) {
       const used = await getUsedToday(store, identity.slug, "analyze");
-      if (used >= userLimit) {
+      if (used >= userLimit && !inflight.has(key)) {
+        if (!force) {
+          const latest = await loadAnalysisCacheState(store, cacheIdentity);
+          if (latest.doc) return c.json({ ...analysisView(latest.doc), fromCache: true });
+        }
         return c.json({ error: `今日剧本分析已达上限(${used}/${userLimit}),请明天再试` }, 429);
       }
     }
 
-    const generate = async (sharedSignal: AbortSignal, publish: (draft: AnalysisDraft) => void): Promise<AnalysisDoc> => {
+    const generate = async (sharedSignal: AbortSignal, publish: (draft: AnalysisDraft) => void): Promise<SharedResult<AnalysisDoc>> => {
+      // 额度预检期间上一份共享请求可能已完成。登记之后、扣费之前再次查缓存。
+      if (!force) {
+        const latest = await loadAnalysisCacheState(store, cacheIdentity);
+        if (!latest.scriptCurrent) throw new ScriptUnavailableError();
+        if (latest.doc) return { ...latest.doc, fromCache: true };
+      }
+      sharedSignal.throwIfAborted();
       let quotaDay = "";
       let charged = false;
       if (!identity.isAdmin) {
@@ -97,6 +115,8 @@ export function analysisRoutes(deps: AppDeps): Hono<AppEnv> {
           store,
           cacheIdentity,
           await analyzeScript(doc, llmConfig, undefined, sharedSignal, publish),
+          generation,
+          sharedSignal,
         );
         // 审计是 best-effort，且同一共享生成只记录一次；不延长请求关键路径。
         void recordAction(store, c, "analyze", `${doc.title}(${doc.id})`);
@@ -117,7 +137,8 @@ export function analysisRoutes(deps: AppDeps): Hono<AppEnv> {
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
           const result = await runAnalysisSingleFlight(inflight, key, generate, signal, preview);
-          return { data: analysisView(result) };
+          const data = analysisView(result);
+          return { data: result.fromCache ? { ...data, fromCache: true } : data };
         } catch (error) {
           if (error instanceof AnalysisQuotaError) {
             // 并发订阅了其他用户的超额请求时，用自己的额度再发起一次。
@@ -129,7 +150,7 @@ export function analysisRoutes(deps: AppDeps): Hono<AppEnv> {
           const eventId = crypto.randomUUID().slice(0, 8);
           console.error(`[analysis:${eventId}] generation failed`, {
             scriptId: doc.id, model: llmConfig.model, force, identity: identity.slug,
-          }, error);
+          }, redactSecrets(error instanceof Error ? error.message : String(error), activeLlmKey(llmConfig)).slice(0, 500));
           return { error: `分析失败,请稍后重试(事件 ${eventId})`, status: 502 };
         }
       }
@@ -151,14 +172,17 @@ export function analysisRoutes(deps: AppDeps): Hono<AppEnv> {
   });
 
   app.post("/:id/review", reviewLimiter, async (c) => {
-    const doc = await loadScript(store, c.req.param("id"));
+    const body = await generationInput(c);
+    if (!body) return c.json({ error: "请提供有效的 JSON 对象和正确的字段类型" }, 400);
+    const generation = await captureScriptGeneration(store, c.req.param("id"));
+    const doc = await loadScript(store, generation.id);
     if (!doc) return c.json({ error: "未找到该剧本" }, 404);
-    const body = await c.req.json().catch(() => ({}));
     const force = body.force === true;
     const llmConfig = await configForTask(store, config, "review");
     const cacheIdentity = await reviewCacheIdentity(doc);
-    const key = cacheIdentity.key;
+    const key = `${generation.epoch}:${cacheIdentity.key}`;
 
+    if (cacheIdentity.epoch !== generation.epoch) return c.json({ error: "剧本已更新" }, 404);
     const cached = await loadReviewCacheState(store, cacheIdentity, { migrate: !force });
     if (!cached.scriptCurrent) return c.json({ error: "未找到该剧本" }, 404);
     if (!force && cached.doc) return c.json({ ...scriptReviewView(cached.doc), fromCache: true });
@@ -170,12 +194,23 @@ export function analysisRoutes(deps: AppDeps): Hono<AppEnv> {
     const userLimit = identity.isAdmin ? 0 : (identity.analysisLimit ?? llmConfig.dailyAnalysisLimit);
     if (!identity.isAdmin && userLimit > 0 && !reviewInflight.has(key)) {
       const used = await getUsedToday(store, identity.slug, "analyze");
-      if (used >= userLimit) {
+      if (used >= userLimit && !reviewInflight.has(key)) {
+        if (!force) {
+          const latest = await loadReviewCacheState(store, cacheIdentity);
+          if (latest.doc) return c.json({ ...scriptReviewView(latest.doc), fromCache: true });
+        }
         return c.json({ error: `今日剧本分析与评估已达上限(${used}/${userLimit}),请明天再试` }, 429);
       }
     }
 
-    const generate = async (sharedSignal: AbortSignal): Promise<ScriptReviewDoc> => {
+    const generate = async (sharedSignal: AbortSignal): Promise<SharedResult<ScriptReviewDoc>> => {
+      // 额度预检期间上一份共享请求可能已完成。登记之后、扣费之前再次查缓存。
+      if (!force) {
+        const latest = await loadReviewCacheState(store, cacheIdentity);
+        if (!latest.scriptCurrent) throw new ScriptUnavailableError();
+        if (latest.doc) return { ...latest.doc, fromCache: true };
+      }
+      sharedSignal.throwIfAborted();
       let quotaDay = "";
       let charged = false;
       if (!identity.isAdmin) {
@@ -195,6 +230,8 @@ export function analysisRoutes(deps: AppDeps): Hono<AppEnv> {
           store,
           cacheIdentity,
           await reviewScript(doc, llmConfig, undefined, sharedSignal),
+          generation,
+          sharedSignal,
         );
         void recordAction(store, c, "review", `${doc.title}(${doc.id})·AI率${result.aiRate}%/评分${result.score.overall}`);
         return result;
@@ -213,7 +250,8 @@ export function analysisRoutes(deps: AppDeps): Hono<AppEnv> {
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         const result = await runAnalysisSingleFlight(reviewInflight, key, generate, c.req.raw.signal);
-        return c.json(scriptReviewView(result));
+        const view = scriptReviewView(result);
+        return c.json(result.fromCache ? { ...view, fromCache: true } : view);
       } catch (error) {
         if (error instanceof AnalysisQuotaError) {
           if (error.slug !== identity.slug && attempt === 0) continue;
@@ -226,7 +264,7 @@ export function analysisRoutes(deps: AppDeps): Hono<AppEnv> {
           model: llmConfig.model,
           force,
           identity: identity.slug,
-        }, error);
+        }, redactSecrets(error instanceof Error ? error.message : String(error), activeLlmKey(llmConfig)).slice(0, 500));
         return c.json({ error: `评估失败,请稍后重试(事件 ${eventId})` }, 502);
       }
     }

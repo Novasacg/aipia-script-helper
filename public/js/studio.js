@@ -1,10 +1,10 @@
-import { askConfirm, closeModal, openModal, wireModalDialog } from "./dialog.js?v=5";
+import { askConfirm, closeModal, openModal, wireModalDialog } from "./dialog.js?v=6";
 import { initThemeToggle } from "./theme.js?v=7";
-import { openVoicePicker } from "./voice-picker.js?v=10";
-import { element as h, span, action, choices } from "./studio-dom.js?v=1";
-import { createCanvasLayer, setPlayButton } from "./studio-canvas.js?v=2";
-import { getAnyTokens, isSessionStorageKey } from "./session.js?v=3";
-import { HttpError } from "./http.js?v=1";
+import { openVoicePicker } from "./voice-picker.js?v=11";
+import { element as h, span, action, choices } from "./studio-dom.js?v=2";
+import { createCanvasLayer, setPlayButton } from "./studio-canvas.js?v=3";
+import { getAnyTokens, isSessionStorageKey } from "./session.js?v=4";
+import { HttpError, readJsonResponse } from "./http.js?v=2";
 
 /**
  * 有声剧制作台(只给管理员)。一本剧本一个工程,画布 = 场次框(句子卡片)+ 风格节点 + 成品节点 + 连线。
@@ -20,6 +20,11 @@ const SCENE_STEP = SCENE_W + NODE_LANE;
 const SCENE_X0 = NODE_LANE;
 const FRAME_SEC = 0.024;
 const POLL_MS = 2500;
+// 与 core/studio.ts 的画布上限和 routes/studio.ts 的显式 pids 批量上限一致。
+const MAX_NODES = 500;
+const MAX_EDGES = 3000;
+const MAX_BATCH_PIDS = 3000;
+const MAX_AUDIO_BYTES = 64 * 1024 * 1024;
 const ENERGY_LABELS = { low: "低(收着)", mid: "中", high: "高(激烈)" };
 const STATUS = {
   missing: { icon: "·", label: "未合成" },
@@ -55,11 +60,18 @@ async function req(path, { method = "GET", body, raw = false, keepalive = false,
     if (authToken !== token) throw new DOMException("会话已切换", "AbortError");
     return res;
   }
-  const data = await res.json().catch(() => ({}));
+  const data = await readJsonResponse(res);
   if (authToken !== token) throw new DOMException("会话已切换", "AbortError");
   if (!res.ok) {
     if (!allowAuthError && authToken && (res.status === 401 || res.status === 403)) {
       enterGate("管理员会话已失效，请重新登录。");
+    }
+    if ([400, 413].includes(res.status) && /\/(canvas|synthesize|lines)$/.test(path)) {
+      const limit = path.endsWith("/canvas") ? `画布上限为 ${MAX_NODES} 个节点、${MAX_EDGES} 条连线和 512 KiB`
+        : `一次最多指定 ${MAX_BATCH_PIDS} 句，请缩小范围后重试`;
+      if (res.status === 413 || !data.error || /最多|过大|太大|超限/.test(data.error)) {
+        throw new HttpError(res.status, [data.error, limit].filter(Boolean).join("。"));
+      }
     }
     throw new HttpError(res.status, data.error || `HTTP ${res.status}`, data.code || "");
   }
@@ -78,6 +90,14 @@ function toast(message, ms = 4000, role = "status") {
 }
 const fail = (error) => toast(error instanceof Error ? error.message : String(error), 6000, "alert");
 
+const handle = (action) => async (...args) => {
+  try {
+    await action(...args);
+  } catch (error) {
+    if (error.name !== "AbortError") fail(error);
+  }
+};
+
 for (const dialog of document.querySelectorAll(".studio-dialog")) {
   wireModalDialog(dialog);
   for (const button of dialog.querySelectorAll("[data-close]")) button.onclick = () => closeModal(dialog);
@@ -87,7 +107,7 @@ initThemeToggle($("studio-theme-toggle"), false);
 
 // —— 工程列表 ——
 
-async function showHome(projects) {
+function showHome(projects) {
   $("home").hidden = false;
   document.title = "有声剧制作台 - 走本记";
   const list = $("project-list");
@@ -96,17 +116,17 @@ async function showHome(projects) {
     hint(`${fmtTime(p.updatedAt)} 更新 · 累计合成 ${p.stats.takes} 遍 / ${p.stats.units} 字${p.job ? ` · 合成任务 ${jobStateLabel(p.job.state)} ${p.job.done}/${p.job.total}` : ""}`),
     h("button", { class: "link danger-link", "data-delete": p.scriptId, "data-title": p.title }, "删除工程")));
   list.replaceChildren(...(cards.length ? cards : [hint("还没有工程。点「新建工程」从书架里挑一本剧本。")]));
-  list.onclick = async (e) => {
+  list.onclick = handle(async (e) => {
     const btn = e.target.closest("[data-delete]");
     if (!btn) return;
     if (!await askConfirm({ title: "删除工程", body: `将删除「${btn.dataset.title}」的全部版本和导出记录。剧本会保留。`, confirmLabel: "删除工程", danger: true })) return;
+    await req(`/${encodeURIComponent(btn.dataset.delete)}`, { method: "DELETE" });
     try {
-      await req(`/${encodeURIComponent(btn.dataset.delete)}`, { method: "DELETE" });
       showHome((await req("")).projects);
     } catch (error) {
-      fail(error);
+      fail(`工程已删除，但列表刷新失败，${error.message}`);
     }
-  };
+  });
   const dialog = $("new-dialog");
   let candidates = [];
   const renderCandidates = () => {
@@ -117,7 +137,7 @@ async function showHome(projects) {
     $("candidate-list").replaceChildren(...(buttons.length ? buttons : [hint("书架上没有符合的剧本。")]));
   };
   $("new-filter").oninput = renderCandidates;
-  $("btn-new").onclick = async () => {
+  $("btn-new").onclick = handle(async () => {
     $("new-filter").value = "";
     openModal(dialog, { focusEl: $("new-filter") });
     $("candidate-list").replaceChildren(hint("读取书架…"));
@@ -127,8 +147,8 @@ async function showHome(projects) {
     } catch (error) {
       $("candidate-list").replaceChildren(h("p", { class: "error" }, error.message));
     }
-  };
-  $("candidate-list").onclick = async (e) => {
+  });
+  $("candidate-list").onclick = handle(async (e) => {
     const btn = e.target.closest("[data-id]");
     if (!btn) return;
     btn.disabled = true;
@@ -140,7 +160,7 @@ async function showHome(projects) {
       btn.disabled = false;
       fail(error);
     }
-  };
+  });
 }
 
 /** 本机阅读页「角色音色」里为这本选过的声音和语速(见 public/js/voices.js) */
@@ -186,7 +206,8 @@ const S = {
   pollFailures: 0,
   saveTimer: 0,
   busy: new Set(),
-  savingLines: new Set(),
+  savingLines: new Map(),
+  audioBytes: 0,
 };
 
 const vp = () => S.canvas.viewport;
@@ -199,8 +220,14 @@ let canvasStructDirtyRev = 0;
 let canvasStructSavedRev = 0;
 let canvasViewportDirtyRev = 0;
 let canvasViewportSavedRev = 0;
-let savedCanvas;
+let savedCanvasRevision;
 let pendingCanvasSave;
+let canvasProblem = "";
+let roleProblem = false;
+let pendingSource = null;
+let terminalProblem = false;
+let focusedLine = null;
+let playingLine = null;
 
 /** 按 pid 暂存未保存的逐句草稿,切句/轮询不丢编辑内容,并只记录用户实际编辑过的字段 */
 const lineDrafts = new Map(); // pid -> { values: Record<string, string>, fields: Set<string>, rev: number }
@@ -215,7 +242,10 @@ async function openProject(id) {
   canvasViewportDirtyRev = canvasViewportSavedRev = 0;
   lineDrafts.clear();
   S.savingLines.clear();
-  S.canvas = null;
+  S.canvas = S.view = null;
+  canvasProblem = "";
+  roleProblem = terminalProblem = false;
+  pendingSource = focusedLine = playingLine = null;
   S.id = id;
   $("studio").hidden = false;
   if (!await refresh()) return;
@@ -227,7 +257,7 @@ async function openProject(id) {
 }
 
 /** 拉一遍工程;本地无结构改动时合并服务端画布(保留本地视口),避免多端协作时旧缓存覆盖新节点 */
-async function refresh() {
+async function refresh({ terminal = false, discardRevision } = {}) {
   if (pageSuspended || !S.id) return false;
   const seq = ++refreshSequence;
   let view;
@@ -247,11 +277,19 @@ async function refresh() {
     for (const dialog of document.querySelectorAll("dialog[open]")) closeModal(dialog);
     $("studio").hidden = true;
     history.replaceState(null, "", "/studio.html");
-    await showHome((await req("")).projects);
+    showHome((await req("")).projects);
     fail("没有这个工程");
     return false;
   }
   if (seq !== refreshSequence) return false;
+  // 旧服务端或并发的完整读取也可能正好跨过任务结束时刻。
+  if (!terminal && workFinished(S.view, view)) return refreshTerminal(discardRevision);
+  if (discardRevision !== undefined && discardRevision === canvasStructDirtyRev) {
+    canvasStructSavedRev = discardRevision;
+    canvasProblem = "";
+    inspectorKey = "";
+  }
+  terminalProblem = false;
   const live = new Set(view.lines.flatMap((line) => line.takes.map((take) => take.id)));
   if (S.player && !live.has(S.player.takeId)) stopPlayer();
   for (const id of S.takeUrls.keys()) if (!live.has(id)) releaseTake(id);
@@ -259,20 +297,20 @@ async function refresh() {
   S.lines = new Map(view.lines.map((l) => [l.pid, l]));
   S.order = view.lines.map((l) => l.pid);
   S.roleColors = new Map(view.script.roles.map((r) => [r.name, r.colorIndex]));
-  for (const pid of [...lineDrafts.keys()]) if (!S.lines.has(pid)) lineDrafts.delete(pid);
+  for (const pid of lineDrafts.keys()) if (!S.lines.has(pid)) lineDrafts.delete(pid);
   if (!S.canvas) {
-    savedCanvas = view.project.canvas;
-    S.canvas = structuredClone(savedCanvas);
+    savedCanvasRevision = view.project.canvasRev ?? 0;
+    S.canvas = structuredClone(view.project.canvas);
     if (layoutDefaults()) saveCanvasSoon({ structural: true });
-  } else if (canvasStructDirtyRev === canvasStructSavedRev && !drag) {
+  } else if (canvasStructDirtyRev === canvasStructSavedRev && !drag && (view.project.canvasRev ?? 0) >= savedCanvasRevision) {
     // 无本地结构待存改动时同步服务端节点/连线/场次位置,只保留本地当前视口
-    savedCanvas = view.project.canvas;
-    S.canvas = { ...structuredClone(savedCanvas), viewport: S.canvas.viewport };
+    savedCanvasRevision = view.project.canvasRev ?? 0;
+    S.canvas = { ...structuredClone(view.project.canvas), viewport: S.canvas.viewport };
     if (layoutDefaults()) saveCanvasSoon({ structural: true });
   } else if (layoutDefaults()) {
     saveCanvasSoon({ structural: true });
   }
-  for (const pid of [...S.selected]) if (!S.lines.has(pid)) S.selected.delete(pid);
+  for (const pid of S.selected) if (!S.lines.has(pid)) S.selected.delete(pid);
   if (!S.selected.size) S.anchor = null;
   render();
   S.pollFailures = 0;
@@ -305,10 +343,82 @@ function layoutDefaults() {
   return changed;
 }
 
+const jobActive = (job) => Boolean(job?.running || job?.state === "running");
+function workFinished(previous, next) {
+  return (jobActive(previous?.job) && !jobActive(next.job)) ||
+    (previous?.direction?.running && !next.direction?.running);
+}
+
+// 已看到终态后直接补读完整工程，最多重试两次，不再用旧增量无限轮询。
+async function refreshTerminal(discardRevision) {
+  clearTimeout(S.pollTimer);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const seq = refreshSequence;
+    try {
+      return await refresh({ terminal: true, discardRevision });
+    } catch (error) {
+      if (seq + 1 !== refreshSequence || pageSuspended || !S.id) return false;
+      if (attempt === 2) {
+        terminalProblem = true;
+        renderNotice();
+        fail(`任务已结束，但工程刷新失败，${error.message}`);
+        return false;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 400 * (attempt + 1)));
+      if (seq + 1 !== refreshSequence) return false;
+    }
+  }
+}
+
 function hasActiveWork() {
   const job = S.view.job;
   return (job && (job.running || job.state === "running")) ||
     S.view.lines.some((line) => line.synthesizing) || S.view.direction?.running;
+}
+
+/** 正常轮询只合并改变的行。任务收尾、导演补齐一批或结构变更时取一致的完整快照。 */
+async function pollProgress() {
+  const view = S.view;
+  if (pageSuspended || !S.id || !view) return;
+  if (view.changeSeq === undefined) return refresh();
+  const seq = refreshSequence;
+  const progress = await lineReq(`/job?since=${view.changeSeq}&lines=1`);
+  if (pageSuspended || seq !== refreshSequence || view !== S.view) return;
+  const { job, direction, inflight, lines, stats } = progress;
+  if (workFinished(view, progress)) return refreshTerminal();
+  if (progress.reset || !stats || !lines || lines.length !== progress.changedPids?.length ||
+      progress.rolesRev !== view.project.rolesRev || progress.canvasRev !== view.project.canvasRev ||
+      job?.runId !== view.job?.runId || job?.state !== view.job?.state ||
+      direction?.done !== view.direction?.done || direction?.missingLines?.length !== view.direction?.missingLines?.length ||
+      direction?.running !== view.direction?.running || (!job?.running && !direction?.running)) return refresh();
+  for (const next of lines) {
+    const line = S.lines.get(next.pid);
+    if (!line) return refresh();
+    for (const take of line.takes) if (!next.takes.some(t => t.id === take.id)) releaseTake(take.id);
+    Object.assign(line, next);
+  }
+  const active = new Set(inflight);
+  const changed = new Set(progress.changedPids);
+  for (const line of view.lines) {
+    const busy = active.has(line.pid);
+    if (line.synthesizing !== busy) {
+      line.synthesizing = busy;
+      changed.add(line.pid);
+    }
+  }
+  view.job = job;
+  view.direction = direction;
+  view.changeSeq = progress.changeSeq;
+  view.project.stats = stats;
+  S.pollFailures = 0;
+  renderToolbar();
+  if (changed.size) {
+    renderNotice();
+    patchLayer.patchLines(S, changed);
+    patchLayer.patchSceneCounts(S, changed);
+    renderInspector();
+  }
+  schedulePoll();
 }
 
 function schedulePoll(delay = POLL_MS) {
@@ -317,7 +427,7 @@ function schedulePoll(delay = POLL_MS) {
   if (pageSuspended || !S.id || !S.view || !hasActiveWork()) return;
   S.pollTimer = setTimeout(async () => {
     try {
-      await refresh();
+      await pollProgress();
     } catch (error) {
       if (error instanceof HttpError && [401, 403, 404].includes(error.status)) return;
       S.pollFailures += 1;
@@ -342,7 +452,7 @@ function renderToolbar() {
   const { project, tts, job } = S.view;
   $("tb-title").textContent = project.title;
   document.title = `${project.title} - 有声剧制作台`;
-  $("tb-source").value = project.source;
+  $("tb-source").value = pendingSource ?? project.source;
   $("tb-source").title = tts.director ? "" : "后台没开朗读导演,按导演读会回落到标注";
   renderDirectButton();
   const running = Boolean(job && (job.running || job.state === "running"));
@@ -400,6 +510,14 @@ function renderDirectButton() {
 
 function renderNotice() {
   const notes = [];
+  if (canvasProblem) {
+    notes.push(h("span", {}, canvasProblem, " ",
+      h("button", { class: "link", "data-refresh-canvas": true }, "刷新画布")));
+  }
+  if (pendingSource) notes.push(h("span", {}, "说戏来源尚未保存，已保留本地选择。 ",
+    h("button", { class: "link", "data-refresh-source": true }, "刷新说戏来源")));
+  if (terminalProblem) notes.push(h("span", {}, "任务已结束，工程尚未同步。 ",
+    h("button", { class: "link", "data-refresh-terminal": true }, "重新同步工程")));
   if (!S.view.tts.enabled) notes.push("示范朗读没开(后台「AI 模型 › 示范朗读」里开、填 Breeze Key),现在只能看不能合成。");
   if (S.view.project.scriptUpdated) notes.push(h("span", {}, "剧本重抓过:文字变了的句子会标成「已改待重合成」。", h("button", { class: "link", "data-ack": true }, "知道了")));
   if (S.view.orphans.length) notes.push(`有 ${S.view.orphans.length} 句已不在剧本里,不会导出。`);
@@ -420,6 +538,8 @@ let drag = null;
 const patchLayer = createCanvasLayer($("layer"), { statusOf, paramSummary, fmtTime, fmtDuration, sceneWidth: SCENE_W });
 function renderLayer() {
   patchLayer(S, drag?.el);
+  focusedLine = S.focus?.kind === "line" ? S.focus.id : null;
+  playingLine = S.player?.pid ?? null;
   applyViewport();
 }
 
@@ -454,13 +574,12 @@ function worldRect(el, world = $("world").getBoundingClientRect()) {
 
 function edgeTargetEl(to) {
   if (to.kind === "line") {
-    const card = $("layer").querySelector(`.line[data-pid="${CSS.escape(to.pid)}"]`);
+    const card = patchLayer.lineElement(to.pid);
     if (card) return card;
-    const line = S.lines.get(to.pid);
-    return line ? $("layer").querySelector(`.scene[data-scene="${CSS.escape(line.sceneId)}"] .scene-head`) : null;
+    return patchLayer.sceneHead(S.lines.get(to.pid)?.sceneId);
   }
-  if (to.kind === "scene") return $("layer").querySelector(`.scene[data-scene="${CSS.escape(to.id)}"] .scene-head`);
-  return $("layer").querySelector(`.node[data-node="${CSS.escape(to.id)}"]`);
+  if (to.kind === "scene") return patchLayer.sceneHead(to.id);
+  return patchLayer.nodeElement(to.id);
 }
 
 function updateEdgeFocus() {
@@ -476,15 +595,20 @@ function drawEdges() {
   cancelAnimationFrame(edgeFrame);
   edgeFrame = requestAnimationFrame(() => {
     const world = $("world").getBoundingClientRect();
+    const rects = new Map();
+    const rect = (el) => {
+      if (!rects.has(el)) rects.set(el, worldRect(el, world));
+      return rects.get(el);
+    };
     const segments = [];
     let maxX = 0;
     let maxY = 0;
     for (const edge of S.canvas.edges) {
-      const fromEl = $("layer").querySelector(`.node[data-node="${CSS.escape(edge.from)}"]`);
+      const fromEl = patchLayer.nodeElement(edge.from);
       const toEl = edgeTargetEl(edge.to);
       if (!fromEl || !toEl) continue;
-      const a = worldRect(fromEl, world);
-      const b = worldRect(toEl, world);
+      const a = rect(fromEl);
+      const b = rect(toEl);
       const right = b.x > a.x + a.w / 2;
       const x1 = right ? a.x + a.w : a.x;
       const y1 = a.y + Math.min(a.h / 2, 24);
@@ -541,7 +665,8 @@ function renderInspector(force = false) {
   // 同一句只刷新状态和版本,不冲掉正在改的输入框;导演刚排好这句、又没在改,才整块重画
   if (!force && key === inspectorKey && f.kind === "line") {
     const line = S.lines.get(f.id);
-    if (lineSig(line) === inspectorSig || lineDrafts.has(f.id) || inspectorDirty(el) || el.contains(document.activeElement)) {
+    const lockChanged = el.querySelector('[data-field="locked"]').defaultChecked !== line.locked;
+    if (!lockChanged && (lineSig(line) === inspectorSig || lineDrafts.has(f.id) || inspectorDirty(el) || el.contains(document.activeElement))) {
       el.querySelector(".insp-status").replaceWith(statusBadge(line));
       const next = takeSignature(line);
       if (next !== takesSig) {
@@ -628,10 +753,7 @@ function lineBaselineValues(line) {
 }
 
 function hasUnsavedDrafts() {
-  for (const [pid, draft] of lineDrafts) {
-    if (draft.fields.size && !S.lines.get(pid)?.locked) return true;
-  }
-  return false;
+  return Boolean(S.id && (lineDrafts.size || roleProblem || pendingSource !== null || canvasStructDirtyRev > canvasStructSavedRev));
 }
 
 function syncDraftBadge(panelEl, pid) {
@@ -649,7 +771,7 @@ function reconcileLineDraft(pid, line) {
   const entry = lineDrafts.get(pid);
   if (!entry || !line) return;
   const base = lineBaselineValues(line);
-  for (const name of [...entry.fields]) {
+  for (const name of entry.fields) {
     if (entry.values[name] === base[name]) {
       entry.fields.delete(name);
       delete entry.values[name];
@@ -685,7 +807,7 @@ function lineInspector(line) {
   const o = line.overrides;
   const e = line.effective;
   const disabled = line.locked;
-  const draft = !disabled ? lineDrafts.get(line.pid) ?? null : null;
+  const draft = lineDrafts.get(line.pid) ?? null;
   const hasDraft = Boolean(draft?.fields.size);
   const base = lineBaselineValues(line);
   const area = (name, rows, value, placeholder) => {
@@ -818,14 +940,16 @@ function renderSelbar() {
 }
 
 function setSelection(pids, focusPid = null) {
+  const previous = S.selected;
   S.selected = new Set(pids);
   if (!S.selected.size) S.anchor = null;
   if (focusPid) S.focus = { kind: "line", id: focusPid };
-  for (const card of $("layer").querySelectorAll(".line")) {
-    card.querySelector(".line-main").setAttribute("aria-pressed", String(S.selected.has(card.dataset.pid)));
-    card.classList.toggle("selected", S.selected.has(card.dataset.pid));
-    card.classList.toggle("focused", S.focus?.kind === "line" && S.focus.id === card.dataset.pid);
-  }
+  const nextFocus = S.focus?.kind === "line" ? S.focus.id : null;
+  const changed = new Set([focusedLine, nextFocus]);
+  for (const pid of previous) if (!S.selected.has(pid)) changed.add(pid);
+  for (const pid of S.selected) if (!previous.has(pid)) changed.add(pid);
+  patchLayer.patchLines(S, changed);
+  focusedLine = nextFocus;
   renderLayerFocus();
   renderSelbar();
   renderInspector();
@@ -890,14 +1014,14 @@ async function saveCanvas({ reload = false, keepalive = false } = {}) {
   const viewportOnly = targetStructRev <= canvasStructSavedRev;
   if (viewportOnly && targetViewportRev <= canvasViewportSavedRev && !reload) return;
   const canvas = S.canvas;
-  const snapshot = structuredClone(canvas);
+  const snapshot = viewportOnly ? { viewport: { ...canvas.viewport } } : structuredClone(canvas);
   const writeSeq = ++canvasWriteSeq;
   const projectPath = `/${encodeURIComponent(S.id)}/canvas`;
   const write = () => {
     if (canvas !== S.canvas || (pageSuspended && !keepalive)) return;
     const payload = viewportOnly
       ? { canvas: snapshot, viewportOnly: true, clientSession: canvasClientSession, clientSeq: writeSeq }
-      : { canvas: snapshot, clientSession: canvasClientSession, clientSeq: writeSeq };
+      : { canvas: snapshot, baseRevision: savedCanvasRevision, clientSession: canvasClientSession, clientSeq: writeSeq };
     const useKeepalive = keepalive && new Blob([JSON.stringify(payload)]).size <= 60_000;
     return req(projectPath, { method: "PUT", body: payload, keepalive: useKeepalive });
   };
@@ -908,11 +1032,7 @@ async function saveCanvas({ reload = false, keepalive = false } = {}) {
     response = await saved;
   } catch (error) {
     if (!viewportOnly && canvas === S.canvas && targetStructRev === canvasStructDirtyRev) {
-      resetGestures();
-      S.canvas = { ...structuredClone(savedCanvas), viewport: S.canvas.viewport };
-      layoutDefaults();
-      canvasStructDirtyRev = canvasStructSavedRev;
-      inspectorKey = "";
+      canvasProblem = error.status === 409 ? "画布版本冲突，已保留本地修改，尚未保存。" : `画布未保存，已保留修改。${error.message}`;
       render();
     }
     throw error;
@@ -922,7 +1042,9 @@ async function saveCanvas({ reload = false, keepalive = false } = {}) {
   if (!response || response.stale || canvas !== S.canvas || (pageSuspended && !keepalive)) return;
   if (!viewportOnly && targetStructRev >= canvasStructSavedRev) {
     canvasStructSavedRev = targetStructRev;
-    savedCanvas = response.canvas ?? snapshot;
+    savedCanvasRevision = response.revision ?? savedCanvasRevision;
+    canvasProblem = "";
+    renderNotice();
   }
   if (targetViewportRev >= canvasViewportSavedRev) {
     canvasViewportSavedRev = targetViewportRev;
@@ -932,13 +1054,22 @@ async function saveCanvas({ reload = false, keepalive = false } = {}) {
 
 function linkLines(nodeId, pids) {
   const have = new Set(S.canvas.edges.filter((e) => e.from === nodeId && e.to.kind === "line").map((e) => e.to.pid));
-  for (const pid of pids) if (!have.has(pid)) S.canvas.edges.push({ id: randomId("e"), from: nodeId, to: { kind: "line", pid } });
+  const additions = Array.from(new Set(pids)).filter((pid) => !have.has(pid));
+  checkEdges(additions.length);
+  for (const pid of additions) S.canvas.edges.push({ id: randomId("e"), from: nodeId, to: { kind: "line", pid } });
+}
+
+function checkEdges(count) {
+  if (S.canvas.edges.length + count > MAX_EDGES) throw new Error(`画布最多 ${MAX_EDGES} 条连线，请减少选择或先断开部分连线`);
 }
 
 function newStyleNode(pids) {
-  const first = S.lines.get(S.order.find((p) => pids.includes(p)));
+  if (S.canvas.nodes.length >= MAX_NODES) throw new Error(`画布最多 ${MAX_NODES} 个节点`);
+  checkEdges(pids.length);
+  const targets = new Set(pids);
+  const first = S.lines.get(S.order.find((p) => targets.has(p)));
   const scenePos = S.canvas.scenes[first?.sceneId] ?? { x: SCENE_X0, y: 60 };
-  const card = first && $("layer").querySelector(`.line[data-pid="${CSS.escape(first.pid)}"]`);
+  const card = first && patchLayer.lineElement(first.pid);
   const x = scenePos.x - NODE_LANE + 40;
   let y = card ? worldRect(card).y : scenePos.y;
   // 这条道上同一高度已有节点:往下错开
@@ -994,8 +1125,10 @@ async function previewVoice(voice, _kind, setStatus) {
 
 function releaseTake(takeId) {
   if (S.player?.takeId === takeId) stopPlayer();
-  const url = S.takeUrls.get(takeId);
-  if (url) URL.revokeObjectURL(url);
+  const cached = S.takeUrls.get(takeId);
+  if (!cached) return;
+  URL.revokeObjectURL(cached.url);
+  S.audioBytes -= cached.size;
   S.takeUrls.delete(takeId);
 }
 
@@ -1065,28 +1198,32 @@ addEventListener("pagehide", () => {
 addEventListener("pageshow", (event) => {
   pageSuspended = false;
   if (event.persisted) checkStoredSession();
-  if (event.persisted && S.id) openProject(S.id).catch(fail);
+  if (event.persisted && S.id) refresh().catch(fail);
 });
 
+function trimAudioCache() {
+  for (const id of S.takeUrls.keys()) {
+    if (S.takeUrls.size <= 60 && S.audioBytes <= MAX_AUDIO_BYTES) break;
+    if (id !== S.player?.takeId) releaseTake(id);
+  }
+}
+
 async function takeUrl(takeId, sequence) {
-  if (S.takeUrls.has(takeId)) {
-    const cached = S.takeUrls.get(takeId);
+  const cached = S.takeUrls.get(takeId);
+  if (cached) {
     S.takeUrls.delete(takeId);
     S.takeUrls.set(takeId, cached);
-    return cached;
+    return cached.url;
   }
-  const res = await req(`/${encodeURIComponent(S.id)}/takes/${encodeURIComponent(takeId)}`, { raw: true });
+  const controller = new AbortController();
+  S.player.controller = controller;
+  const res = await lineReq(`/takes/${encodeURIComponent(takeId)}`, { raw: true, signal: controller.signal });
   const blob = await res.blob();
-  if (sequence !== playbackSequence) return null;
+  if (sequence !== playbackSequence || controller.signal.aborted) return null;
   const url = URL.createObjectURL(blob);
-  S.takeUrls.set(takeId, url);
-  if (S.takeUrls.size > 60) {
-    for (const id of S.takeUrls.keys()) {
-      if (id === S.player?.takeId) continue;
-      releaseTake(id);
-      break;
-    }
-  }
+  S.takeUrls.set(takeId, { url, size: blob.size });
+  S.audioBytes += blob.size;
+  trimAudioCache();
   return url;
 }
 
@@ -1096,21 +1233,20 @@ function stopPlayer() {
   S.player = null;
   S.chainToken = null;
   if (p) {
+    p.controller?.abort();
+    p.cancel?.();
     p.audio?.pause();
     clearTimeout(p.timer);
     p.wake?.();
   }
+  trimAudioCache();
   refreshPlayMarks();
 }
 
 function refreshPlayMarks() {
-  for (const card of $("layer").querySelectorAll(".line")) {
-    const on = S.player?.pid === card.dataset.pid;
-    card.classList.toggle("playing", on);
-    const btn = card.querySelector(".play");
-    const line = S.lines.get(card.dataset.pid);
-    if (line) setPlayButton(btn, on, `第 ${line.index} 段`);
-  }
+  const next = S.player?.pid ?? null;
+  patchLayer.patchLines(S, [playingLine, next]);
+  playingLine = next;
   for (const li of $("inspector").querySelectorAll(".take")) {
     setPlayButton(li.querySelector(".play"), S.player?.takeId === li.dataset.take, `版本 ${li.querySelector("strong").textContent}`);
   }
@@ -1120,22 +1256,33 @@ function refreshPlayMarks() {
 /** 音量:HTML 音频只能调小;调大的在导出时才生效 */
 const gainOf = (db) => Math.min(1, 10 ** ((db ?? 0) / 20));
 
-async function playTake(pid, takeId, { chain = false, volumeDb = 0 } = {}) {
+async function playTake(takeId, volumeDb = 0) {
   const sequence = playbackSequence;
   const url = await takeUrl(takeId, sequence);
-  if (!url || sequence !== playbackSequence) return false;
+  if (!url || sequence !== playbackSequence) return "stopped";
   const audio = new Audio(url);
   audio.volume = gainOf(volumeDb);
-  Object.assign(S.player, { audio, chain, timer: 0 });
+  const player = S.player;
+  player.audio = audio;
   refreshPlayMarks();
-  // 播完时浏览器先发 pause 再发 ended:pause 时看 ended 分辨是播完还是被停
-  const done = new Promise((resolve) => {
-    audio.onended = () => resolve(true);
-    audio.onpause = () => resolve(audio.ended);
-    audio.onerror = () => resolve(false);
+  const result = await new Promise((resolve) => {
+    const finish = (reason) => {
+      audio.onended = audio.onpause = audio.onerror = null;
+      player.cancel = null;
+      resolve(reason);
+    };
+    player.cancel = () => finish("stopped");
+    audio.onended = () => finish("ended");
+    audio.onpause = () => finish(audio.error ? "error" : audio.ended ? "ended" : "stopped");
+    audio.onerror = () => finish("error");
+    audio.play().catch(() => finish("error"));
   });
-  await audio.play();
-  return done;
+  if (sequence !== playbackSequence) return "stopped";
+  if (result === "error") {
+    releaseTake(takeId);
+    fail("音频解码或播放失败，请重试。若仍失败，请切换版本或重新合成。");
+  }
+  return result;
 }
 
 async function playOne(pid, takeId) {
@@ -1145,7 +1292,7 @@ async function playOne(pid, takeId) {
   S.player = { pid, takeId };
   const sequence = playbackSequence;
   try {
-    await playTake(pid, takeId);
+    await playTake(takeId);
     if (sequence === playbackSequence) stopPlayer();
   } catch (error) {
     if (sequence !== playbackSequence) return;
@@ -1171,17 +1318,19 @@ async function playChain(fromPid) {
     const line = S.lines.get(pid);
     if (!line?.selected) continue;
     S.player = { pid, takeId: line.selected, audio: null, chain: true, timer: 0 };
+    trimAudioCache();
     refreshPlayMarks();
-    revealCard($("layer").querySelector(`.line[data-pid="${CSS.escape(pid)}"]`));
+    revealCard(patchLayer.lineElement(pid));
     await new Promise((resolve) => {
       S.player.wake = resolve;
       S.player.timer = setTimeout(resolve, pid === S.order[start] ? 0 : line.pauseMs);
     });
     if (S.chainToken !== token || !S.player) return;
     try {
-      if (!(await playTake(pid, line.selected, { chain: true, volumeDb: line.effective?.volumeDb ?? line.overrides.volumeDb }))) break;
+      const result = await playTake(S.player.takeId, line.effective?.volumeDb ?? line.overrides.volumeDb);
+      if (result !== "ended") break;
     } catch (error) {
-      fail(error);
+      if (S.chainToken === token) fail(error);
       break;
     }
   }
@@ -1433,30 +1582,30 @@ function bindCanvas() {
   viewport.addEventListener("pointerup", end);
   viewport.addEventListener("pointercancel", end);
 
-  viewport.addEventListener("click", (e) => {
+  viewport.addEventListener("click", handle(async (e) => {
     if ((ignoreClick && e.detail > 0) || e.target.closest(".selbar")) return;
     const act = e.target.closest("[data-act]");
     const card = e.target.closest(".line");
     if (act && card && act.dataset.act === "play") {
       const line = S.lines.get(card.dataset.pid);
       if (S.player?.pid === card.dataset.pid) stopPlayer();
-      else if (line?.selected) playOne(line.pid, line.selected);
+      else if (line?.selected) await playOne(line.pid, line.selected);
       return;
     }
-    if (act && !card) return onAction(act, e);
+    if (act && !card) return onAction(act);
     if (card) return clickLine(card.dataset.pid, e);
     const nodeEl = e.target.closest(".node");
     if (nodeEl) return focusOn("node", nodeEl.dataset.node);
     const hit = e.target.closest(".edge-hit");
     if (hit) return focusOn("edge", hit.dataset.edge);
-  });
+  }));
 }
 
 // —— 动作 ——
 
 const lineReq = (path, opts) => req(`/${encodeURIComponent(S.id)}${path}`, opts);
 
-async function onAction(el, e) {
+async function onAction(el) {
   const act = el.dataset.act;
   try {
     switch (act) {
@@ -1499,14 +1648,8 @@ async function onAction(el, e) {
       case "lock-selected":
       case "unlock-selected": {
         const pids = [...S.selected];
-        const body = { pids, ...(act === "clear-selected" ? { clear: true } : { locked: act === "lock-selected" }) };
-        const result = await lineReq("/lines", { method: "PATCH", body });
-        const skippedSet = new Set(result.skipped ?? []);
-        if (act === "clear-selected") {
-          for (const pid of pids) if (!skippedSet.has(pid)) lineDrafts.delete(pid);
-        }
-        if (result.skipped.length) toast(`${result.skipped.length} 句锁定着,没改`);
-        await refresh();
+        const patch = act === "clear-selected" ? { clear: true } : { locked: act === "lock-selected" };
+        await changeLines(pids, patch);
         break;
       }
       case "deselect":
@@ -1518,41 +1661,158 @@ async function onAction(el, e) {
   } catch (error) {
     fail(error);
   }
-  void e;
+}
+
+function checkBatch(pids) {
+  if (pids && (!pids.length || pids.length > MAX_BATCH_PIDS)) {
+    throw new Error(`一次只能指定 1 至 ${MAX_BATCH_PIDS} 句，请重新选择`);
+  }
+}
+
+function trackLineWrite(pids, write) {
+  const pending = Promise.resolve().then(write).finally(() => {
+    for (const pid of pids) {
+      if (S.savingLines.get(pid) === pending) S.savingLines.delete(pid);
+    }
+    if (S.focus?.kind === "line" && pids.includes(S.focus.id) && S.view) {
+      const panel = $("inspector").querySelector(".insp");
+      const save = panel?.querySelector('[data-act="save-line"]');
+      if (save) {
+        save.disabled = Boolean(S.lines.get(S.focus.id)?.locked);
+        save.textContent = "保存修改";
+      }
+      syncDraftBadge(panel, S.focus.id);
+    }
+  });
+  for (const pid of pids) S.savingLines.set(pid, pending);
+  return pending;
+}
+
+async function waitForLines(pids) {
+  const pending = new Set(pids.map((pid) => S.savingLines.get(pid)).filter(Boolean));
+  const results = await Promise.all(pending);
+  if (results.includes(false) || pids.some((pid) => S.savingLines.has(pid))) {
+    throw new Error("有台词尚未保存成功，请检查后重试");
+  }
+}
+
+function confirmedLines(result) {
+  if (!Array.isArray(result?.lines) || !Array.isArray(result.skipped)) throw new Error("未收到逐句保存确认，请刷新核对");
+  const skipped = new Set(result.skipped);
+  return new Set(result.lines.map((line) => line.pid).filter((pid) => !skipped.has(pid)));
+}
+
+async function changeLines(pids, patch) {
+  checkBatch(pids);
+  await waitForLines(pids);
+  const discard = patch.clear || patch.locked;
+  const drafts = pids.filter((pid) => lineDrafts.has(pid));
+  if (discard && drafts.length && (patch.locked || pids.length > 1)) {
+    const label = patch.locked ? "锁定" : "清除";
+    if (!await askConfirm({
+      title: `${drafts.length} 句有未保存的修改`, body: `${label}成功后会放弃这些草稿，取消可先保存。`,
+      confirmLabel: `放弃并${label}`, danger: true,
+    })) return false;
+  }
+  const revisions = new Map(pids.map((pid) => [pid, lineDrafts.get(pid)?.rev]));
+  return trackLineWrite(pids, async () => {
+    const result = await lineReq("/lines", { method: "PATCH", body: { pids, ...patch } });
+    const confirmed = confirmedLines(result);
+    if (discard) {
+      for (const pid of pids) {
+        if (confirmed.has(pid) && revisions.get(pid) === lineDrafts.get(pid)?.rev) lineDrafts.delete(pid);
+      }
+    }
+    const skipped = pids.filter((pid) => !confirmed.has(pid)).length;
+    if (skipped) toast(`${skipped} 句锁定或未确认，已保留草稿`);
+    const refreshed = await refresh();
+    if (refreshed && S.focus?.kind === "line" && confirmed.has(S.focus.id)) renderInspector(true);
+    return refreshed && !skipped;
+  });
+}
+
+async function prepareSynthesis(targets) {
+  await waitForLines(targets);
+  const drafts = targets.filter((pid) => lineDrafts.has(pid));
+  if (drafts.length) {
+    if (!await askConfirm({
+      title: `有 ${drafts.length} 句尚未保存`, body: "合成会使用已保存的台词和设置。取消可继续编辑。",
+      confirmLabel: "先保存再合成",
+    })) return false;
+    for (const pid of drafts) {
+      if (!await saveLine(pid, { silent: true })) return false;
+    }
+  }
+  if (pendingCanvasSave) await pendingCanvasSave;
+  if (canvasStructDirtyRev > canvasStructSavedRev) await saveCanvas();
+  if (targets.some((pid) => lineDrafts.has(pid) || S.savingLines.has(pid)) ||
+    canvasStructDirtyRev > canvasStructSavedRev || pendingSource || roleProblem) {
+    throw new Error("仍有未保存的修改，已中止合成，请检查后重试");
+  }
+  return true;
 }
 
 async function synthesize(pids) {
   if (synthBusy) return;
+  checkBatch(pids);
   synthBusy = true;
   renderToolbar();
   try {
-    const result = await lineReq("/synthesize", { method: "POST", body: pids ? { pids } : {} });
+    if (!await prepareSynthesis(pids ?? S.order)) return;
+    let result;
+    try {
+      result = await lineReq("/synthesize", { method: "POST", body: pids ? { pids } : {} });
+    } catch (error) {
+      if (error.status !== 409) throw error;
+      toast(`合成任务冲突，未启动新任务。${error.message}`, 6000, "alert");
+      await refresh();
+      return;
+    }
+    if (!result.job) throw new Error("未收到合成任务状态，请刷新核对");
     S.view.job = result.job;
-    toast(pids ? `开始合成 ${pids.length} 句` : "开始全本合成;没改的句子直接复用,不花钱");
+    if (result.reused) toast("相同范围的合成任务已在运行，已复用现有任务");
+    else if (result.started) toast(pids ? `开始合成 ${pids.length} 句` : "开始全本合成，未修改的句子直接复用");
+    else toast("没有启动新任务，已同步现有任务状态");
     render();
     schedulePoll();
-    await refresh();
+    if (jobActive(result.job)) await refresh();
+    else await refreshTerminal();
   } finally {
     synthBusy = false;
     if (S.view) renderToolbar();
   }
 }
 
-async function saveLine(pid, { silent = false } = {}) {
-  if (S.savingLines.has(pid)) return false;
+function saveLine(pid, options) {
+  return S.savingLines.get(pid) ?? trackLineWrite([pid], () => writeLine(pid, options));
+}
+
+async function writeLine(pid, { silent = false } = {}) {
   const panel = $("inspector").querySelector(`.insp[data-pid="${CSS.escape(pid)}"]`);
   const line = S.lines.get(pid);
-  if (!panel || !line) return false;
+  const draft = lineDrafts.get(pid);
+  if (!line || (!panel && !draft) || line.locked) {
+    fail("这句已锁定或不可编辑，草稿仍保留，请检查后重试");
+    return false;
+  }
   // 只收集用户实际改过的字段,避免轮询拉到他人改动后被旧表单里的未动字段覆盖
   const editedFields = new Set(lineDrafts.get(pid)?.fields ?? []);
-  for (const control of panel.querySelectorAll("[data-field]")) {
+  for (const control of panel?.querySelectorAll("[data-field]") ?? []) {
     const name = control.dataset.field;
     if (LINE_DRAFT_FIELDS.includes(name) && fieldControlDirty(control)) editedFields.add(name);
   }
-  if (editedFields.has("pauseMs") && !panel.querySelector('[data-field="pauseMs"]').reportValidity()) return false;
+  if (editedFields.has("pauseMs")) {
+    const pause = panel?.querySelector('[data-field="pauseMs"]');
+    if (pause && !pause.reportValidity()) return false;
+    const ms = Number(pause?.value ?? draft.values.pauseMs);
+    if (!Number.isFinite(ms) || ms < 0 || ms > S.view.tts.maxPauseMs || ms % 50 !== 0) {
+      fail(`第 ${line.index} 句停顿无效，请按 50 毫秒的步长修改`);
+      return false;
+    }
+  }
   const e = line.effective;
   const patch = {};
-  const val = (field) => panel.querySelector(`[data-field="${field}"]`).value;
+  const val = (field) => panel?.querySelector(`[data-field="${field}"]`)?.value ?? draft.values[field];
   if (editedFields.has("text")) {
     const text = val("text").trim();
     if (text !== (line.overrides.text ?? line.text)) patch.text = text === line.text || !text ? null : text;
@@ -1579,36 +1839,20 @@ async function saveLine(pid, { silent = false } = {}) {
     return true;
   }
   const savedDraftRev = lineDrafts.get(pid)?.rev ?? 0;
-  S.savingLines.add(pid);
-  const saveBtn = panel.querySelector('[data-act="save-line"]');
+  const saveBtn = panel?.querySelector('[data-act="save-line"]');
   if (saveBtn) {
     saveBtn.disabled = true;
     saveBtn.textContent = "保存中…";
   }
-  let res;
-  let refreshed = false;
-  try {
-    res = await lineReq("/lines", { method: "PATCH", body: { pids: [pid], overrides: patch } });
-    if (Array.isArray(res?.skipped) && res.skipped.includes(pid)) {
-      toast("这句已被锁定，修改未保存（请先解锁）", 5000, "alert");
-      await refresh();
-      return false;
-    }
-    refreshed = await refresh();
-    if (!refreshed) return false;
-    if ((lineDrafts.get(pid)?.rev ?? 0) === savedDraftRev) lineDrafts.delete(pid);
-    else reconcileLineDraft(pid, S.lines.get(pid));
-  } finally {
-    S.savingLines.delete(pid);
-    if (!refreshed) reconcileLineDraft(pid, S.lines.get(pid));
-    const curPanel = $("inspector").querySelector(`.insp[data-pid="${CSS.escape(pid)}"]`);
-    const curBtn = curPanel?.querySelector('[data-act="save-line"]');
-    if (curBtn) {
-      curBtn.disabled = Boolean(S.lines.get(pid)?.locked);
-      curBtn.textContent = "保存修改";
-    }
-    syncDraftBadge(curPanel, pid);
+  const res = await lineReq("/lines", { method: "PATCH", body: { pids: [pid], overrides: patch } });
+  if (!confirmedLines(res).has(pid)) {
+    toast("这句已锁定或未确认，修改未保存，请检查后重试", 5000, "alert");
+    await refresh();
+    return false;
   }
+  if (!await refresh()) return false;
+  if ((lineDrafts.get(pid)?.rev ?? 0) === savedDraftRev) lineDrafts.delete(pid);
+  else reconcileLineDraft(pid, S.lines.get(pid));
   if (S.focus?.kind === "line" && S.focus.id === pid && !lineDrafts.has(pid)) renderInspector(true);
   const now = S.lines.get(pid);
   if (now && !silent) toast(now.status === "stale" ? "已保存:这句要重新合成(点「重生成」)" : "已保存");
@@ -1634,7 +1878,7 @@ async function regenerate(pid, count) {
 
 function bindInspector() {
   const el = $("inspector");
-  el.addEventListener("click", async (e) => {
+  el.addEventListener("click", handle(async (e) => {
     const btn = e.target.closest("[data-act]");
     if (!btn || btn.tagName === "SELECT") return;
     const pid = btn.closest(".insp")?.dataset.pid;
@@ -1645,11 +1889,7 @@ function bindInspector() {
           return await saveLine(pid);
         case "reset-line":
           if (!await askConfirm({ title: "还原逐句设置", body: "这句将恢复默认设置，已有版本会保留。", confirmLabel: "还原这句", danger: true })) return;
-          lineDrafts.delete(pid);
-          await lineReq("/lines", { method: "PATCH", body: { pids: [pid], clear: true } });
-          await refresh();
-          if (S.focus?.kind === "line" && S.focus.id === pid) renderInspector(true);
-          return;
+          return await changeLines([pid], { clear: true });
         case "line-new-style": {
           const node = newStyleNode([pid]);
           await saveCanvas({ reload: true });
@@ -1657,7 +1897,7 @@ function bindInspector() {
           return;
         }
         case "play-take":
-          return playOne(pid, takeId);
+          return await playOne(pid, takeId);
         case "select-take":
           await lineReq(`/lines/${encodeURIComponent(pid)}/select`, { method: "POST", body: { takeId } });
           return await refresh();
@@ -1672,7 +1912,7 @@ function bindInspector() {
         case "export":
           return openExport();
         case "download":
-          return download(btn.dataset.eid, btn.dataset.kind);
+          return await download(btn.dataset.eid, btn.dataset.kind);
         case "unlink": {
           const nodeId = btn.closest(".insp")?.dataset.node;
           S.canvas.edges = S.canvas.edges.filter((x) => x.id !== btn.dataset.edge);
@@ -1701,7 +1941,7 @@ function bindInspector() {
     } catch (error) {
       fail(error);
     }
-  });
+  }));
   el.addEventListener("input", (e) => {
     const t = e.target;
     if (!t.dataset?.field || t.dataset.field === "locked") return;
@@ -1719,7 +1959,7 @@ function bindInspector() {
     e.preventDefault();
     void saveLine(pid).catch(fail);
   });
-  el.addEventListener("change", async (e) => {
+  el.addEventListener("change", handle(async (e) => {
     const t = e.target;
     try {
       if (t.dataset.field && t.dataset.field !== "locked") {
@@ -1740,27 +1980,22 @@ function bindInspector() {
       }
       if (t.dataset.field === "locked") {
         const pid = t.closest(".insp").dataset.pid;
-        if (t.checked && lineDrafts.has(pid)) {
-          const drop = await askConfirm({
-            title: "这句有未保存修改",
-            body: "直接锁定会放弃当前未保存的修改；点击取消可先保存修改。",
-            confirmLabel: "放弃并锁定",
-            danger: true,
-          });
-          if (!drop) {
-            t.checked = false;
-            return;
-          }
-          lineDrafts.delete(pid);
+        const locked = t.checked;
+        t.disabled = true;
+        try {
+          if (!await changeLines([pid], { locked })) t.checked = !locked;
+        } catch (error) {
+          t.checked = !locked;
+          throw error;
+        } finally {
+          t.disabled = false;
         }
-        await lineReq("/lines", { method: "PATCH", body: { pids: [pid], locked: t.checked } });
-        await refresh();
-        if (S.focus?.kind === "line" && S.focus.id === pid) renderInspector(true);
         return;
       }
       if (t.dataset.act === "link-scene" && t.value) {
         const id = t.closest(".insp").dataset.node;
         if (!S.canvas.edges.some((x) => x.from === id && x.to.kind === "scene" && x.to.id === t.value)) {
+          checkEdges(1);
           S.canvas.edges.push({ id: randomId("e"), from: id, to: { kind: "scene", id: t.value } });
         }
         await saveCanvas({ reload: true });
@@ -1779,7 +2014,7 @@ function bindInspector() {
     } catch (error) {
       fail(error);
     }
-  });
+  }));
 }
 
 // —— 工具栏和对话框 ——
@@ -1787,7 +2022,7 @@ function bindInspector() {
 let studioExporting = false;
 
 function exportableLineCount() {
-  return (S.view?.lines ?? []).filter((l) => l.selected).length;
+  return (S.view?.lines ?? []).filter((l) => l.takes.some((t) => t.id === l.selected)).length;
 }
 
 function syncExportDialog() {
@@ -1801,10 +2036,11 @@ function syncExportDialog() {
 function openExport() {
   const dialog = $("export-dialog");
   const lines = S.view.lines;
-  const count = (s) => lines.filter((l) => l.status === s).length;
-  const missing = lines.filter((l) => !l.selected).length;
+  const old = lines.filter((l) => l.takes.some((t) => t.id === l.selected && !t.current));
+  const failed = old.filter((l) => l.status === "failed").length;
   const exportable = exportableLineCount();
-  $("export-summary").textContent = `共 ${lines.length} 句:就绪 ${count("ready")} 句,已改待重合成 ${count("stale")} 句(按旧版本导出)${missing ? `,没有版本 ${missing} 句(跳过)` : ""}。`;
+  $("export-summary").textContent = `共 ${lines.length} 句，就绪 ${exportable - old.length} 句，使用旧版本音频 ${old.length} 句（其中合成失败但有旧音频 ${failed} 句），缺失音频 ${lines.length - exportable} 句（跳过）。` +
+    (old.length ? "旧音频可能与当前台词不一致，请核对后再导出。" : "");
   $("confirm-breeze").checked = false;
   $("confirm-author").checked = false;
   $("export-error").textContent = exportable === 0 ? "目前还没有已合成的句子，请先点击「全本合成」或单句「重生成」。" : "";
@@ -1812,30 +2048,42 @@ function openExport() {
   openModal(dialog, { focusEl: exportable > 0 ? $("confirm-breeze") : dialog.querySelector("[data-close]") });
 }
 
+async function saveSource(source) {
+  const baseRevision = S.view.project.rolesRev ?? 0;
+  pendingSource = source;
+  try {
+    const result = await lineReq("", { method: "PATCH", body: { source, baseRevision } });
+    pendingSource = null;
+    S.view.project.source = source;
+    S.view.project.rolesRev = result.revision ?? baseRevision + 1;
+  } catch (error) {
+    if (S.view) renderNotice();
+    if (error.status === 409) throw new Error("说戏来源版本冲突，已保留本地选择，请刷新说戏来源后重试");
+    throw error;
+  }
+}
+
 function bindToolbar() {
-  $("tb-source").onchange = async (e) => {
+  $("tb-source").onchange = handle(async (e) => {
     const select = e.target;
     const source = select.value;
     select.disabled = true;
     try {
-      await req(`/${encodeURIComponent(S.id)}`, { method: "PATCH", body: { source } });
-      if (S.view) S.view.project.source = source;
+      await saveSource(source);
       await refresh();
     } catch (error) {
-      if (S.view) select.value = S.view.project.source;
       fail(error);
     } finally {
       select.disabled = false;
     }
-  };
-  $("tb-direct").onclick = async () => {
+  });
+  $("tb-direct").onclick = handle(async () => {
     if (directBusy) return;
     directBusy = true;
     renderDirectButton();
     try {
       if (S.view.project.source !== "director") {
-        await req(`/${encodeURIComponent(S.id)}`, { method: "PATCH", body: { source: "director" } });
-        S.view.project.source = "director";
+        await saveSource("director");
         toast("说戏改成按朗读导演;想用回标注,在「说戏」里切回去");
       }
       const { direction: d } = await req(`/${encodeURIComponent(S.id)}/direct`, { method: "POST" });
@@ -1852,8 +2100,8 @@ function bindToolbar() {
       directBusy = false;
       if (S.view) renderDirectButton();
     }
-  };
-  $("tb-synth").onclick = async () => {
+  });
+  $("tb-synth").onclick = handle(async () => {
     if (synthBusy) return;
     try {
       const job = S.view.job;
@@ -1865,7 +2113,8 @@ function bindToolbar() {
           if (res?.job) S.view.job = res.job;
           render();
           schedulePoll();
-          await refresh();
+          if (jobActive(res?.job)) await refresh();
+          else await refreshTerminal();
         } finally {
           synthBusy = false;
           if (S.view) renderToolbar();
@@ -1874,17 +2123,32 @@ function bindToolbar() {
     } catch (error) {
       fail(error);
     }
-  };
-  $("tb-play").onclick = () => {
+  });
+  $("tb-play").onclick = handle(() => {
     if (S.player?.chain) return stopPlayer();
     const from = S.focus?.kind === "line" ? S.focus.id : S.order.find((p) => S.selected.has(p)) ?? S.order[0];
-    if (from) playChain(from);
-  };
+    if (from) return playChain(from);
+  });
   $("tb-zoom-in").onclick = () => zoomCenter(1.2);
   $("tb-zoom-out").onclick = () => zoomCenter(1 / 1.2);
   $("tb-fit").onclick = fit;
   $("tb-export").onclick = openExport;
-  $("notice").onclick = async (e) => {
+  $("notice").onclick = handle(async (e) => {
+    if (e.target.closest("[data-refresh-terminal]")) return refreshTerminal();
+    if (e.target.closest("[data-refresh-canvas]")) {
+      if (!await askConfirm({ title: "刷新画布", body: "将放弃当前未保存的画布修改，保留逐句草稿。", confirmLabel: "放弃并刷新", danger: true })) return;
+      clearTimeout(S.saveTimer);
+      return refresh({ discardRevision: canvasStructDirtyRev });
+    }
+    if (e.target.closest("[data-refresh-source]")) {
+      if (!await askConfirm({ title: "刷新说戏来源", body: "将放弃本地选择，重新读取已保存的来源。", confirmLabel: "放弃并刷新" })) return;
+      if (await refresh()) {
+        pendingSource = null;
+        renderToolbar();
+        renderNotice();
+      }
+      return;
+    }
     if (!e.target.closest("[data-ack]")) return;
     try {
       await req(`/${encodeURIComponent(S.id)}`, { method: "PATCH", body: { acknowledgeScript: true } });
@@ -1892,12 +2156,12 @@ function bindToolbar() {
     } catch (error) {
       fail(error);
     }
-  };
+  });
 
   const exportDialog = $("export-dialog");
   $("confirm-breeze").onchange = syncExportDialog;
   $("confirm-author").onchange = syncExportDialog;
-  $("export-go").onclick = async () => {
+  $("export-go").onclick = handle(async () => {
     if (studioExporting || exportableLineCount() === 0) return;
     studioExporting = true;
     $("export-error").textContent = "";
@@ -1917,37 +2181,54 @@ function bindToolbar() {
       studioExporting = false;
       syncExportDialog();
     }
-  };
+  });
 
   const rolesDialog = $("roles-dialog");
-  $("tb-roles").onclick = () => {
+  let rolesRevision;
+  function renderRoles() {
+    roleProblem = false;
+    $("roles-error").hidden = $("roles-refresh").hidden = true;
+    rolesRevision = S.view.project.rolesRev ?? 0;
     const roles = S.view.project.roles;
     const used = [...new Set(S.view.lines.map((l) => l.role))];
     $("roles-form").replaceChildren(...used.map((name) => {
       const voice = h("select", { "data-k": "voiceId", "aria-label": name + " 的声音" },
         ...choices(voiceList(), roles[name]?.voiceId, { follow: "默认声音", label: voiceName }));
       const pick = h("button", { class: "ghost", "aria-label": `挑选… ${name}的声音`, disabled: !S.view.tts.voices.length }, "挑选…");
-      pick.onclick = () => openVoicePicker({
+      pick.onclick = handle(() => openVoicePicker({
         title: `为「${name}」挑选声音`,
         voices: S.view.tts.voices.map((v) => ({ ...v, tone: [], description: v.note ?? "" })),
         chosen: [voice.value], onPick: (v) => { voice.value = v.voiceId; },
         onPreview: S.view.tts.enabled ? previewVoice : undefined, onClose: stopPreview,
-      });
+      }));
       const who = span("who", name);
       who.style.setProperty("--role-c", `var(--role-${(S.roleColors.get(name) ?? 0) % 10})`);
       return h("div", { class: "role-row", "data-role": name }, who, voice, pick,
         h("select", { "data-k": "speed", "aria-label": name + " 的语速" },
           ...choices(S.view.tts.speeds, roles[name]?.speed, { follow: "×1", label: speedLabel })));
     }));
+  }
+  $("tb-roles").onclick = () => {
+    if (!roleProblem) renderRoles();
     openModal(rolesDialog, { focusEl: $("roles-form").querySelector("select") ?? $("roles-save") });
   };
+  $("roles-refresh").onclick = handle(async () => {
+    if (!await askConfirm({ title: "刷新角色设置", body: "将放弃未保存的角色声音和语速，读取最新设置。", confirmLabel: "放弃并刷新", danger: true })) return;
+    try {
+      if (await refresh()) renderRoles();
+    } catch (error) {
+      $("roles-error").textContent = `刷新失败，已保留本地修改。${error.message}`;
+    }
+  });
   let savingRoles = false;
-  $("roles-save").onclick = async () => {
+  $("roles-save").onclick = handle(async () => {
     if (savingRoles) return;
     savingRoles = true;
     const saveBtn = $("roles-save");
     saveBtn.disabled = true;
     saveBtn.textContent = "保存中…";
+    $("roles-form").inert = true;
+    $("roles-refresh").disabled = true;
     const roles = Object.create(null);
     for (const row of $("roles-form").querySelectorAll(".role-row")) {
       const voiceId = row.querySelector('[data-k="voiceId"]').value;
@@ -1955,27 +2236,39 @@ function bindToolbar() {
       if (voiceId || speed) roles[row.dataset.role] = { ...(voiceId ? { voiceId } : {}), ...(speed ? { speed: Number(speed) } : {}) };
     }
     try {
-      await req(`/${encodeURIComponent(S.id)}`, { method: "PATCH", body: { roles } });
+      await req(`/${encodeURIComponent(S.id)}`, { method: "PATCH", body: { roles, baseRevision: rolesRevision } });
+      roleProblem = false;
       closeModal(rolesDialog);
-      await refresh();
-      toast("已保存;改了声音、语速的句子要重新合成");
     } catch (error) {
-      fail(error);
+      roleProblem = true;
+      $("roles-error").hidden = $("roles-refresh").hidden = false;
+      $("roles-error").textContent = (error.status === 409 ? "角色设置版本冲突，" : "保存失败，") +
+        `已保留本地修改。${error.message}`;
+      if (!rolesDialog.open) fail($("roles-error").textContent);
+      return;
     } finally {
+      $("roles-form").inert = false;
+      $("roles-refresh").disabled = false;
       savingRoles = false;
       saveBtn.disabled = false;
       saveBtn.textContent = "保存";
     }
-  };
+    try {
+      await refresh();
+      toast("已保存，改了声音、语速的句子要重新合成");
+    } catch (error) {
+      fail(`角色设置已保存，但刷新失败，${error.message}`);
+    }
+  });
 
-  $("selbar").addEventListener("click", (e) => {
+  $("selbar").addEventListener("click", handle((e) => {
     const act = e.target.closest("[data-act]");
-    if (act && act.tagName !== "SELECT") onAction(act, e);
-  });
-  $("selbar").addEventListener("change", (e) => {
+    if (act && act.tagName !== "SELECT") return onAction(act);
+  }));
+  $("selbar").addEventListener("change", handle((e) => {
     const act = e.target.closest("[data-act]");
-    if (act) onAction(act, e);
-  });
+    if (act) return onAction(act);
+  }));
   document.addEventListener("keydown", (e) => {
     if (!S.view || e.key !== "Escape" || e.target.closest("input, textarea, select, dialog")) return;
     S.focus = null;

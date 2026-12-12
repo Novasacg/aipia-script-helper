@@ -1,10 +1,10 @@
-import { askConfirm } from "./dialog.js?v=5";
-import { coalesceFrame, fmtTime } from "./admin-ui.js?v=4";
+import { askConfirm } from "./dialog.js?v=6";
+import { coalesceFrame, fmtTime } from "./admin-ui.js?v=6";
 
-const loadTagDialog = () => import("./tag-dialog.js?v=7");
+const loadTagDialog = () => import("./tag-dialog.js?v=8");
 
 export function createAdminScripts({ ui, req, mutate, signal, isAdminAuthError }) {
-  const { $, root, showStatus, openAdminDialog, closeAdminDialog, currentDialogSession, ownsDialog, setDialogBusy } = ui;
+  const { $, root, handle, showStatus, openAdminDialog, closeAdminDialog, currentDialogSession, ownsDialog, setDialogBusy } = ui;
 
   /* ── 剧本审阅(全局缓存池) ── */
   const SOURCE_LABEL = {
@@ -18,10 +18,20 @@ export function createAdminScripts({ ui, req, mutate, signal, isAdminAuthError }
 
   let tagVocab = null;
 
+  let scriptsSeq = 0;
+  let suggestionsSeq = 0;
   async function loadScripts() {
-    const [rows] = await Promise.all([req("/api/admin/scripts"), loadTagVocab(), loadTagSuggestions()]);
-    scriptRows = rows;
-    renderScripts();
+    const seq = ++scriptsSeq;
+    try {
+      const [rows, , suggestionsError] = await Promise.all([req("/api/admin/scripts"), loadTagVocab(), loadTagSuggestions()]);
+      if (seq !== scriptsSeq || signal.aborted) return;
+      if (!Array.isArray(rows)) throw new Error("剧本列表格式异常");
+      indexScripts(rows);
+      renderScripts();
+      return suggestionsError;
+    } catch (error) {
+      if (seq === scriptsSeq) throw error;
+    }
   }
 
   async function loadTagVocab() {
@@ -58,9 +68,7 @@ export function createAdminScripts({ ui, req, mutate, signal, isAdminAuthError }
     return [era, ...(tags.genres ?? []).map((g) => find(tagVocab.genres, g))].join(" · ");
   }
 
-  function tagFilterPass(script) {
-    const era = $("script-era").value;
-    const genre = $("script-genre").value;
+  function tagFilterPass(script, era, genre) {
     const tags = script.tags;
     if (era === "none" && tags?.era) return false;
     if (era && era !== "none" && tags?.era !== era) return false;
@@ -78,10 +86,14 @@ export function createAdminScripts({ ui, req, mutate, signal, isAdminAuthError }
       title: script.title,
       current: script.tags,
       mode: "edit",
-      async onSubmit(value) {
+      async onSubmit(value, { signal }) {
         const { note: _note, ...tags } = value;
-        const res = await mutate(`/api/admin/scripts/${encodeURIComponent(script.id)}/tags`, { method: "PUT", body: tags });
-        script.tags = res.tags;
+        const res = await mutate(`/api/admin/scripts/${encodeURIComponent(script.id)}/tags`, { method: "PUT", body: tags, signal });
+        const current = scriptRows.find((row) => row.id === script.id);
+        if (current) {
+          current.tags = res.tags;
+          current.tagText = tagLabel(res.tags);
+        }
         let sugChanged = false;
         for (const item of tagSuggestions) {
           if (item.scriptId === script.id) {
@@ -100,13 +112,17 @@ export function createAdminScripts({ ui, req, mutate, signal, isAdminAuthError }
   let tagSuggestions = [];
 
   async function loadTagSuggestions() {
+    const seq = ++suggestionsSeq;
     try {
-      tagSuggestions = (await req("/api/admin/tag-suggestions")).items ?? [];
+      const result = await req("/api/admin/tag-suggestions");
+      if (seq !== suggestionsSeq) return;
+      tagSuggestions = result.items ?? [];
     } catch (err) {
       if (isAdminAuthError(err) || signal.aborted) throw err;
+      if (seq !== suggestionsSeq) return;
       tagSuggestions = [];
       renderTagSuggestions(`标签建议加载失败:${err.message}`);
-      return;
+      return err;
     }
     renderTagSuggestions();
   }
@@ -119,8 +135,10 @@ export function createAdminScripts({ ui, req, mutate, signal, isAdminAuthError }
     busySuggestions.add(key);
     for (const btn of buttons) btn.disabled = true;
     const path = `/api/admin/tag-suggestions/${encodeURIComponent(item.scriptId)}/${encodeURIComponent(item.sugId)}/${decision}${force ? "?force=1" : ""}`;
+    let applied = false;
     try {
-      await mutate(path, { method: "POST" });
+      await mutate(path, { method: "POST", body: { expectedUpdatedAt: item.updatedAt } });
+      applied = true;
       showStatus(decision === "accept" ? `已采纳《${item.title ?? item.scriptId}》的标签建议` : "已驳回该建议");
     } catch (err) {
       if (err.code === "tags_changed" && !force) {
@@ -132,17 +150,18 @@ export function createAdminScripts({ ui, req, mutate, signal, isAdminAuthError }
         return;
       }
       showStatus(`操作失败:${err.message}`, true);
-      if (err.status !== 404) {
+      if (err.status !== 404 && err.code !== "suggestion_changed") {
         busySuggestions.delete(key);
         for (const btn of buttons) btn.disabled = btn.dataset.baseDisabled === "1";
         return;
       }
     }
     busySuggestions.delete(key);
-    await loadTagSuggestions();
-    if (decision === "accept") {
-      scriptRows = await req("/api/admin/scripts").catch(() => scriptRows);
-      renderScripts();
+    try {
+      const error = decision === "accept" ? await loadScripts() : await loadTagSuggestions();
+      if (error) throw error;
+    } catch (error) {
+      showStatus(`${applied ? "审核已完成，但列表刷新失败" : "审核和列表刷新均失败"}，${error.message}，请刷新核对`, true);
     }
   }
 
@@ -192,8 +211,8 @@ export function createAdminScripts({ ui, req, mutate, signal, isAdminAuthError }
       reject.textContent = item.deleted ? "忽略" : "驳回";
       reject.setAttribute("aria-label", `驳回《${item.title ?? item.scriptId}》的标签建议`);
       reject.dataset.baseDisabled = "0";
-      accept.onclick = () => void reviewTagSuggestion(item, "accept", { buttons: [accept, reject] });
-      reject.onclick = () => void reviewTagSuggestion(item, "reject", { buttons: [accept, reject] });
+      accept.onclick = handle(() => reviewTagSuggestion(item, "accept", { buttons: [accept, reject] }));
+      reject.onclick = handle(() => reviewTagSuggestion(item, "reject", { buttons: [accept, reject] }));
       tdOps.append(accept, " ", reject);
       tr.append(
         tdTitle,
@@ -216,17 +235,33 @@ export function createAdminScripts({ ui, req, mutate, signal, isAdminAuthError }
 
   /** 疑似重复:标题去掉空白和标点后相同 */
   const titleKey = (title) => String(title ?? "").toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, "");
-  function duplicateKeys() {
-    const counts = new Map();
-    for (const s of scriptRows) counts.set(titleKey(s.title), (counts.get(titleKey(s.title)) ?? 0) + 1);
-    return new Set([...counts].filter(([key, n]) => key && n > 1).map(([key]) => key));
+  const duplicates = new Set();
+  const cleanupCounts = new Map();
+  function indexScripts(rows) {
+    duplicates.clear();
+    const titles = new Set();
+    const known = new Set();
+    scriptRows = rows.map((row) => {
+      known.add(row.id);
+      const key = titleKey(row.title);
+      if (key && titles.has(key)) duplicates.add(key);
+      titles.add(key);
+      return {
+        ...row, titleKey: key, tagText: row.tags ? tagLabel(row.tags) : "未分类",
+        search: [row.title, row.id, ...(row.roleNames ?? [])].join("\n").toLowerCase(),
+      };
+    });
+    for (const id of selectedScripts) if (!known.has(id)) selectedScripts.delete(id);
+    for (const key of CLEANUP_HINTS) {
+      cleanupCounts.set(key, scriptRows.filter(SCRIPT_STATUS[key].test).length);
+    }
   }
 
   const SCRIPT_STATUS = {
     orphan: { label: "没人收藏", test: (s) => !(s.readers?.length) },
     short: { label: "台词很少", test: (s) => s.dialogueCount <= SHORT_SCRIPT_LINES },
     truncated: { label: "可能不完整", test: (s) => s.maybeTruncated },
-    dup: { label: "疑似重复", test: (s, dups) => dups.has(titleKey(s.title)) },
+    dup: { label: "疑似重复", test: (s) => duplicates.has(s.titleKey) },
     unannotated: { label: "未标注", test: (s) => !s.hasAnnotations },
     annotated: { label: "已标注", test: (s) => s.hasAnnotations },
     analyzed: { label: "有分析", test: (s) => s.hasAnalysis },
@@ -238,14 +273,8 @@ export function createAdminScripts({ ui, req, mutate, signal, isAdminAuthError }
     old: (a, b) => (a.fetchedAt < b.fetchedAt ? -1 : 1),
     lines: (a, b) => a.dialogueCount - b.dialogueCount,
     readers: (a, b) => (a.readers?.length ?? 0) - (b.readers?.length ?? 0),
-    title: (a, b) => titleKey(a.title).localeCompare(titleKey(b.title), "zh-Hans-CN") || SCRIPT_SORTS.new(a, b),
+    title: (a, b) => a.titleKey.localeCompare(b.titleKey, "zh-Hans-CN") || SCRIPT_SORTS.new(a, b),
   };
-
-  function scriptMatchesQuery(s, query) {
-    if (!query) return true;
-    return s.title.toLowerCase().includes(query) || String(s.id).toLowerCase().includes(query) ||
-      (s.roleNames ?? []).some((name) => name.toLowerCase().includes(query));
-  }
 
   let savedSortBeforeDup = null;
 
@@ -269,9 +298,10 @@ export function createAdminScripts({ ui, req, mutate, signal, isAdminAuthError }
     const query = $("script-search").value.trim().toLowerCase();
     const source = $("script-source").value;
     const status = SCRIPT_STATUS[$("script-status").value];
-    const dups = duplicateKeys();
-    const list = scriptRows.filter((s) => (!source || s.source === source) && tagFilterPass(s) &&
-      (!status || status.test(s, dups)) && scriptMatchesQuery(s, query));
+    const era = $("script-era").value;
+    const genre = $("script-genre").value;
+    const list = scriptRows.filter((s) => (!source || s.source === source) && tagFilterPass(s, era, genre) &&
+      (!status || status.test(s)) && (!query || s.search.includes(query)));
     // 看疑似重复时按标题排,重复的挨在一起
     const sortKey = $("script-status").value === "dup" ? "title" : $("script-sort").value;
     return list.sort(SCRIPT_SORTS[sortKey] ?? SCRIPT_SORTS.new);
@@ -280,10 +310,9 @@ export function createAdminScripts({ ui, req, mutate, signal, isAdminAuthError }
   function renderCleanupHints() {
     const box = $("script-cleanup");
     box.querySelectorAll("button").forEach((b) => b.remove());
-    const dups = duplicateKeys();
     const current = $("script-status").value;
     for (const key of CLEANUP_HINTS) {
-      const count = scriptRows.filter((s) => SCRIPT_STATUS[key].test(s, dups)).length;
+      const count = cleanupCounts.get(key);
       if (!count) continue;
       const chip = document.createElement("button");
       chip.type = "button";
@@ -300,9 +329,6 @@ export function createAdminScripts({ ui, req, mutate, signal, isAdminAuthError }
   }
 
   function renderScriptSelection() {
-    // 选中的剧本可能已被删除(别处刷新了列表)
-    const known = new Set(scriptRows.map((s) => s.id));
-    for (const id of [...selectedScripts]) if (!known.has(id)) selectedScripts.delete(id);
     const n = selectedScripts.size;
     $("script-bulk-bar").hidden = n === 0;
     const visibleIds = new Set(visibleScripts.map((s) => s.id));
@@ -403,13 +429,13 @@ export function createAdminScripts({ ui, req, mutate, signal, isAdminAuthError }
       const tdTags = document.createElement("td");
       tdTags.className = "tags-cell";
       const tagText = document.createElement("span");
-      tagText.textContent = s.tags ? tagLabel(s.tags) : "未分类";
+      tagText.textContent = s.tagText;
       if (!s.tags) tagText.className = "muted";
       const btnTags = document.createElement("button");
       btnTags.className = "ghost mini";
       btnTags.textContent = "编辑";
       btnTags.setAttribute("aria-label", `编辑《${s.title}》的标签`);
-      btnTags.onclick = () => editScriptTags(s);
+      btnTags.onclick = handle(() => editScriptTags(s));
       tdTags.append(tagText, " ", btnTags);
       const tdSrc = document.createElement("td");
       tdSrc.textContent = SOURCE_LABEL[s.source] ?? s.source;
@@ -434,9 +460,10 @@ export function createAdminScripts({ ui, req, mutate, signal, isAdminAuthError }
   }
 
   let pendingScriptDelete = [];
+  let deleting = false;
 
   function confirmDeleteScripts(scripts) {
-    if (!scripts.length) return;
+    if (deleting || !scripts.length) return;
     pendingScriptDelete = scripts;
     const annotated = scripts.filter((s) => s.hasAnnotations).length;
     const analyzed = scripts.filter((s) => s.hasAnalysis).length;
@@ -478,67 +505,78 @@ export function createAdminScripts({ ui, req, mutate, signal, isAdminAuthError }
 
   async function runScriptDelete() {
     const session = currentDialogSession("script-delete-dialog");
+    if (deleting || !ownsDialog(session) || !pendingScriptDelete.length) return;
+    deleting = true;
     const scripts = pendingScriptDelete;
+    pendingScriptDelete = [];
+    const { dialog } = session;
     const button = $("btn-script-delete-confirm");
-    const cancelControls = [...session.dialog.querySelectorAll("[data-close-dialog], #btn-script-delete-cancel")];
-    button.disabled = true;
-    button.textContent = "删除中…";
-    for (const c of cancelControls) c.disabled = true;
-    setDialogBusy(session.dialog, true);
-    let deleted = [];
-    let failed = [];
-    let abortError = null;
+    const controls = dialog.querySelectorAll("button");
+    for (const control of controls) control.disabled = true;
+    dialog.setAttribute("closedby", "none");
+    setDialogBusy(dialog, true);
+    let submitted = 0;
+    const deleted = new Set();
+    const failed = new Map();
+    let interruption = "";
+    let check = "";
     try {
-      if (scripts.length === 1) {
-        await mutate(`/api/admin/scripts/${encodeURIComponent(scripts[0].id)}`, { method: "DELETE" });
-        deleted = [scripts[0].id];
-      } else {
-        for (let i = 0; i < scripts.length; i += 200) {
-          const r = await mutate("/api/admin/scripts/delete", { method: "POST", body: { ids: scripts.slice(i, i + 200).map((s) => s.id) } });
-          deleted.push(...r.deleted);
-          failed.push(...r.failed);
+      for (let i = 0; i < scripts.length; i += 200) {
+        if (signal.aborted || !ownsDialog(session)) break;
+        const ids = scripts.slice(i, i + 200).map((row) => row.id);
+        button.textContent = `删除中… ${i} / ${scripts.length}`;
+        submitted += ids.length;
+        if (scripts.length === 1) {
+          const result = await mutate(`/api/admin/scripts/${encodeURIComponent(ids[0])}`, { method: "DELETE" });
+          if (result.ok !== true) throw new Error("未收到删除确认");
+          deleted.add(ids[0]);
+        } else {
+          const result = await mutate("/api/admin/scripts/delete", { method: "POST", body: { ids } });
+          if (!Array.isArray(result.deleted) || !Array.isArray(result.failed)) throw new Error("删除结果格式异常");
+          const success = new Set(result.deleted);
+          const errors = new Map(result.failed.map((item) => [item.id, item.error]));
+          for (const id of ids) {
+            if (success.has(id) === errors.has(id)) continue;
+            if (success.has(id)) deleted.add(id);
+            else failed.set(id, errors.get(id));
+          }
+          if (submitted !== deleted.size + failed.size) throw new Error("删除结果不完整");
         }
       }
-    } catch (err) {
-      abortError = err;
-      if (!deleted.length) {
-        if (ownsDialog(session)) {
-          button.disabled = false;
-          button.textContent = scripts.length === 1 ? "彻底删除" : `彻底删除 ${scripts.length} 本`;
-          for (const c of cancelControls) c.disabled = false;
-          setDialogBusy(session.dialog, false);
-        }
-        showStatus(`删除失败:${err.message}`, true, { dialog: ownsDialog(session) ? session.dialog : null });
-        return;
-      }
+    } catch (error) {
+      interruption = error.message;
     } finally {
-      for (const c of cancelControls) c.disabled = false;
-    }
-    // 原地拿掉删掉的行,不整表重载,滚动位置和筛选都留着
-    const gone = new Set(deleted);
-    scriptRows = scriptRows.filter((s) => !gone.has(s.id));
-    for (const id of gone) selectedScripts.delete(id);
-    let sugUpdated = false;
-    for (const item of tagSuggestions) {
-      if (gone.has(item.scriptId) && !item.deleted) {
-        item.deleted = true;
-        sugUpdated = true;
+      if (!signal.aborted) {
+        button.textContent = "正在核对列表…";
+        for (const id of deleted) selectedScripts.delete(id);
+        try {
+          await loadScripts();
+          check = "已重新核对列表";
+        } catch (error) {
+          indexScripts(scriptRows.filter((row) => !deleted.has(row.id)));
+          renderScripts();
+          check = `列表刷新失败，${error.message}，请手动刷新核对`;
+        }
+      }
+      deleting = false;
+      if (ownsDialog(session)) {
+        dialog.setAttribute("closedby", "any");
+        for (const control of controls) control.disabled = false;
+        closeAdminDialog(dialog);
       }
     }
-    if (sugUpdated) renderTagSuggestions();
-    if (ownsDialog(session)) closeAdminDialog(session.dialog);
-    renderScripts();
-    const label = scripts.length === 1 && deleted.length ? `《${scripts[0].title}》` : ` ${deleted.length} 本剧本`;
-    const remaining = scripts.length - deleted.length - failed.length;
-    if (abortError || failed.length) {
-      const detail = abortError
-        ? `中断(${abortError.message})${remaining > 0 ? `，另有 ${remaining} 本未提交` : ""}`
-        : `${failed.length} 本失败:${failed[0].error}`;
-      showStatus(`已删除 ${deleted.length} 本，${detail}`, true);
-    } else {
-      showStatus(`已删除${label}`);
-    }
+    const unknown = submitted - deleted.size - failed.size;
+    const pending = scripts.length - submitted;
+    const detail = interruption || failed.values().next().value;
+    showStatus(`已确认删除 ${deleted.size} 本，已确认失败 ${failed.size} 本，已提交结果未知 ${unknown} 本，尚未提交 ${pending} 本。${detail ? detail + "。" : ""}${check}`,
+      Boolean(detail || unknown || pending || check.includes("失败")));
   }
+  window.addEventListener("beforeunload", (event) => {
+    if (deleting) {
+      event.preventDefault();
+      event.returnValue = "";
+    }
+  }, { signal });
   $("script-search").oninput = coalesceFrame(renderScripts, () => scriptRows.length, signal);
   $("script-status").onchange = renderScripts;
   $("script-sort").onchange = renderScripts;
@@ -558,7 +596,7 @@ export function createAdminScripts({ ui, req, mutate, signal, isAdminAuthError }
     renderScriptSelection();
   };
   $("btn-script-bulk-delete").onclick = () => confirmDeleteScripts(scriptRows.filter((s) => selectedScripts.has(s.id)));
-  $("btn-script-delete-confirm").onclick = () => runScriptDelete();
+  $("btn-script-delete-confirm").onclick = handle(runScriptDelete);
   $("script-era").onchange = renderScripts;
   $("script-genre").onchange = renderScripts;
   return { loadScripts };

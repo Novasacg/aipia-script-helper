@@ -4,11 +4,13 @@ import { getJson, putJson } from "../storage/types.ts";
 import { sha256Hex } from "./hash.ts";
 import { ScopedSerialLock } from "./serial-lock.ts";
 import { deleteOnboardingData } from "./onboarding.ts";
-import { withAccountLifecycle } from "./account-lifecycle.ts";
-import { deleteBookmarkletData, resolveBookmarkletToken, revokeBookmarkletToken } from "./bookmarklet-token.ts";
-import { LEGACY_SESSION_KEY_PREFIX, legacySessionKey, sessionKey } from "./session-key.ts";
+import { deleteUserSuggestions } from "./tag-suggestions.ts";
+import { AccountUnavailableError, withAccountLifecycle } from "./account-lifecycle.ts";
+import { deleteBookmarkletData, resolveBookmarkletCredential, revokeBookmarkletToken } from "./bookmarklet-token.ts";
+import { isExpired, isSessionToken, LEGACY_SESSION_KEY_PREFIX, legacySessionKey, sessionKey } from "./session-key.ts";
 
 export interface UserRecord {
+  credentialVersion?: number;
   slug: string;
   /** 登录用户名(唯一) */
   name: string;
@@ -27,6 +29,8 @@ export interface UserRecord {
 
 /** 鉴权后的请求身份 */
 export interface Identity {
+  authMethod?: "session" | "shared" | "bookmarklet";
+  credentialVersion?: number;
   slug: string;
   name: string;
   isAdmin: boolean;
@@ -39,6 +43,7 @@ export interface Identity {
 }
 
 interface SessionRecord {
+  credentialVersion?: number;
   slug: string;
   createdAt: string;
   expiresAt: string;
@@ -87,6 +92,9 @@ function randomHex(bytes: number): string {
   return toHex(crypto.getRandomValues(new Uint8Array(bytes)));
 }
 
+export const normalizeUsername = (name: string): string => name.normalize("NFKC").trim().toLowerCase();
+const RESERVED_SLUGS = new Set(["__shared__", "__system__", "__admin__", "__anonymous__", "__guest__"]);
+
 function slugify(name: string): string {
   const base = name.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "");
   if (base) return base.slice(0, 24);
@@ -101,7 +109,15 @@ function slugify(name: string): string {
 const userWriteLocks = new ScopedSerialLock<KVStore, "users">();
 
 async function withUserWriteLock<T>(store: KVStore, operation: () => Promise<T>): Promise<T> {
-  return userWriteLocks.run(store, "users", operation);
+  return userWriteLocks.run(store, "users", async () => {
+    try {
+      return await operation();
+    } catch (error) {
+      // 写入可能已提交。下次读取从权威记录重建。
+      nameIndexes.delete(store);
+      throw error;
+    }
+  });
 }
 
 function isEnabledAdmin(user: Pick<UserRecord, "enabled" | "isAdmin">): boolean {
@@ -121,6 +137,47 @@ export async function listUsers(store: KVStore): Promise<UserRecord[]> {
   return users;
 }
 
+// 只缓存名称和 slug，历史等价重名保留全部原名，密码和状态每次都读用户记录。
+type NameIndex = Map<string, Map<string, string>>;
+const nameIndexes = new WeakMap<KVStore, NameIndex>();
+
+function indexUser(index: NameIndex, user: UserRecord) {
+  const key = normalizeUsername(user.name);
+  const names = index.get(key) ?? new Map<string, string>();
+  names.set(user.name, user.slug);
+  index.set(key, names);
+}
+
+function unindexUser(index: NameIndex, name: string) {
+  const key = normalizeUsername(name);
+  const names = index.get(key);
+  names?.delete(name);
+  if (!names?.size) index.delete(key);
+}
+
+/** 冷启动在用户写锁内执行，避免建索引时漏掉并发变更。 */
+async function loadIndexLocked(store: KVStore): Promise<NameIndex> {
+  const hit = nameIndexes.get(store);
+  if (hit) return hit;
+  const index: NameIndex = new Map();
+  for (const user of await listUsers(store)) indexUser(index, user);
+  nameIndexes.set(store, index);
+  return index;
+}
+
+async function loginUser(store: KVStore, name: string): Promise<UserRecord | null> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const index = nameIndexes.get(store) ?? await withUserWriteLock(store, () => loadIndexLocked(store));
+    const names = index.get(normalizeUsername(name));
+    const slug = names?.get(name) ?? (names?.size === 1 ? names.values().next().value : undefined);
+    if (!slug) return null;
+    const user = await getJson<UserRecord>(store, userKey(slug));
+    if (user?.slug === slug && names?.get(user.name) === slug) return user;
+    if (nameIndexes.get(store) === index) nameIndexes.delete(store);
+  }
+  return null;
+}
+
 export interface CreateUserInput {
   name: string;
   password: string;
@@ -138,16 +195,18 @@ export async function createUser(
     const name = input.name.trim();
     if (!name) return { error: "用户名不能为空" };
     if (input.password.length < 6) return { error: "密码至少 6 位" };
-    const existing = await listUsers(store);
-    if (existing.some((u) => u.name === name)) return { error: "已存在同名用户" };
+    if (name.length > 128) return { error: "用户名最多 128 个字符" };
+    const index = await loadIndexLocked(store);
+    if (index.has(normalizeUsername(name))) return { error: "已存在同名用户" };
     let slug = slugify(name);
-    while (existing.some((u) => u.slug === slug) || await store.get(await retiredUserKey(slug))) {
+    while (RESERVED_SLUGS.has(slug) || await store.get(userKey(slug)) !== null || await store.get(await retiredUserKey(slug))) {
       slug = `${slug}x`;
     }
     const salt = randomHex(16);
     const user: UserRecord = {
       slug,
       name,
+      credentialVersion: 0,
       passwordHash: await hashPassword(input.password, salt),
       salt,
       dailyLimit: input.dailyLimit,
@@ -158,6 +217,7 @@ export async function createUser(
       createdAt: new Date().toISOString(),
     };
     await putJson(store, userKey(slug), user);
+    indexUser(index, user);
     return user;
   });
 }
@@ -166,6 +226,7 @@ export async function updateUser(
   store: KVStore,
   slug: string,
   patch: {
+    name?: string;
     dailyLimit?: number | null;
     analysisLimit?: number | null;
     uploadLimit?: number | null;
@@ -177,6 +238,15 @@ export async function updateUser(
   return withUserWriteLock(store, async () => {
     const user = await getJson<UserRecord>(store, userKey(slug));
     if (!user) return null;
+    const oldName = user.name;
+    if (patch.name !== undefined && patch.name.trim() !== oldName) {
+      const name = patch.name.trim();
+      if (!name || name.length > 128) return { error: "用户名长度须为 1–128 个字符" };
+      const names = (await loadIndexLocked(store)).get(normalizeUsername(name));
+      if (names && [...names.values()].some((other) => other !== slug)) return { error: "已存在同名用户" };
+      user.name = name;
+    }
+    const revoke = patch.password !== undefined || patch.enabled === false || (patch.isAdmin === true && !user.isAdmin);
     const nextEnabled = patch.enabled !== undefined ? patch.enabled : user.enabled;
     const nextIsAdmin = patch.isAdmin !== undefined ? patch.isAdmin : user.isAdmin;
     if (isEnabledAdmin(user) && !(nextEnabled && nextIsAdmin)) {
@@ -193,11 +263,17 @@ export async function updateUser(
       user.salt = randomHex(16);
       user.passwordHash = await hashPassword(patch.password, user.salt);
     }
-    await putJson(store, userKey(slug), user);
-    // 停用或改密后旧会话立即失效
-    if (patch.enabled === false || patch.password !== undefined) {
-      await deleteUserSessions(store, slug);
-    }
+    await withAccountLifecycle(store, slug, async () => {
+      if (revoke) user.credentialVersion = (user.credentialVersion ?? 0) + 1;
+      await putJson(store, userKey(slug), user);
+      const index = nameIndexes.get(store);
+      if (index && oldName !== user.name) {
+        unindexUser(index, oldName);
+        indexUser(index, user);
+      }
+      // 版本已落盘，即使清理途中断电，旧凭据也不能恢复权限。
+      if (revoke) await deleteUserSessions(store, slug);
+    });
     return user;
   });
 }
@@ -205,6 +281,7 @@ export async function updateUser(
 export async function deleteUser(store: KVStore, slug: string): Promise<UserRecord | { error: string } | null> {
   return withUserWriteLock(store, async () => {
     const user = await getJson<UserRecord>(store, userKey(slug));
+    if (!user && RESERVED_SLUGS.has(slug)) return null;
     if (user && isEnabledAdmin(user)) {
       const others = await countEnabledAdmins(store, slug);
       if (others === 0) return { error: "不能删除最后一个管理员" };
@@ -216,6 +293,8 @@ export async function deleteUser(store: KVStore, slug: string): Promise<UserReco
         // 哈希墓碑防止 slug 复用，使旧会话/长请求永久无法写入新账号。
         await putJson(store, await retiredUserKey(slug), { retiredAt: new Date().toISOString() });
         await store.delete(userKey(slug));
+        const index = nameIndexes.get(store);
+        if (index) unindexUser(index, user.name);
       }
     });
     return user;
@@ -231,37 +310,33 @@ export async function verifyLogin(
   username: string,
   password: string,
 ): Promise<UserRecord | null> {
-  // 账号做 NFKC 归一化:中文输入法的全角数字/字母(如 １４７)也能匹配;精确未命中时再做不区分大小写兜底
-  const rawName = username.trim();
-  const name = rawName.normalize("NFKC");
-  const lower = name.toLowerCase();
-  const users = await listUsers(store);
-  const user =
-    users.find((u) => u.name === name || u.name === rawName) ??
-    users.find((u) => u.name.normalize("NFKC").toLowerCase() === lower);
-  if (!user || !user.enabled) {
-    // 账号不存在/已停用也算一遍哈希:否则响应明显更快,可以凭耗时探出哪些用户名存在
-    await hashPassword(password, DUMMY_SALT);
-    return null;
-  }
-  // 密码先按原样比对;若 NFKC 归一化后不同再兜底(全角 ．/字母/数字 → 半角),相同就不重复算 PBKDF2
+  const user = await loginUser(store, username.trim());
   const normalized = password.normalize("NFKC").trim();
   const candidates = normalized === password ? [password] : [password, normalized];
+  let matched = false;
   for (const candidate of candidates) {
-    const hash = await hashPassword(candidate, user.salt);
-    if (timingSafeEqual(hash, user.passwordHash)) return user;
+    const hash = await hashPassword(candidate, user?.enabled ? user.salt : DUMMY_SALT);
+    matched = timingSafeEqual(hash, user?.passwordHash ?? "0".repeat(64)) || matched;
   }
-  return null;
+  return user?.enabled && matched ? { ...user, credentialVersion: user.credentialVersion ?? 0 } : null;
 }
 
-export async function createSession(store: KVStore, slug: string): Promise<string> {
+export async function createSession(
+  store: KVStore,
+  slug: string,
+  expected?: Pick<UserRecord, "credentialVersion" | "passwordHash">,
+): Promise<string> {
   return withUserWriteLock(store, async () => {
     const user = await getJson<UserRecord>(store, userKey(slug));
-    if (!user?.enabled) throw new Error("用户不存在或已停用");
+    if (!user?.enabled || user.slug !== slug || (expected && (
+      (user.credentialVersion ?? 0) !== (expected.credentialVersion ?? 0) ||
+      user.passwordHash !== expected.passwordHash
+    ))) throw new AccountUnavailableError();
     const token = `pia-s-${randomHex(24)}`;
     const now = Date.now();
     const session: SessionRecord = {
       slug,
+      credentialVersion: user.credentialVersion ?? 0,
       createdAt: new Date(now).toISOString(),
       expiresAt: new Date(now + SESSION_TTL_MS).toISOString(),
     };
@@ -269,8 +344,6 @@ export async function createSession(store: KVStore, slug: string): Promise<strin
     return token;
   });
 }
-
-const isExpired = (session: SessionRecord, now = Date.now()) => new Date(session.expiresAt).getTime() < now;
 
 /**
  * 启动迁移(幂等):把 v1 明文令牌键改存为哈希键,过期的直接删掉。
@@ -282,7 +355,7 @@ export async function migrateLegacySessionKeys(store: KVStore): Promise<{ migrat
     let dropped = 0;
     for (const key of await store.list(LEGACY_SESSION_KEY_PREFIX)) {
       const session = await getJson<SessionRecord>(store, key);
-      if (session && !isExpired(session)) {
+      if (session && !isExpired(session.expiresAt)) {
         const hashedKey = await sessionKey(key.slice("session:".length));
         if (!(await store.get(hashedKey))) await putJson(store, hashedKey, session);
         migrated++;
@@ -317,11 +390,17 @@ export async function authenticateBookmarklet(
   _config: AppConfig,
   token: string,
 ): Promise<Identity | null> {
-  const slug = await resolveBookmarkletToken(store, token);
-  if (!slug) return null;
-  const user = await getJson<UserRecord>(store, userKey(slug));
-  if (!user?.enabled) return null;
+  const credential = await resolveBookmarkletCredential(store, token);
+  if (!credential) return null;
+  const user = await getJson<UserRecord>(store, userKey(credential.slug));
+  if (!user?.enabled || user.slug !== credential.slug || (user.credentialVersion ?? 0) !== credential.credentialVersion) return null;
+  return userToIdentity(user, "bookmarklet");
+}
+
+export function userToIdentity(user: UserRecord, authMethod: Identity["authMethod"] = "session"): Identity {
   return {
+    authMethod,
+    credentialVersion: user.credentialVersion ?? 0,
     slug: user.slug,
     name: user.name,
     isAdmin: user.isAdmin,
@@ -332,6 +411,7 @@ export async function authenticateBookmarklet(
 }
 
 export async function deleteSession(store: KVStore, token: string): Promise<void> {
+  if (!isSessionToken(token)) return;
   const key = await sessionKey(token);
   await withUserWriteLock(store, async () => {
     await store.delete(key);
@@ -357,6 +437,7 @@ async function deleteUserOwnedData(store: KVStore, slug: string): Promise<void> 
   await deleteUserSessions(store, slug);
   await deleteBookmarkletData(store, slug);
   await deleteOnboardingData(store, slug);
+  await deleteUserSuggestions(store, slug);
   await deletePrefix(store, `lib:${slug}:`);
   await deletePrefix(store, `quota:${slug}:`);
   await store.delete(`seclogin:${slug}`);
@@ -367,16 +448,16 @@ async function deleteUserOwnedData(store: KVStore, slug: string): Promise<void> 
 }
 
 async function resolveSession(store: KVStore, token: string): Promise<UserRecord | null> {
-  if (!token.startsWith("pia-s-")) return null;
+  if (!isSessionToken(token)) return null;
   const key = await sessionKey(token);
   const session = await getJson<SessionRecord>(store, key) ?? await migrateLegacySession(store, token, key);
   if (!session) return null;
-  if (isExpired(session)) {
+  if (isExpired(session.expiresAt)) {
     await withUserWriteLock(store, () => store.delete(key));
     return null;
   }
   const user = await getJson<UserRecord>(store, userKey(session.slug));
-  if (!user || !user.enabled) return null;
+  if (!user?.enabled || user.slug !== session.slug || (session.credentialVersion ?? 0) !== (user.credentialVersion ?? 0)) return null;
   return user;
 }
 
@@ -393,19 +474,11 @@ export async function authenticate(
 ): Promise<Identity | null> {
   if (token) {
     const user = await resolveSession(store, token);
-    if (user) {
-      return {
-        slug: user.slug,
-        name: user.name,
-        isAdmin: user.isAdmin,
-        dailyLimit: user.dailyLimit ?? null,
-        analysisLimit: user.analysisLimit ?? null,
-        uploadLimit: user.uploadLimit ?? null,
-      };
-    }
+    if (user) return userToIdentity(user);
   }
   if (config.accessToken && timingSafeEqual(token, config.accessToken)) {
     return {
+      authMethod: "shared",
       slug: "__shared__",
       name: "共享口令",
       isAdmin: false,

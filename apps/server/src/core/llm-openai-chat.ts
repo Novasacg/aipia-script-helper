@@ -1,5 +1,7 @@
+import { tokenCount } from "./llm-usage.ts";
 import type { AppConfig } from "../config.ts";
 import {
+  credentialScope,
   compatibleTemperatureOptions,
   DEFAULT_FIRST_CHUNK_REPLY,
   formatFallbackKey,
@@ -36,7 +38,7 @@ export function createOpenAIChatClient(config: AppConfig): LlmClient {
       const deadlineSignal = createLlmDeadlineSignal(req.signal);
       const res = await startOpenAIChatWithFormatFallback(url, config, req, deadlineSignal);
 
-      return timing.finish(await readOpenAIChatStream(res, timing.onDelta, deadlineSignal));
+      return timing.finish(await readOpenAIChatStream(res, delta => timing.onDelta(delta), deadlineSignal));
     },
   };
 }
@@ -76,21 +78,24 @@ async function startOpenAIChatWithFormatFallback(
   req: LlmRequest,
   signal: AbortSignal,
 ): Promise<Response> {
+  const scope = await credentialScope(config.openaiCompatApiKey);
   const modes: readonly [OpenAIChatFormatMode, ...OpenAIChatFormatMode[]] = isMimoModel(config.model)
     ? ["prompt"]
     : ["json_object", "prompt"];
-  const cacheKeyRejection = promptCacheKeyRejectionKey("chat", config.openaiCompatBaseUrl, config.model);
+  const cacheKeyRejection = promptCacheKeyRejectionKey("chat", config.openaiCompatBaseUrl, config.model, scope);
   const effortKey = reasoningEffortRejectionKey(
     "chat",
     config.openaiCompatBaseUrl,
     config.model,
     config.openaiReasoningEffort,
+    scope,
   );
-  const formatKey = formatFallbackKey("chat", config.openaiCompatBaseUrl, config.model, req.schema);
+  const formatKey = formatFallbackKey("chat", config.openaiCompatBaseUrl, config.model, req.schema, scope);
   return startWithPromptCacheKeyFallback(cacheKeyRejection, Boolean(req.cacheKey), (sendCacheKey) =>
     startWithReasoningEffortFallback(effortKey, (sendEffort) => startWithFormatFallback(modes, (mode) =>
       startLlmStream({
         url,
+        responseByteLimit: config.llmResponseByteLimit,
         body: JSON.stringify(buildOpenAIChatBody(config, req, mode, sendEffort, sendCacheKey)),
         headers: {
           authorization: `Bearer ${config.openaiCompatApiKey}`,
@@ -144,16 +149,10 @@ function consumeOpenAIChatSsePayload(
   }
   if (json.usage) {
     state.usage = {
-      inputTokens: json.usage.prompt_tokens ?? 0,
-      outputTokens: json.usage.completion_tokens ?? 0,
-      cacheReadTokens:
-        json.usage.prompt_cache_hit_tokens ??
-        json.usage.prompt_tokens_details?.cached_tokens ??
-        0,
-      cacheWriteTokens:
-        json.usage.prompt_tokens_details?.cache_write_tokens ??
-        json.usage.prompt_cache_creation_tokens ??
-        0,
+      inputTokens: tokenCount(json.usage.prompt_tokens),
+      outputTokens: tokenCount(json.usage.completion_tokens),
+      cacheReadTokens: tokenCount(json.usage.prompt_cache_hit_tokens ?? json.usage.prompt_tokens_details?.cached_tokens),
+      cacheWriteTokens: tokenCount(json.usage.prompt_tokens_details?.cache_write_tokens ?? json.usage.prompt_cache_creation_tokens),
     };
   }
 }

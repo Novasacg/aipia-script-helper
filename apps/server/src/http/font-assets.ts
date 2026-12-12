@@ -13,7 +13,8 @@ export interface FontAssetBase {
 
 /** 只认 https 地址(可带路径);空或不合法返回 null,调用方按没配处理 */
 export function parseFontAssetBase(raw: string | undefined): FontAssetBase | null {
-  const base = (raw ?? "").trim().replace(/\/+$/, "");
+  if (!raw || /\p{Cc}/u.test(raw)) return null;
+  const base = raw.trim();
   if (!base) return null;
   let url: URL;
   try {
@@ -21,14 +22,15 @@ export function parseFontAssetBase(raw: string | undefined): FontAssetBase | nul
   } catch {
     return null;
   }
-  if (url.protocol !== "https:" || url.search || url.hash || url.username || url.password) return null;
-  return { base, origin: url.origin };
+  if (url.protocol !== "https:" || /[?#]/.test(url.href) || url.username || url.password) return null;
+  return { base: url.href.replace(/\/+$/, ""), origin: url.origin };
 }
 
 /** 把字体 CSS 里的 url(/fonts/…) 改成「CDN 优先、本机兜底」两个来源 */
 export function rewriteFontCss(css: string, base: string): string {
+  const quoted = (value: string) => `url("${value.replace(/["\\]/g, "\\$&")}")`;
   return css.replace(
     /url\((\/fonts\/[^)\s]+)\)((?:\s*format\([^)]*\))?)/g,
-    (_match, path: string, format: string) => `url(${base}${path})${format},url(${path})${format}`,
+    (_match, path: string, format: string) => `${quoted(base + path)}${format},${quoted(path)}${format}`,
   );
 }

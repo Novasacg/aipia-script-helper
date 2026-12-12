@@ -11,3 +11,12 @@ export const sessionKey = async (token: string): Promise<string> =>
 export const legacySessionKey = (token: string): string => `session:${token}`;
 
 export const LEGACY_SESSION_KEY_PREFIX = "session:pia-s-";
+
+/** 新旧版会话均由 24 字节随机数生成，校验通过后才可构造旧文件名。 */
+export const isSessionToken = (token: string): boolean =>
+  token.length === 54 && /^pia-s-[a-f0-9]{48}$/.test(token);
+
+export function isExpired(expiresAt: string, now = Date.now()): boolean {
+  const exp = typeof expiresAt === "string" ? Date.parse(expiresAt) : NaN;
+  return !Number.isFinite(exp) || exp <= now;
+}

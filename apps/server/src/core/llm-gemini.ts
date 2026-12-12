@@ -1,12 +1,14 @@
+import { tokenCount } from "./llm-usage.ts";
 import type { AppConfig } from "../config.ts";
 import {
+  credentialScope,
   compatibleTemperatureOptions, formatFallbackKey, geminiAuthHeaders, geminiThinkingLevel, isGeminiCachedContentError,
   isGeminiFormatCompatibilityError, isGeminiThinkingCompatibilityError, reasoningEffortRejectionKey,
   startWithReasoningEffortFallback,
 } from "./llm-compat.ts";
 import { startWithFormatFallback } from "./llm-format-fallback.ts";
-import { createSseParser, LlmStreamInterruptedError, readUtf8Stream, throwIfAborted } from "./llm-stream.ts";
-import { createLlmDeadlineSignal, startLlmStream } from "./llm-transport.ts";
+import { createSseParser, LlmResponseLimitError, LlmStreamInterruptedError, readUtf8Stream, throwIfAborted } from "./llm-stream.ts";
+import { createLlmDeadlineSignal, limitResponseBody, startLlmStream } from "./llm-transport.ts";
 import { createTimingTracker } from "./llm-timing.ts";
 import type { LlmClient, LlmContextCache, LlmContextCacheRequest, LlmRequest, LlmResult, LlmUsage } from "./llm-types.ts";
 
@@ -16,8 +18,20 @@ const GEMINI_EXPLICIT_CACHE_MIN_CHARS = 4_000;
 const GEMINI_EXPLICIT_CACHE_CREATE_TIMEOUT_MS = 12_000;
 const GEMINI_EXPLICIT_CACHE_DELETE_TIMEOUT_MS = 5_000;
 const MAX_UNSUPPORTED_EXPLICIT_CACHE = 200;
-const unsupportedGeminiExplicitCache = new Set<string>();
-const expiredGeminiContextCaches = new Set<string>();
+const unsupportedGeminiExplicitCache = new Map<string, number>();
+const expiredGeminiContextCaches = new Map<string, number>();
+
+function unavailable(memory: Map<string, number>, key: string): boolean {
+  if ((memory.get(key) ?? 0) > Date.now()) return true;
+  memory.delete(key);
+  return false;
+}
+
+function rememberUnavailable(memory: Map<string, number>, key: string): void {
+  memory.delete(key);
+  if (memory.size >= MAX_UNSUPPORTED_EXPLICIT_CACHE) memory.delete(memory.keys().next().value!);
+  memory.set(key, Date.now() + 6 * 60 * 60_000);
+}
 
 /** 仅供测试复位 Gemini 显式缓存支持状态记忆。 */
 export function resetGeminiExplicitCacheSupport(): void {
@@ -50,7 +64,7 @@ export function createGeminiCompatClient(config: AppConfig): LlmClient {
       const timing = createTimingTracker(onDelta);
       const deadlineSignal = createLlmDeadlineSignal(req.signal);
       const res = await startGeminiWithFormatFallback(url, config, req, deadlineSignal);
-      return timing.finish(await readGeminiStream(res, timing.onDelta, deadlineSignal));
+      return timing.finish(await readGeminiStream(res, delta => timing.onDelta(delta), deadlineSignal));
     },
     async createContextCache(cacheReq) {
       return createGeminiContextCache(config, model, cacheReq);
@@ -67,8 +81,8 @@ async function createGeminiContextCache(
   if (req.system.length + req.jsonNote.length + req.context.length < GEMINI_EXPLICIT_CACHE_MIN_CHARS) {
     return null;
   }
-  const supportKey = explicitCacheSupportKey(config.openaiCompatBaseUrl, model);
-  if (unsupportedGeminiExplicitCache.has(supportKey)) return null;
+  const supportKey = explicitCacheSupportKey(config.openaiCompatBaseUrl, model) + "|" + await credentialScope(config.openaiCompatApiKey);
+  if (unavailable(unsupportedGeminiExplicitCache, supportKey)) return null;
 
   throwIfAborted(req.signal);
   const url = `${config.openaiCompatBaseUrl}/cachedContents`;
@@ -92,18 +106,18 @@ async function createGeminiContextCache(
         ttl: `${ttlSeconds}s`,
       }),
     });
+    res = limitResponseBody(res, res.ok ? 1024 * 1024 : 4096, signal);
   } catch (error) {
-    if (req.signal?.aborted) throw error;
+    throwIfAborted(req.signal);
+    if (error instanceof LlmResponseLimitError) throw error;
     return null;
   }
 
   if (!res.ok) {
     const body = await res.text().catch(() => "");
+    throwIfAborted(req.signal);
     if (isExplicitCachePermanentUnsupported(res.status, body)) {
-      if (unsupportedGeminiExplicitCache.size >= MAX_UNSUPPORTED_EXPLICIT_CACHE) {
-        unsupportedGeminiExplicitCache.clear();
-      }
-      unsupportedGeminiExplicitCache.add(supportKey);
+      rememberUnavailable(unsupportedGeminiExplicitCache, supportKey);
     }
     return null;
   }
@@ -111,7 +125,9 @@ async function createGeminiContextCache(
   let json: unknown;
   try {
     json = await res.json();
-  } catch {
+  } catch (error) {
+    throwIfAborted(req.signal);
+    if (error instanceof LlmResponseLimitError) throw error;
     return null;
   }
   const name = typeof (json as { name?: unknown })?.name === "string"
@@ -128,12 +144,13 @@ async function createGeminiContextCache(
       if (released) return;
       released = true;
       try {
-        await fetch(deleteUrl, {
+        const deleted = await fetch(deleteUrl, {
           method: "DELETE",
           headers: geminiAuthHeaders(deleteUrl, config.openaiCompatApiKey),
           redirect: "error",
           signal: AbortSignal.timeout(GEMINI_EXPLICIT_CACHE_DELETE_TIMEOUT_MS),
         });
+        void deleted.body?.cancel().catch(() => {});
       } catch {
         // 清理失败交由远端 TTL 自动过期,不影响主流程。
       }
@@ -188,14 +205,16 @@ async function startGeminiWithFormatFallback(
   req: LlmRequest,
   signal: AbortSignal,
 ): Promise<Response> {
+  const scope = await credentialScope(config.openaiCompatApiKey);
   const modes = ["schema", "json", "prompt"] as const;
   const level = geminiThinkingLevel(config.openaiReasoningEffort);
-  const key = reasoningEffortRejectionKey("gemini", config.openaiCompatBaseUrl, config.model, level);
-  const formatKey = formatFallbackKey("gemini", config.openaiCompatBaseUrl, config.model, req.schema);
+  const key = reasoningEffortRejectionKey("gemini", config.openaiCompatBaseUrl, config.model, level, scope);
+  const formatKey = formatFallbackKey("gemini", config.openaiCompatBaseUrl, config.model, req.schema, scope);
   const start = (cachedContentName: string | null) =>
     startWithFormatFallback(modes, (mode) => startWithReasoningEffortFallback(key, (sendEffort) =>
       startLlmStream({
         url,
+        responseByteLimit: config.llmResponseByteLimit,
         body: JSON.stringify(buildGeminiBody(config, req, mode, sendEffort ? level : null, cachedContentName)),
         headers: {
           ...geminiAuthHeaders(url, config.openaiCompatApiKey),
@@ -207,17 +226,14 @@ async function startGeminiWithFormatFallback(
       }), isGeminiThinkingCompatibilityError),
     isGeminiFormatCompatibilityError, formatKey);
 
-  const expiredKey = req.contextCacheName ? `${config.openaiCompatBaseUrl}|${req.contextCacheName}` : "";
-  if (!req.contextCacheName || expiredGeminiContextCaches.has(expiredKey)) return start(null);
+  const expiredKey = req.contextCacheName ? scope + "|" + `${config.openaiCompatBaseUrl}|${req.contextCacheName}` : "";
+  if (!req.contextCacheName || unavailable(expiredGeminiContextCaches, expiredKey)) return start(null);
   try {
     return await start(req.contextCacheName);
   } catch (error) {
     // 显式缓存在长本中途过期或被拒绝时,按端点+资源名记下失效状态让同作业后续块直接内联,避免每块反复撞 400/404。
     if (!isGeminiCachedContentError(error)) throw error;
-    if (expiredGeminiContextCaches.size >= MAX_UNSUPPORTED_EXPLICIT_CACHE) {
-      expiredGeminiContextCaches.clear();
-    }
-    expiredGeminiContextCaches.add(expiredKey);
+    rememberUnavailable(expiredGeminiContextCaches, expiredKey);
     return start(null);
   }
 }
@@ -230,9 +246,9 @@ function readGeminiUsage(usageJson: unknown): LlmUsage {
     cachedContentTokenCount?: number;
   };
   return {
-    inputTokens: usage?.promptTokenCount ?? 0,
-    outputTokens: (usage?.candidatesTokenCount ?? 0) + (usage?.thoughtsTokenCount ?? 0),
-    cacheReadTokens: usage?.cachedContentTokenCount ?? 0,
+    inputTokens: tokenCount(usage?.promptTokenCount),
+    outputTokens: Math.min(Number.MAX_SAFE_INTEGER, tokenCount(usage?.candidatesTokenCount) + tokenCount(usage?.thoughtsTokenCount)),
+    cacheReadTokens: tokenCount(usage?.cachedContentTokenCount),
     cacheWriteTokens: 0,
   };
 }

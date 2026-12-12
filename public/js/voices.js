@@ -1,7 +1,7 @@
-import { closeModal, openModal, wireModalDialog } from "./dialog.js?v=5";
-import { api, fetchVoiceSample } from "./api.js?v=41";
-import { getRoleSpeeds, getRoleVoices, saveRoleSpeeds, saveRoleVoices } from "./settings.js?v=9";
-import { pauseLineAudio } from "./tts.js?v=37";
+import { closeModal, openModal, wireModalDialog } from "./dialog.js?v=6";
+import { api, fetchVoiceSample } from "./api.js?v=43";
+import { getRoleSpeeds, getRoleVoices, saveRoleSpeeds, saveRoleVoices } from "./settings.js?v=10";
+import { pauseLineAudio } from "./tts.js?v=39";
 
 /**
  * 角色音色:玩家给每个角色挑一个声音(从后台的预设音色库里按男女挑)、调语速,只记在这台设备上。
@@ -44,6 +44,7 @@ function createSamplePlayer() {
   const sampleUrls = new Map();
   let sampleRun = 0;
   let sampleButton = null;
+  let owner = null;
   let sampleAbort = null;
   let hasSampleSource = false;
 
@@ -55,20 +56,18 @@ function createSamplePlayer() {
     sampleAudio?.pause();
     setSampleButton(sampleButton, "idle");
     sampleButton = null;
+    owner = null;
   }
 
   /** 必须在点击处理里同步调用:iOS 只认用户手势里的第一次 play() */
   function sampleElement() {
     if (!sampleAudio) {
       sampleAudio = new Audio();
-      sampleAudio.addEventListener("ended", () => {
-        // 首次点击用 SILENT_WAV 解锁音频的 ended 事件不能清掉正在加载/播放的真实样音状态
-        if (!hasSampleSource) return;
-        hasSampleSource = false;
-        setSampleButton(sampleButton, "idle");
-        sampleButton = null;
-      });
-
+      const reset = () => {
+        if (hasSampleSource) stopSample();
+      };
+      sampleAudio.addEventListener("ended", reset);
+      sampleAudio.addEventListener("error", reset);
       sampleAudio.src = SILENT_WAV;
       sampleAudio.play().catch(() => {});
     }
@@ -82,6 +81,7 @@ function createSamplePlayer() {
     pauseLineAudio();
     const run = sampleRun;
     sampleButton = button;
+    owner = button.closest("details");
     setSampleButton(button, "loading");
     try {
       let url = sampleUrls.get(voiceId);
@@ -93,6 +93,7 @@ function createSamplePlayer() {
         sampleUrls.set(voiceId, url);
       }
       if (run !== sampleRun) return;
+      if (!owner?.open || !button.closest("dialog[open]")) return stopSample();
       el.src = url;
       hasSampleSource = true;
       // 换 src 会把倍速重置成 defaultPlaybackRate,两个都设;样音是现成的录音,按这个角色的语速变速放个大概
@@ -102,9 +103,7 @@ function createSamplePlayer() {
       if (run === sampleRun) setSampleButton(button, "playing");
     } catch (error) {
       if (run !== sampleRun) return;
-      hasSampleSource = false;
-      setSampleButton(button, "idle");
-      sampleButton = null;
+      stopSample();
       if (error?.name !== "AbortError") onError(error);
     }
   }
@@ -120,7 +119,11 @@ function createSamplePlayer() {
     sampleUrls.clear();
   }
 
-  return { toggleSample, stopSample, dispose };
+  function syncOwner(details) {
+    if (owner && (!owner.open || (details.open && details !== owner))) stopSample();
+  }
+
+  return { toggleSample, stopSample, syncOwner, dispose };
 }
 
 let seq = 0;
@@ -129,7 +132,7 @@ let seq = 0;
  * roles: [{ name, color, lines }](只含有可朗读台词的角色,按正文角色顺序)
  * focusRole: 打开时展开的角色(播放条上点「音色」时是正在读的那句的角色)
  */
-export function openVoiceDialog({ scriptId, roles, myRoles = [], focusRole = null }) {
+export function openVoiceDialog({ scriptId, roles, myRoles = [], focusRole = null, onChange }) {
   return new Promise((resolve) => {
     const id = `pia-voices-${++seq}`;
     const samples = createSamplePlayer();
@@ -290,6 +293,7 @@ export function openVoiceDialog({ scriptId, roles, myRoles = [], focusRole = nul
             choices = rest;
           }
           saveRoleVoices(scriptId, choices);
+          onChange?.();
           current.textContent = summaryText(role.name);
           syncReset();
         });
@@ -297,6 +301,7 @@ export function openVoiceDialog({ scriptId, roles, myRoles = [], focusRole = nul
       };
       // 同一时间只展开一个角色,列表才不会拉得太长
       details.addEventListener("toggle", () => {
+        samples.syncOwner(details);
         if (!details.open) return;
         if (!body) fill();
         for (const other of list.querySelectorAll("details[open]")) if (other !== details) other.open = false;
@@ -335,6 +340,7 @@ export function openVoiceDialog({ scriptId, roles, myRoles = [], focusRole = nul
         const { [role.name]: _removed, ...rest } = speeds;
         speeds = speed === 1 ? rest : { ...rest, [role.name]: speed };
         saveRoleSpeeds(scriptId, speeds);
+        onChange?.();
         current.textContent = summaryText(role.name);
         syncReset();
       });
@@ -369,6 +375,7 @@ export function openVoiceDialog({ scriptId, roles, myRoles = [], focusRole = nul
       speeds = {};
       saveRoleVoices(scriptId, choices);
       saveRoleSpeeds(scriptId, speeds);
+      onChange?.();
       render();
       (list.querySelector("details[open] summary") ?? dialog.querySelector(".pia-btn-go"))?.focus({ preventScroll: true });
     });

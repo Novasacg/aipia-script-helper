@@ -26,29 +26,29 @@ export function createCoverSync({ api, session, apply }) {
   let timer;
   // 首次收到书架列表后再退让 600ms,不与首屏封面和关键接口争抢带宽
   let nextStart = 0;
-  let observingRows = false;
+
   let rejectedSession;
 
-  const observer = new IntersectionObserver(entries => {
+  const observer = typeof IntersectionObserver === "function" ? new IntersectionObserver(entries => {
     for (const { target, isIntersecting } of entries) {
       if (!target.isConnected) continue;
       if (isIntersecting) visible.add(target.dataset.id);
       else visible.delete(target.dataset.id);
     }
     schedule();
-  }, { rootMargin: "200px 0px" });
+  }, { rootMargin: "200px 0px" }) : null;
 
   function nextCandidate() {
     for (const key of visible) {
       if (candidates.has(key)) return key;
     }
     // 已挂观察器时仅补全可见及即将进入视口的行,避免替折叠外数百本空耗带宽
-    return observingRows ? null : candidates.values().next().value ?? null;
+    return observer ? null : candidates.values().next().value ?? null;
   }
 
   function schedule() {
     const token = session();
-    if (timer || !token || token === rejectedSession) return;
+    if (document.hidden || timer || !token || token === rejectedSession) return;
     if (!writes.length && (count >= 80 || busy.size >= 2 || !nextCandidate())) return;
     timer = setTimeout(step, Math.max(0, nextStart - Date.now()));
   }
@@ -62,7 +62,7 @@ export function createCoverSync({ api, session, apply }) {
   function step() {
     timer = undefined;
     const token = session();
-    if (!token || token === rejectedSession) return;
+    if (document.hidden || !token || token === rejectedSession) return;
     const { signal } = controller;
     const current = () => !signal.aborted && token === session();
     if (writes.length) {
@@ -107,48 +107,44 @@ export function createCoverSync({ api, session, apply }) {
     schedule();
   }
 
-  function stop() {
+  function pause() {
     controller.abort();
     controller = new AbortController();
-    observer.disconnect();
+    observer?.disconnect();
     clearTimeout(timer);
     timer = undefined;
     candidates.clear();
     busy.clear();
     visible.clear();
     writes.length = 0;
+  }
+
+  function stop() {
+    pause();
     count = 0;
     nextStart = 0;
-    observingRows = false;
     rejectedSession = undefined;
     try { sessionStorage.removeItem(countKey); } catch {}
   }
 
   return {
     update(items, list) {
-      observer.disconnect();
+      observer?.disconnect();
       visible.clear();
       if (!nextStart) nextStart = Date.now() + 600;
       candidates = new Set(items.filter(item => item.cover === undefined && item.source !== "upload" &&
         /^\d+$/.test(item.id) && !busy.has(String(item.id)) && !(misses[item.id] > Date.now() - cooldown))
         .map(item => String(item.id)));
-      observingRows = false;
-      for (const row of list.children) {
-        if (!candidates.has(row.dataset.id)) continue;
-        observer.observe(row);
-        observingRows = true;
-      }
-      // 初次可见性通知之后才挑第一本。后台隐藏或筛选无结果时仍可慢速补全。
-      if (!observingRows || writes.length) schedule();
+      if (observer) this.observeRows(list.children);
+      schedule();
     },
     observeRows(rows) {
+      if (!observer) return;
       for (const row of rows) {
-        if (candidates.has(row.dataset.id)) {
-          observer.observe(row);
-          observingRows = true;
-        }
+        if (candidates.has(row.dataset.id)) observer.observe(row);
       }
     },
+    pause,
     stop,
   };
 }

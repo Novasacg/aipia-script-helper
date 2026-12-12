@@ -34,7 +34,7 @@ export interface PageParts {
  * 若 DOM 未渲染正文,则回退到页面 JSON 里的 content(老编辑器/未渲染场景)。
  * 都拿不到返回 null。
  */
-export function extractPageParts(fullHtml: string): PageParts | null {
+export function extractPageParts(fullHtml: string, scriptId?: string): PageParts | null {
   const root = parse(fullHtml);
   const rawTitle = (root.querySelector("title")?.text ?? "").trim();
   const title = rawTitle.replace(/\s*-\s*爱[Pp]ia戏网[\s\S]*$/, "").trim() || `剧本`;
@@ -48,7 +48,7 @@ export function extractPageParts(fullHtml: string): PageParts | null {
   }
 
   // 2) 回退:从页面 JSON 取 content(老编辑器,或 DOM 尚未渲染)
-  const state = extractAipiaxiState(fullHtml);
+  const state = extractAipiaxiState(fullHtml, scriptId);
   if (state && state.content.trim()) {
     return {
       title,
@@ -321,7 +321,8 @@ interface RawPara {
 
 function classify(el: HTMLElement, knownRoles: Set<string>): RawPara | null {
   const tag = (el.tagName ?? "").toUpperCase();
-  const dataId = el.getAttribute("data-id") ?? null;
+  const attr = el.getAttribute("data-id");
+  const dataId = attr?.trim() ? attr : null;
   const cls = el.classList;
   const text = textOf(el);
 
@@ -542,24 +543,28 @@ function inlineCues(el: HTMLElement, para: RawPara): InlineCue[] {
   return result;
 }
 
-const INLINE_TAG_RE = /^(?:BR|SPAN|STRONG|B|I|EM|U|FONT|SMALL|BIG)$/;
+const INLINE_TAG_RE = /^(?:SPAN|STRONG|B|I|EM|U|FONT|SMALL|BIG|A|S|DEL|MARK|SUB|SUP|RUBY|CODE|IMG)$/;
 
-/**
- * 极老的剧本正文是 `文字<br>文字<br>` 直接写在容器里、没有任何 <p>,逐元素遍历会一段都读不到。
- * 只含文字与行内标签时按 <br> 拆成 <p> 再走正常解析;已有段落结构的正文原样返回。
- */
-function splitBareTextArticle(article: HTMLElement): HTMLElement {
-  const nodes = article.childNodes;
-  const hasBareText = nodes.some((node) => node instanceof TextNode && node.text.trim());
-  const onlyInline = nodes.every((node) => !(node instanceof HTMLElement) || INLINE_TAG_RE.test(node.tagName ?? ""));
-  if (!hasBareText || !onlyInline) return article;
-  const paragraphs = article.innerHTML
-    .split(/<br\s*\/?>/i)
-    .map((segment) => segment.trim())
-    .filter((segment) => parse(segment).text.trim())
-    .map((segment) => `<p>${segment}</p>`)
-    .join("");
-  return parse(`<div>${paragraphs}</div>`).firstChild as HTMLElement;
+/** 只给顶层连续的文字和行内标签补段落，规范块节点原样交给 classify。 */
+function articleElements(article: HTMLElement): HTMLElement[] {
+  const elements: HTMLElement[] = [];
+  let inline: HTMLElement | null = null;
+  const flush = () => {
+    if (inline) elements.push(inline);
+    inline = null;
+  };
+  for (const node of article.childNodes) {
+    if (node instanceof HTMLElement && !INLINE_TAG_RE.test(node.tagName)) {
+      flush();
+      if (node.tagName !== "BR") elements.push(node);
+    } else if (node instanceof HTMLElement || node instanceof TextNode) {
+      if (!inline && node instanceof TextNode && !node.text.trim()) continue;
+      inline ??= new HTMLElement("p", {});
+      inline.appendChild(node);
+    }
+  }
+  flush();
+  return elements;
 }
 
 export interface ParseMeta {
@@ -581,13 +586,11 @@ export async function parseArticle(
   // 老编辑器 JSON 正文可能带 <html><head><body> 外壳,钻到真正放段落的 body 再遍历
   const body = article.querySelector("body");
   if (body) article = body;
-  article = splitBareTextArticle(article);
   const roleSet = new Set(knownRoles);
 
   const rawCandidates: RawPara[] = [];
   const sourceElements: HTMLElement[] = [];
-  for (const child of article.childNodes) {
-    if (!(child instanceof HTMLElement)) continue;
+  for (const child of articleElements(article)) {
     const para = classify(child, roleSet);
     if (para) {
       rawCandidates.push(para);
@@ -598,9 +601,16 @@ export async function parseArticle(
 
   // 段落 ID:优先 data-id(站点 nanoid,稳定);缺失/重复时用位置+文本哈希兜底
   const seen = new Set<string>();
+  const counts = new Map<string, number>();
   const paragraphs: Paragraph[] = raws.map((raw, index) => {
-    let id = raw.dataId ?? `p${index}-${djb2Hex(raw.text)}`;
-    while (seen.has(id)) id = `${id}-x`;
+    const base = raw.dataId ?? `p${index}-${djb2Hex(raw.text)}`;
+    let count = counts.get(base) ?? 0;
+    let id = base;
+    while (seen.has(id)) {
+      count++;
+      id = base + (count === 1 ? "-x" : "-x" + count);
+    }
+    counts.set(base, count);
     seen.add(id);
     const { dataId: _dataId, ...rest } = raw;
     const cues = inlineCues(sourceElements[index], raw);

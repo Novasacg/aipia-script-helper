@@ -1,13 +1,25 @@
+import { sha256Hex } from "./hash.ts";
 import type { AppConfig, LlmProvider, OpenAICompatFormat, OpenAIReasoningEffort } from "../config.ts";
 import type { LlmRequest, LlmUsage } from "./llm-types.ts";
+
+// 仅用于进程内能力记忆，不能进入正式缓存键、日志或请求。
+const scopeSalt = crypto.randomUUID();
+export async function credentialScope(apiKey: string): Promise<string> {
+  return (await sha256Hex(scopeSalt + apiKey)).slice(0, 24);
+}
 
 const isDeepSeekModel = (model: string) => /^deepseek(?:-|$)/i.test(model.trim());
 // 仅用于兼容上一版已显式发送 effort 的缓存，不作为厂商能力白名单。
 const previouslySentDeepSeekEffort = (model: string) =>
   /^deepseek-(?:flash|v4(?:\.\d+)?-(?:pro|flash))(?:-|$)/i.test(model.trim());
 export const isMimoModel = (model: string) => /^mimo(?:-|$)/i.test(model.trim());
-const isClaudeModel = (model: string) => /(?:^|[\/.])claude(?:[-\/.]|$)|^opus(?:[-\/.]|$)/i.test(model.trim());
+const isClaudeModel = (model: string) => /(?:^|[/.])claude(?:[-/.]|$)|^opus(?:[-/.]|$)/i.test(model.trim());
 export const isGpt62Model = (model: string) => /(?:^|[/:_-])gpt-6\.2(?:$|[/:_.-])/i.test(model.trim());
+
+/** 只有这两条 OpenAI 协议路线使用首块复放，其他模型仅需预热前缀。 */
+export function supportsFirstChunkReplay(config: AppConfig): boolean {
+  return config.provider === "openai" && config.openaiCompatFormat !== "gemini" && isGpt62Model(config.model);
+}
 
 export const DEFAULT_FIRST_CHUNK_REPLY = "上一批已完成。";
 export const REPAIR_FIRST_CHUNK_REPLY = "本次任务见下一条。";
@@ -40,22 +52,33 @@ export function formatCacheHitRate(provider: LlmProvider, usage: LlmUsage): stri
 
 /** 进程内有界 TTL 锚点记忆：暂停/中断后在缓存有效期内续标或切场说戏时继续复用已预热的首块指令。 */
 export class WarmAnchorCache {
-  readonly #entries = new Map<string, { instruction: string; expiresAt: number }>();
+  readonly #entries = new Map<string, { instruction: string; expiresAt: number; bytes: number }>();
   readonly #ttlMs: number;
   readonly #maxEntries: number;
+  readonly #maxBytes: number;
+  readonly #maxEntryBytes: number;
+  #bytes = 0;
   readonly #now: () => number;
 
-  constructor(options: { ttlMs?: number; maxEntries?: number; now?: () => number } = {}) {
+  constructor(options: { ttlMs?: number; maxEntries?: number; maxBytes?: number; maxEntryBytes?: number; now?: () => number } = {}) {
     this.#ttlMs = options.ttlMs ?? 20 * 60 * 60_000;
     this.#maxEntries = Math.max(1, options.maxEntries ?? 200);
+    this.#maxBytes = options.maxBytes ?? 4 * 1024 * 1024;
+    this.#maxEntryBytes = options.maxEntryBytes ?? 128 * 1024;
     this.#now = options.now ?? Date.now;
+  }
+
+  #remove(key: string): void {
+    const entry = this.#entries.get(key);
+    if (entry) this.#bytes -= entry.bytes;
+    this.#entries.delete(key);
   }
 
   get(key: string): string | undefined {
     const hit = this.#entries.get(key);
     if (!hit) return undefined;
     if (hit.expiresAt <= this.#now()) {
-      this.#entries.delete(key);
+      this.#remove(key);
       return undefined;
     }
     this.#entries.delete(key);
@@ -64,18 +87,21 @@ export class WarmAnchorCache {
   }
 
   set(key: string, instruction: string): void {
-    if (!instruction) return;
-    this.#entries.delete(key);
-    this.#entries.set(key, { instruction, expiresAt: this.#now() + this.#ttlMs });
-    while (this.#entries.size > this.#maxEntries) {
+    this.#remove(key);
+    const bytes = (instruction.length + key.length) * 2;
+    if (!instruction || bytes > Math.min(this.#maxEntryBytes, this.#maxBytes)) return;
+    this.#entries.set(key, { instruction, expiresAt: this.#now() + this.#ttlMs, bytes });
+    this.#bytes += bytes;
+    while (this.#entries.size > this.#maxEntries || this.#bytes > this.#maxBytes) {
       const oldest = this.#entries.keys().next().value;
       if (oldest === undefined || oldest === key) break;
-      this.#entries.delete(oldest);
+      this.#remove(oldest);
     }
   }
 
   clear(): void {
     this.#entries.clear();
+    this.#bytes = 0;
   }
 }
 
@@ -196,12 +222,15 @@ export function reasoningEffortRejectionKey(
   baseUrl: string,
   model: string,
   effort?: string | null,
+  scope = "",
 ): string {
-  return effort ? `${protocol}|${baseUrl}|${model}|${effort}` : `${protocol}|${baseUrl}|${model}`;
+  const scoped = scope ? protocol + "|" + scope : protocol;
+  return effort ? `${scoped}|${baseUrl}|${model}|${effort}` : `${scoped}|${baseUrl}|${model}`;
 }
 
-export function promptCacheKeyRejectionKey(protocol: string, baseUrl: string, model: string): string {
-  return `${protocol}|${baseUrl}|${model}`;
+export function promptCacheKeyRejectionKey(protocol: string, baseUrl: string, model: string, scope = ""): string {
+  const scoped = scope ? protocol + "|" + scope : protocol;
+  return `${scoped}|${baseUrl}|${model}`;
 }
 
 function stableShortHash(input: string): string {
@@ -219,8 +248,10 @@ export function formatFallbackKey(
   baseUrl: string,
   model: string,
   schema: Record<string, unknown>,
+  scope = "",
 ): string {
-  return `${protocol}|${baseUrl}|${model}|${stableShortHash(JSON.stringify(schema))}`;
+  const scoped = scope ? protocol + "|" + scope : protocol;
+  return `${scoped}|${baseUrl}|${model}|${stableShortHash(JSON.stringify(schema))}`;
 }
 
 /** 生成 <=64 ASCII 字符的稳定前缀缓存键,同一剧本同任务的所有分块共享同一键。 */

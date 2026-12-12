@@ -131,7 +131,7 @@ export function importRoutes(deps: AppDeps): Hono<AppEnv> {
     }
     const id = ALLOWED_ORIGINS.has(sourceOrigin) ? extractArticleId(sourceUrl) : null;
     if (!id) {
-      log(`REJECT 400 url=${sourceUrl}`);
+      log("REJECT 400 剧本链接或本号无效");
       return c.json({ error: "仅支持 aipiaxi 剧本页(article-detail)" }, 400);
     }
 
@@ -151,7 +151,7 @@ export function importRoutes(deps: AppDeps): Hono<AppEnv> {
         action: "import-bookmarklet",
         target: `${doc.title}(${id})${written ? "" : " 保留已有版本"}`,
         ip: clientIp(c),
-      }).catch(() => {});
+      }, config.geoIpEnabled).catch(() => {});
       return c.json({
         ok: true,
         id,
@@ -176,7 +176,7 @@ export function importRoutes(deps: AppDeps): Hono<AppEnv> {
         ];
         const found = markers.map((m) => `${m}:${(h.match(new RegExp(m, "g")) || []).length}`).join(" ");
         log(`REJECT 422 解析不到正文 id=${id} html.length=${h.length} 标记[${found}]`);
-        return c.json({ error: err.message }, 422);
+        return c.json({ error: err.message, code: "article_not_found" }, 422);
       }
       throw err;
     }

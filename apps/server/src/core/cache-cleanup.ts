@@ -1,9 +1,9 @@
 import type { KVStore } from "../storage/types.ts";
 import { consolidateAnalyses } from "./analysis-cache.ts";
 import { consolidateAnnotations } from "./annotation-cache.ts";
-import { consolidateReviews } from "./script-review.ts";
+import { consolidateReviews, REVIEW_NAMESPACE } from "./script-review.ts";
 
-const NAMESPACES = ["ann", "an", "an-review"] as const;
+const NAMESPACES = ["ann", "an", REVIEW_NAMESPACE] as const;
 /** 已下线的「AI 写作判断」留下的缓存:启动时整个清掉 */
 const RETIRED_NAMESPACES = ["an-aistyle"] as const;
 
@@ -12,9 +12,17 @@ const RETIRED_NAMESPACES = ["an-aistyle"] as const;
  * 以前缓存键含模型,每换一次模型就多存一份、旧的再也读不到;这里把可用的那份挪到新键,其余删掉。
  */
 export async function consolidateGeneratedCaches(store: KVStore): Promise<{ scripts: number; removed: number; failed: number }> {
-  const ids = new Set<string>();
+  type Group = Partial<Record<(typeof NAMESPACES)[number], string[]>>;
+  const groups = new Map<string, Group>();
   for (const ns of NAMESPACES) {
-    for (const key of await store.list(`${ns}:`)) ids.add(key.slice(ns.length + 1).split(":")[0]);
+    for (const key of await store.list(ns + ":")) {
+      const end = key.indexOf(":", ns.length + 1);
+      if (end <= ns.length + 1) continue;
+      const id = key.slice(ns.length + 1, end);
+      const group = groups.get(id) ?? {};
+      (group[ns] ??= []).push(key);
+      groups.set(id, group);
+    }
   }
   let scripts = 0;
   let removed = 0;
@@ -25,11 +33,12 @@ export async function consolidateGeneratedCaches(store: KVStore): Promise<{ scri
       removed += 1;
     }
   }
-  for (const id of ids) {
+  for (const [id, group] of groups) {
     try {
-      const count = await consolidateAnnotations(store, id) +
-        await consolidateAnalyses(store, id) +
-        await consolidateReviews(store, id);
+      let count = 0;
+      if (group.ann) count += await consolidateAnnotations(store, id, group.ann);
+      if (group.an) count += await consolidateAnalyses(store, id, group.an);
+      if (group[REVIEW_NAMESPACE]) count += await consolidateReviews(store, id, group[REVIEW_NAMESPACE]);
       if (count) {
         scripts += 1;
         removed += count;

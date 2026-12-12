@@ -5,13 +5,14 @@ import type { ScriptDoc, ScriptReviewCue, ScriptReviewDoc } from "../types.ts";
 import { sha256Hex } from "./hash.ts";
 import { parseJsonObject } from "./json-repair.ts";
 import { listScriptEntries, newestFirst, pruneOtherEntries } from "./latest-cache.ts";
+import { addUsage } from "./llm-usage.ts";
 import { createLlmClient } from "./llm.ts";
 import { llmReasoningFingerprint, promptCacheKey, reasoningOutputBudget } from "./llm-compat.ts";
 import { isRetryableLlmReadError, throwIfAborted } from "./llm-stream.ts";
 import type { LlmClient, LlmRequest, LlmResult, LlmUsage } from "./llm-types.ts";
 import { PARSER_VERSION } from "./parser.ts";
 import { buildAnalysisContext } from "./prompt.ts";
-import { isCurrentScript, requireCurrentScript, withScriptLifecycle } from "./script-lifecycle.ts";
+import { readCachedScriptDoc, scriptSnapshotEpoch, ScriptUnavailableError, type ScriptGenerationToken, withCurrentScriptGeneration, withScriptLifecycle } from "./script-lifecycle.ts";
 
 /**
  * AI 率与剧本评分(独立按需评估):
@@ -21,6 +22,7 @@ import { isCurrentScript, requireCurrentScript, withScriptLifecycle } from "./sc
 export const REVIEW_PROMPT_VERSION = 1;
 export const REVIEW_PIPELINE_VERSION = 1;
 export const REVIEW_NAMESPACE = "an-review";
+export const EVAL_REVIEW_NAMESPACE = `eval-${REVIEW_NAMESPACE}`;
 
 export const REVIEW_SYSTEM_PROMPT = `你是中文 pia 戏(配音有声剧本)圈的资深主编与文本鉴评专家,审过上万部 2013 年以来的真人原创本,也深度熟悉主流大模型(GPT/Claude/DeepSeek/Kimi/豆包/GLM 等)生成或经人工轻量包装润色的剧本。
 
@@ -173,6 +175,8 @@ export function reviewConfigFingerprint(config: AppConfig): string {
 }
 
 export interface ReviewCacheIdentity {
+  /** 仅用于进程内复核，历史快照默认为第 0 代。 */
+  epoch?: number;
   scriptId: string;
   contentHash: string;
   promptVersion: number;
@@ -198,6 +202,7 @@ export async function reviewCacheIdentity(doc: ScriptDoc): Promise<ReviewCacheId
     inputFingerprint,
     truncated: doc.maybeTruncated,
     key: `${REVIEW_NAMESPACE}:${doc.id}:v1:${digest}`,
+    epoch: scriptSnapshotEpoch(doc),
   };
 }
 
@@ -219,13 +224,21 @@ export function isReviewCacheValid(
   );
 }
 
+async function reviewStillCurrent(store: KVStore, expected: ReviewCacheIdentity): Promise<boolean> {
+  const script = await readCachedScriptDoc(store, expected.scriptId);
+  if (script?.id !== expected.scriptId || script.contentHash !== expected.contentHash) return false;
+  const actual = await reviewCacheIdentity(script);
+  return actual.epoch === (expected.epoch ?? 0) && actual.key === expected.key && actual.inputFingerprint === expected.inputFingerprint &&
+    actual.truncated === expected.truncated;
+}
+
 export async function loadReviewCacheState(
   store: KVStore,
   expected: ReviewCacheIdentity,
   options: { migrate?: boolean } = {},
 ): Promise<{ doc: ScriptReviewDoc | null; scriptCurrent: boolean }> {
   return withScriptLifecycle(store, expected.scriptId, async () => {
-    if (!(await isCurrentScript(store, expected.scriptId, expected.contentHash))) {
+    if (!(await reviewStillCurrent(store, expected))) {
       return { doc: null, scriptCurrent: false };
     }
     const current = await getJson<ScriptReviewDoc>(store, expected.key);
@@ -244,8 +257,13 @@ export async function persistReviewCache(
   store: KVStore,
   expected: ReviewCacheIdentity,
   result: ScriptReviewDoc,
+  // 兼容旧的三参数调用，用读取文档时的代际，不能在提交时补取。
+  generation: ScriptGenerationToken = { store, id: expected.scriptId, epoch: expected.epoch ?? 0 },
+  signal?: AbortSignal,
 ): Promise<ScriptReviewDoc & { inputFingerprint: string }> {
   if (
+    generation.id !== expected.scriptId ||
+    (result.inputFingerprint !== undefined && result.inputFingerprint !== expected.inputFingerprint) ||
     result.scriptId !== expected.scriptId ||
     result.contentHash !== expected.contentHash ||
     result.promptVersion !== expected.promptVersion ||
@@ -254,34 +272,37 @@ export async function persistReviewCache(
   ) {
     throw new Error("评估结果与缓存身份不匹配");
   }
-  return withScriptLifecycle(store, expected.scriptId, async () => {
-    await requireCurrentScript(store, expected.scriptId, expected.contentHash);
+  return withCurrentScriptGeneration(store, generation, async () => {
+    if (!await reviewStillCurrent(store, expected)) throw new ScriptUnavailableError();
     const persisted: ScriptReviewDoc & { inputFingerprint: string } = {
       ...result,
       inputFingerprint: expected.inputFingerprint,
     };
+    signal?.throwIfAborted();
     await putJson(store, expected.key, persisted);
     await pruneOtherEntries(store, REVIEW_NAMESPACE, expected.scriptId, expected.key);
     return persisted;
   });
 }
 
-export async function consolidateReviews(store: KVStore, id: string): Promise<number> {
+export async function consolidateReviews(store: KVStore, id: string, keys?: readonly string[]): Promise<number> {
   return withScriptLifecycle(store, id, async () => {
-    const script = await getJson<ScriptDoc>(store, `script:${id}`);
+    const script = await readCachedScriptDoc(store, id);
     if (script?.id !== id || script.parserVersion !== PARSER_VERSION) return 0;
-    const entries = await listScriptEntries<ScriptReviewDoc>(store, REVIEW_NAMESPACE, id);
+    const entries = await listScriptEntries<ScriptReviewDoc>(store, REVIEW_NAMESPACE, id, keys);
     if (entries.length === 0) return 0;
     const expected = await reviewCacheIdentity(script);
+    // 快照只给出候选键。锁内重读值，若其间刚生成了正式键，交给下次清理。
+    if (keys && !keys.includes(expected.key) && await store.get(expected.key) !== null) return 0;
     const best = entries.filter((entry) => isReviewCacheValid(entry.doc, expected)).sort(newestFirst)[0];
-    if (!best) return pruneOtherEntries(store, REVIEW_NAMESPACE, id, entries.slice().sort(newestFirst)[0].key);
+    if (!best) return pruneOtherEntries(store, REVIEW_NAMESPACE, id, entries.slice().sort(newestFirst)[0].key, keys);
     if (best.key !== expected.key) await putJson(store, expected.key, best.doc);
-    return pruneOtherEntries(store, REVIEW_NAMESPACE, id, expected.key);
+    return pruneOtherEntries(store, REVIEW_NAMESPACE, id, expected.key, keys);
   });
 }
 
 const clamp = (value: string, max: number): string => {
-  const chars = [...value.trim()];
+  const chars = Array.from(value.trim());
   return chars.length > max ? chars.slice(0, max).join("") : chars.join("");
 };
 
@@ -297,8 +318,14 @@ export function groundReviewCues(doc: ScriptDoc, cues: ScriptReviewCue[]): Scrip
     const parts = String(quote ?? "")
       .split(/…|\.{3,}|\/|\s{2,}/u)
       .map(normalizeForGround)
-      .filter((part) => [...part].length >= 4);
-    const grounded = parts.length > 0 && parts.every((part) => body.includes(part));
+      .filter(Boolean);
+    let cursor = 0;
+    const grounded = Array.from(parts.join("")).length >= 4 && parts.every(part => {
+      const at = body.indexOf(part, cursor);
+      if (at < 0) return false;
+      cursor = at + part.length;
+      return true;
+    });
     return {
       cue: clamp(cue, 140),
       quote: grounded ? clamp(quote, 80) : "",
@@ -343,10 +370,7 @@ export async function reviewScript(
       throw error;
     }
     throwIfAborted(signal);
-    usage.inputTokens += result.usage.inputTokens;
-    usage.outputTokens += result.usage.outputTokens;
-    usage.cacheReadTokens += result.usage.cacheReadTokens;
-    usage.cacheWriteTokens += result.usage.cacheWriteTokens;
+    addUsage(usage, result.usage);
     if (result.truncated || result.text === null) {
       outputError = new Error("剧本评估输出被截断,请重试");
     } else {

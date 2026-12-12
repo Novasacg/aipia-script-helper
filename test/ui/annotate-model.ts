@@ -3,11 +3,16 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 
 function parseRequestedIndices(prompt: string): number[] {
-  const matches = [...prompt.matchAll(/^#(\d+)\s+/gmu)];
+  const instruction = prompt.split("</script_text>").at(-1) ?? "";
+  const header = /^请只为下列 (\d+) 行台词生成标注.*\n/mu.exec(instruction);
+  if (!header) return [];
+  const target = instruction.slice(header.index + header[0].length);
+  const matches = target.matchAll(/^#(\d+)(?:[ \t]|$)/gmu);
   const indices: number[] = [];
   for (const match of matches) {
     const value = Number(match[1]);
     if (Number.isInteger(value) && !indices.includes(value)) indices.push(value);
+    if (indices.length === Number(header[1])) break;
   }
   return indices;
 }
@@ -24,7 +29,9 @@ export async function startAnnotateModel() {
       messages?: Array<{ role?: string; content?: string }>;
     };
     const userPrompt = body.messages?.map((m) => m.content ?? "").join("\n") ?? "";
-    const indices = parseRequestedIndices(userPrompt);
+    // 首块复放位于更早的 user 消息，末条才是本次任务。
+    const current = body.messages?.filter((m) => m.role === "user").at(-1);
+    const indices = parseRequestedIndices(current?.content ?? "");
     const isSlow = userPrompt.includes("SLOW_REANNOTATE");
     const isHoldCancel = userPrompt.includes("HOLD_CANCEL");
     const prefix = isSlow ? "新演" : isHoldCancel ? "取消演" : "旧演";

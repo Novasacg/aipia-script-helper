@@ -31,3 +31,16 @@ export function splitTextChunks(text: string, limits: TextChunkLimits): string[]
   flush();
   return chunks.length ? chunks : [text];
 }
+
+/** 截断重试优先在中间 60% 内最近的行尾切分，硬切也不拆开代理对。 */
+export function splitChunkInHalfSafe(chunk: string): [string, string] {
+  if (!chunk.isWellFormed()) throw new RangeError("无法二分无效的 Unicode 文本");
+  const mid = Math.floor(chunk.length / 2);
+  const cuts = [chunk.lastIndexOf("\n", mid - 1) + 1, chunk.indexOf("\n", mid) + 1]
+    .filter(i => i > chunk.length * 0.2 && i < chunk.length * 0.8)
+    .sort((a, b) => Math.abs(a - mid) - Math.abs(b - mid));
+  let cut = cuts[0] ?? mid;
+  if (/[\uDC00-\uDFFF]/.test(chunk.charAt(cut))) cut++;
+  if (cut <= 0 || cut >= chunk.length) throw new RangeError("二分至少需要两个字符");
+  return [chunk.slice(0, cut), chunk.slice(cut)];
+}

@@ -33,6 +33,8 @@ export interface AppConfig {
   chunkSize: number;
   /** 全进程 LLM 请求并发上限 */
   llmMaxConcurrency?: number;
+  /** 探针额外限制成功响应的字节数，不改变正常模型任务。 */
+  llmResponseByteLimit?: number;
   /** 各协议共用的思考强度，由客户端转换为供应商的请求字段 */
   openaiReasoningEffort: OpenAIReasoningEffort;
   /** 标注流水线:首组行数、后续组行数、预取并发 */
@@ -60,6 +62,9 @@ export interface AppConfig {
   /** 监听地址;默认只听本机,由 Caddy 反代对外。需要直连调试时设 LISTEN_HOST=0.0.0.0 */
   host: string;
   dataDir: string;
+  /** 逗号分隔的可信代理 IP，0 禁用转发头，未设置时仅信任回环对端。 */
+  trustProxy?: string;
+  geoIpEnabled?: boolean;
 }
 
 /** 当前 provider 对应的凭据标记(用于"是否已配置"检查) */
@@ -71,11 +76,12 @@ export function activeLlmKey(config: AppConfig): string {
 export const MAX_TTS_CANDIDATES = 3;
 export const clampTtsCandidates = (n: number): number => Math.min(MAX_TTS_CANDIDATES, Math.max(1, Math.floor(n)));
 
-function intOr(value: string | undefined, fallback: number): number {
-  // Number("") === 0:空值(如 `DAILY_ANNOTATE_LIMIT=`)必须当"未设置",否则配额变不限、分块变 1。
-  if (value === undefined || value.trim() === "") return fallback;
+function intOr(name: string, value: string | undefined, fallback: number, min = 0, max = Number.MAX_SAFE_INTEGER): number {
+  if (!value?.trim()) return fallback;
   const n = Number(value);
-  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
+  if (/^\d+$/.test(value.trim()) && Number.isSafeInteger(n) && n >= min && n <= max) return n;
+  console.warn(`[config] ${name} 必须为 ${min}–${max} 的整数，已回退为 ${fallback}`);
+  return fallback;
 }
 
 function reasoningEffortOr(value: string | undefined, fallback: OpenAIReasoningEffort): OpenAIReasoningEffort {
@@ -112,7 +118,7 @@ export function normalizeOpenAICompatBaseUrl(baseUrl: string, format?: OpenAICom
   return trimmed;
 }
 
-function inferOpenAICompatFormat(baseUrl: string, value: string | undefined): OpenAICompatFormat {
+export function inferOpenAICompatFormat(baseUrl: string, value: unknown): OpenAICompatFormat {
   if (value === "gemini") return "gemini";
   if (value === "responses") return "responses";
   if (value === "chat") return "chat";
@@ -142,25 +148,27 @@ export function loadConfig(env: Record<string, string | undefined>): AppConfig {
     openaiCompatFormat,
     model: env.ANNOTATE_MODEL || "claude-opus-4-8",
     accessToken: env.ACCESS_TOKEN ?? "",
-    dailyAnnotateLimit: intOr(env.DAILY_ANNOTATE_LIMIT, 10),
-    dailyUploadLimit: intOr(env.DAILY_UPLOAD_LIMIT, 5),
-    dailyAnalysisLimit: intOr(env.DAILY_ANALYSIS_LIMIT, 10),
-    chunkSize: Math.max(1, intOr(env.CHUNK_SIZE, 40)),
-    llmMaxConcurrency: Math.max(1, intOr(env.LLM_MAX_CONCURRENCY, 6)),
+    dailyAnnotateLimit: intOr("DAILY_ANNOTATE_LIMIT", env.DAILY_ANNOTATE_LIMIT, 10),
+    dailyUploadLimit: intOr("DAILY_UPLOAD_LIMIT", env.DAILY_UPLOAD_LIMIT, 5),
+    dailyAnalysisLimit: intOr("DAILY_ANALYSIS_LIMIT", env.DAILY_ANALYSIS_LIMIT, 10),
+    chunkSize: intOr("CHUNK_SIZE", env.CHUNK_SIZE, 40, 1),
+    llmMaxConcurrency: intOr("LLM_MAX_CONCURRENCY", env.LLM_MAX_CONCURRENCY, 6, 1),
     openaiReasoningEffort: reasoningEffortOr(env.OPENAI_REASONING_EFFORT, "high"),
-    annotationStarterChunkSize: Math.max(1, intOr(env.ANNOTATION_STARTER_CHUNK_SIZE, 10)),
-    annotationFollowupChunkSize: Math.max(1, intOr(env.ANNOTATION_FOLLOWUP_CHUNK_SIZE, 20)),
-    annotationPrefetchConcurrency: Math.max(1, intOr(env.ANNOTATION_PREFETCH_CONCURRENCY, 3)),
+    annotationStarterChunkSize: intOr("ANNOTATION_STARTER_CHUNK_SIZE", env.ANNOTATION_STARTER_CHUNK_SIZE, 10, 1),
+    annotationFollowupChunkSize: intOr("ANNOTATION_FOLLOWUP_CHUNK_SIZE", env.ANNOTATION_FOLLOWUP_CHUNK_SIZE, 20, 1),
+    annotationPrefetchConcurrency: intOr("ANNOTATION_PREFETCH_CONCURRENCY", env.ANNOTATION_PREFETCH_CONCURRENCY, 3, 1),
     breezeApiKey: env.BREEZE_API_KEY?.trim() ?? "",
     ttsVoiceId: env.BREEZE_TTS_VOICE_ID?.trim() ?? "",
     ttsModel: env.BREEZE_TTS_MODEL?.trim() || "breeze-tts-2",
     ttsVoiceLibrary: [],
-    dailyTtsLimit: intOr(env.DAILY_TTS_LIMIT, 100),
-    ttsCandidates: clampTtsCandidates(intOr(env.TTS_CANDIDATES, 2)),
-    ttsConcurrency: Math.min(64, intOr(env.TTS_CONCURRENCY, 0)),
+    dailyTtsLimit: intOr("DAILY_TTS_LIMIT", env.DAILY_TTS_LIMIT, 100),
+    ttsCandidates: clampTtsCandidates(intOr("TTS_CANDIDATES", env.TTS_CANDIDATES, 2)),
+    ttsConcurrency: Math.min(64, intOr("TTS_CONCURRENCY", env.TTS_CONCURRENCY, 0)),
     ttsDirector: !/^(0|false|off|no)$/i.test(env.TTS_DIRECTOR?.trim() ?? ""),
-    port: intOr(env.PORT, 4173) || 4173,
+    port: intOr("PORT", env.PORT, 4173, 1, 65535),
     host: env.LISTEN_HOST?.trim() || "127.0.0.1",
     dataDir,
+    trustProxy: env.TRUST_PROXY?.trim(),
+    geoIpEnabled: /^(1|true|yes|on)$/i.test(env.GEO_IP_ENABLED?.trim() ?? ""),
   };
 }

@@ -1,5 +1,5 @@
 import type { AppConfig } from "../config.ts";
-import { fetchTtsConcurrencyLimit, TtsBusyError, TtsUpstreamError, type SpeechTake } from "./tts.ts";
+import { voiceListKeyHash, fetchTtsConcurrencyLimit, TtsBusyError, TtsUpstreamError, type SpeechTake } from "./tts.ts";
 
 /**
  * Breeze 按套餐限制同时合成的路数(免费 2、Starter 4、Creator 8…),超了回 429 GENERATION_CONCURRENCY_EXCEEDED。
@@ -18,14 +18,14 @@ const ORDER: readonly TtsPriority[] = ["play", "prefetch", "spare", "batch"];
 /** 排队超过这么久就报忙(前端连读会隔一会儿自动再要一次) */
 export const TTS_QUEUE_TIMEOUT_MS: Record<TtsPriority, number> = { play: 20_000, prefetch: 30_000, spare: 8_000, batch: 10 * 60_000 };
 /** 一路最多占这么久就强制放掉:合成超时 60 秒,流异常没收尾时不至于永久占位 */
-const MAX_HOLD_MS = 75_000;
+export const MAX_HOLD_MS = 75_000;
 /** Breeze 回 429 时(路数被别处占着,或上一路还没算放掉)占着位置等一下再试,最多几次、每次最多等多久 */
 const BUSY_RETRIES = 2;
 const BUSY_RETRY_MIN_MS = 500;
 const BUSY_RETRY_MAX_MS = 3_000;
 
 type Release = () => void;
-interface Waiter { grant(release: Release): void }
+interface Waiter { controller?: AbortController; grant(release: Release): void }
 
 /** 计时器别拖住进程退出(Node);别的平台没有 unref 就算了 */
 function unref(timer: ReturnType<typeof setTimeout>): void {
@@ -34,6 +34,7 @@ function unref(timer: ReturnType<typeof setTimeout>): void {
 
 export class TtsGate {
   private active = 0;
+  private batches = 0;
   private limit = 1;
   private readonly queues: Record<TtsPriority, Waiter[]> = { play: [], prefetch: [], spare: [], batch: [] };
 
@@ -48,14 +49,12 @@ export class TtsGate {
     priority: TtsPriority,
     timeoutMs = TTS_QUEUE_TIMEOUT_MS[priority],
     signal?: AbortSignal,
+    controller?: AbortController,
   ): Promise<Release> {
     if (signal?.aborted) {
       return Promise.reject(signal.reason ?? new DOMException("朗读排队已取消", "AbortError"));
     }
-    const prevLimit = this.limit;
     this.limit = Math.max(1, Math.floor(limit));
-    if (this.limit > prevLimit) this.pump();
-    if (this.active < this.limit && !ORDER.some((p) => this.queues[p].length)) return Promise.resolve(this.take());
     return new Promise((resolve, reject) => {
       const queue = this.queues[priority];
       let settled = false;
@@ -64,6 +63,7 @@ export class TtsGate {
         signal?.removeEventListener("abort", onAbort);
       };
       const waiter: Waiter = {
+        controller,
         grant: (release) => {
           if (settled) {
             release();
@@ -93,10 +93,12 @@ export class TtsGate {
       unref(timer);
       signal?.addEventListener("abort", onAbort, { once: true });
       queue.push(waiter);
+      this.pump();
     });
   }
 
-  private take(): Release {
+  private take(priority: TtsPriority, controller?: AbortController): Release {
+    if (priority === "batch") this.batches++;
     this.active++;
     let released = false;
     const release = () => {
@@ -104,18 +106,24 @@ export class TtsGate {
       released = true;
       clearTimeout(timer);
       this.active--;
+      if (priority === "batch") this.batches--;
       this.pump();
     };
-    const timer = setTimeout(release, MAX_HOLD_MS);
+    const timer = setTimeout(() => {
+      controller?.abort(new DOMException("语音合成超时", "TimeoutError"));
+      release();
+    }, MAX_HOLD_MS);
     unref(timer);
     return release;
   }
 
   private pump(): void {
     while (this.active < this.limit) {
-      const queue = ORDER.map((p) => this.queues[p]).find((q) => q.length);
-      if (!queue) return;
-      queue.shift()!.grant(this.take());
+      const priority = ORDER.find(p => this.queues[p].length &&
+        (p !== "batch" || this.batches < Math.max(1, this.limit - 1)));
+      if (!priority) return;
+      const waiter = this.queues[priority].shift()!;
+      waiter.grant(this.take(priority, waiter.controller));
     }
   }
 }
@@ -125,7 +133,7 @@ export function holdUntilDone(take: SpeechTake, release: Release): SpeechTake {
   const reader = take.body.getReader();
   return {
     contentType: take.contentType,
-    features: take.features,
+    features: () => take.features(),
     body: new ReadableStream<Uint8Array>({
       async pull(controller) {
         try {
@@ -149,7 +157,16 @@ export function holdUntilDone(take: SpeechTake, release: Release): SpeechTake {
   };
 }
 
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const abort = () => { clearTimeout(timer); reject(signal.reason); };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", abort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", abort, { once: true });
+  });
+}
 
 /**
  * 排队拿到空位再发合成;返回的音频流读完才放掉空位。
@@ -159,20 +176,26 @@ export async function openGatedSpeech(
   gate: TtsGate,
   limit: number,
   priority: TtsPriority,
-  open: () => Promise<SpeechTake>,
-  wait: (ms: number) => Promise<void> = sleep,
+  open: (signal: AbortSignal) => Promise<SpeechTake>,
+  wait: (ms: number, signal: AbortSignal) => Promise<void> = sleep,
   signal?: AbortSignal,
 ): Promise<SpeechTake> {
-  const release = await gate.acquire(limit, priority, TTS_QUEUE_TIMEOUT_MS[priority], signal);
+  const controller = new AbortController();
+  const release = await gate.acquire(limit, priority, TTS_QUEUE_TIMEOUT_MS[priority], signal, controller);
+  const combined = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
   try {
     for (let attempt = 0; ; attempt++) {
       try {
-        return holdUntilDone(await open(), release);
+        combined.throwIfAborted();
+        const take = await open(controller.signal);
+        controller.signal.throwIfAborted();
+        return holdUntilDone(take, release);
       } catch (error) {
         const busy = error instanceof TtsUpstreamError && error.status === 429;
-        if (!busy || priority === "spare" || attempt >= BUSY_RETRIES || signal?.aborted) throw error;
+        if (!busy || priority === "spare" || attempt >= BUSY_RETRIES || combined.aborted) throw error;
         const hinted = Math.min(BUSY_RETRY_MAX_MS, Math.max(BUSY_RETRY_MIN_MS, error.retryAfterMs ?? 1_000));
-        await wait(hinted + Math.random() * 300);
+        await wait(hinted + Math.random() * 300, combined);
+        combined.throwIfAborted();
       }
     }
   } catch (error) {
@@ -187,6 +210,10 @@ const LIMIT_TTL_MS = 60 * 60_000;
 const LIMIT_RETRY_MS = 5 * 60_000;
 const knownLimits = new Map<string, { limit: number; until: number }>();
 const pendingLimits = new Map<string, Promise<number>>();
+const sweep = setInterval(() => {
+  for (const [key, entry] of knownLimits) if (entry.until <= Date.now()) knownLimits.delete(key);
+}, LIMIT_RETRY_MS);
+unref(sweep);
 
 /**
  * 同时发几路:.env 的 TTS_CONCURRENCY 优先;没设就按 Key 查套餐(一小时查一次),
@@ -195,17 +222,18 @@ const pendingLimits = new Map<string, Promise<number>>();
 export async function ttsConcurrency(config: AppConfig, fetchImpl: typeof fetch = fetch, now = Date.now()): Promise<number> {
   if (config.ttsConcurrency > 0) return config.ttsConcurrency;
   const apiKey = config.breezeApiKey;
-  const known = knownLimits.get(apiKey);
+  const hash = await voiceListKeyHash(apiKey);
+  const known = knownLimits.get(hash);
   if (known && known.until > now) return known.limit;
-  const pending = pendingLimits.get(apiKey);
+  const pending = pendingLimits.get(hash);
   if (pending) return pending;
   const lookup = fetchTtsConcurrencyLimit(apiKey, fetchImpl).then((limit) => {
     if (limit === null) console.warn(`[tts] 查不到 Breeze 套餐的并发路数,先按 ${FALLBACK_TTS_CONCURRENCY} 路(可在 .env 设 TTS_CONCURRENCY)`);
-    knownLimits.set(apiKey, limit === null
+    knownLimits.set(hash, limit === null
       ? { limit: FALLBACK_TTS_CONCURRENCY, until: now + LIMIT_RETRY_MS }
       : { limit, until: now + LIMIT_TTL_MS });
     return limit ?? FALLBACK_TTS_CONCURRENCY;
-  }).finally(() => pendingLimits.delete(apiKey));
-  pendingLimits.set(apiKey, lookup);
+  }).finally(() => pendingLimits.delete(hash));
+  pendingLimits.set(hash, lookup);
   return lookup;
 }

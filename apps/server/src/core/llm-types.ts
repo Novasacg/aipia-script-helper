@@ -6,6 +6,8 @@ export interface LlmUsage {
 }
 
 export interface LlmTiming {
+  /** 等待全局并发槽的时间，不计入供应商耗时 */
+  queueMs?: number;
   /** 从发起请求到第一段可见文本的耗时;未流式返回文本时为 null */
   firstDeltaMs: number | null;
   /** 从发起请求到完整响应读完的耗时 */

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test, vi } from "vite-plus/test";
 import { loadConfig } from "../src/config.ts";
 import { annotateScript, resetAnnotationWarmAnchors } from "../src/core/annotator.ts";
-import { resetPromptCacheKeyRejections, resetReasoningEffortRejections } from "../src/core/llm-compat.ts";
+import { resetPromptCacheKeyRejections, resetReasoningEffortRejections, WarmAnchorCache } from "../src/core/llm-compat.ts";
 import { resetFormatFallbackMemory } from "../src/core/llm-format-fallback.ts";
 import { createGeminiCompatClient, resetGeminiExplicitCacheSupport } from "../src/core/llm-gemini.ts";
 import { reviewScript } from "../src/core/script-review.ts";
@@ -228,13 +228,11 @@ test("暂停后在有效期内续标直接复用已预热首块锚点，改 hint
 
   // 第一次跑完首块后提前中止
   const ac = new AbortController();
-  try {
+  await assert.rejects(async () => {
     for await (const ev of annotateScript(doc, config, { signal: ac.signal })) {
       if (ev.type === "item" && ev.id === "p0") ac.abort();
     }
-  } catch {
-    // expected abort
-  }
+  }, { name: "AbortError" });
   const firstUserMessage = sent[0]![1];
   assert.ok(firstUserMessage);
 
@@ -268,7 +266,6 @@ test("格式回退按端点与 schema 短期记忆，后续分块不再重复试
   });
 
   const formatsSent: Array<string | undefined> = [];
-  let succeeded = 0;
   vi.stubGlobal("fetch", async (_url: unknown, init: RequestInit) => {
     const body = parseBody(init);
     const fmt = body.text?.format?.type as string | undefined;
@@ -276,7 +273,11 @@ test("格式回退按端点与 schema 短期记忆，后续分块不再重复试
     if (fmt === "json_schema") {
       return new Response(JSON.stringify({ error: { message: "json_schema is not supported" } }), { status: 400 });
     }
-    const index = succeeded++;
+    // 预热后多个分块可以并发到达，按最后一条用户指令里的目标行作答。
+    const instruction = body.input.at(-1).content as string;
+    const target = [...instruction.matchAll(/#(\d+) 甲:/g)].at(-1);
+    assert.ok(target);
+    const index = Number(target[1]);
     return responsesSse({ annotations: [{ index, performance: "收声" }] });
   });
 
@@ -308,13 +309,22 @@ test("VoiceDirector 冷本并发场次先串行预热，后续场次复放首块
   const sent: Array<Array<{ role: string; content: string }>> = [];
   let active = 0;
   let maxConcurrentDuringWarmup = 0;
+  const firstStarted = Promise.withResolvers<void>();
+  const lookup = vi.spyOn(WarmAnchorCache.prototype, "get");
+  t.onTestFinished(() => { lookup.mockRestore(); });
+  const gate = Promise.withResolvers<void>();
+  let warming = true;
   vi.stubGlobal("fetch", async (_url: unknown, init: RequestInit) => {
     active += 1;
     const callIdx = sent.length;
-    if (callIdx === 0) maxConcurrentDuringWarmup = Math.max(maxConcurrentDuringWarmup, active);
+    if (warming) maxConcurrentDuringWarmup = Math.max(maxConcurrentDuringWarmup, active);
     const input = parseBody(init).input;
     sent.push(input);
-    await new Promise((resolve) => setTimeout(resolve, 15));
+    if (callIdx === 0) {
+      firstStarted.resolve();
+      await gate.promise;
+      warming = false;
+    }
     active -= 1;
     const last = input.at(-1).content as string;
     const index = last.includes("#2 甲:") ? 2 : 0;
@@ -346,10 +356,20 @@ test("VoiceDirector 冷本并发场次先串行预热，后续场次复放首块
   await store.put(`script:${doc.id}`, JSON.stringify(doc));
   const director = new VoiceDirector(store, { concurrency: 3 });
 
-  const [first, second] = await Promise.all([
+  const scenes = Promise.all([
     director.forLine(doc, 0, config),
     director.forLine(doc, 2, config),
   ]);
+  await firstStarted.promise;
+  try {
+    // 等两个场次都检查过预热状态，首个场次还应在发请求前查一次复放指令。
+    await vi.waitFor(() => assert.ok(lookup.mock.calls.length >= 3), { interval: 1 });
+    assert.equal(active, 1);
+    assert.equal(sent.length, 1);
+  } finally {
+    gate.resolve();
+  }
+  const [first, second] = await scenes;
   assert.ok(first && second);
   assert.equal(maxConcurrentDuringWarmup, 1, "冷本首块预热期间不应并发打出第二块");
   assert.equal(sent.length, 2);
@@ -441,4 +461,32 @@ test("Gemini 显式缓存过期后，同作业后续请求直接内联不再反�
 
   // 第一次尝试 cachedContents/expired-1 失败后回退内联；第二次直接内联不再发失效名
   assert.deepEqual(sentCachedNames, ["cachedContents/expired-1", undefined, undefined]);
+});
+
+test("仅复放模型访问首块锚点，超长 hint 的无效后缀不影响键，键中不含原文", async t => {
+  resetAllLlmMemory();
+  const get = vi.spyOn(WarmAnchorCache.prototype, "get");
+  const set = vi.spyOn(WarmAnchorCache.prototype, "set");
+  t.onTestFinished(() => { get.mockRestore(); set.mockRestore(); resetAllLlmMemory(); });
+  const doc = makeDoc("long-hint", "建议", ["第一句。", "第二句。"]);
+  const config = loadConfig({ ANNOTATE_PROVIDER: "openai", OPENAI_COMPAT_FORMAT: "chat" });
+  const run = async (model: string, suffix: string) => {
+    const hint = "  " + "私有建议".repeat(125) + suffix;
+    for await (const _event of annotateScript(doc, { ...config, model }, {
+      hint, client: { complete: async () => ({
+        text: JSON.stringify({ annotations: [0, 1].map(index => ({ index, performance: "收声" })) }),
+        truncated: false, usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      }) },
+    })) { /* drain */ }
+  };
+  await run("deepseek", "");
+  assert.equal(get.mock.calls.length, 0);
+  assert.equal(set.mock.calls.length, 0);
+  await run("gpt-6.2", "a".repeat(64000));
+  await run("gpt-6.2", "b");
+  assert.equal(get.mock.calls.length, 2);
+  assert.equal(get.mock.calls[0]![0], get.mock.calls[1]![0]);
+  assert.equal(set.mock.calls.length, 1);
+  assert.ok(set.mock.calls[0]![0].length < 500);
+  assert.doesNotMatch(set.mock.calls[0]![0], /私有建议/);
 });

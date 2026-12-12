@@ -23,4 +23,4 @@ export interface AppDeps {
 }
 
 /** 鉴权中间件写入、后续路由读取的请求上下文。 */
-export type AppEnv = { Variables: { identity: Identity } };
+export type AppEnv = { Variables: { identity: Identity; config: AppConfig } };

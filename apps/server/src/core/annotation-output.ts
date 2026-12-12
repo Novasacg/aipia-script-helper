@@ -18,7 +18,7 @@ const LATIN_WORD = /[A-Za-z0-9]/u;
 
 /** 只转换配对的引用符号；保留 don't、actors'、数字后的英尺/英寸符号。 */
 function normalizeQuotes(text: string): { text: string; balanced: boolean } {
-  const chars = [...text];
+  const chars = Array.from(text);
   const stack: Array<{ start: number; end: string; depth: number }> = [];
   let balanced = true;
   for (let i = 0; i < chars.length; i++) {
@@ -75,7 +75,7 @@ function normalizeField(
     .replace(new RegExp(`^(?:【|\\[)?(?:${FIELD_LABELS[field]})(?:】|\\])?\\s*[:：]\\s*`, "iu"), "")
     .replace(/\s+/gu, " ")
     .trim();
-  const content = text.replace(/^[\s（(【\["'“‘「『—–-]+/u, "")
+  const content = text.replace(/^[\s（(【["'“‘「『—–-]+/u, "")
     .replace(/[\s）)】\]"'”’」』。.!！?？…—–-]+$/u, "");
   if (!/[\p{L}\p{N}]/u.test(content) || PLACEHOLDER_RE.test(content)) return optional ? "" : null;
 
@@ -108,7 +108,7 @@ function normalizeField(
   }
   if (!text) return optional ? "" : null;
   // 不再截断句子：不合格字段让调用方补请求，避免丢掉因果或半个引文。
-  return [...text].length <= maxChars ? text : null;
+  return Array.from(text).length <= maxChars ? text : null;
 }
 
 function normalizeIntensity(raw: unknown): number | undefined {
@@ -130,7 +130,7 @@ function normalizeEntry(raw: unknown): AnnotationEntry | undefined {
 function normalizePhrasing(raw: unknown): string | undefined {
   if (typeof raw !== "string") return undefined;
   const text = raw.replace(/\s+/gu, " ").trim().replace(/^(?:停连|phrasing)\s*[:：]\s*/iu, "");
-  return /[\p{L}\p{N}]/u.test(text) && [...text].length <= PHRASING_MAX_CHARS ? text : undefined;
+  return /[\p{L}\p{N}]/u.test(text) && Array.from(text).length <= PHRASING_MAX_CHARS ? text : undefined;
 }
 
 /**

@@ -1,9 +1,11 @@
 import {
-  normalizeOpenAICompatBaseUrl,
+  activeLlmKey,
   type AppConfig,
   type LlmProvider,
   type OpenAICompatFormat,
 } from "../config.ts";
+import { normalizeProviderUrl } from "./provider-url.ts";
+import { limitResponseBody, redactSecrets } from "./llm-transport.ts";
 import { createLlmClient } from "./llm.ts";
 import { geminiAuthHeaders, withLightReasoning } from "./llm-compat.ts";
 
@@ -32,10 +34,9 @@ const PROBE_TIMEOUT_MS = 15_000;
  * - anthropic:baseUrl 是根地址(SDK 自己补 /v1/messages),这里补 /v1/models;容错用户多填了 /v1。
  */
 export function modelsEndpoint(provider: LlmProvider, baseUrl: string, openaiFormat?: OpenAICompatFormat): string {
-  const base =
-    provider === "openai" ? normalizeOpenAICompatBaseUrl(baseUrl, openaiFormat) : baseUrl.trim().replace(/\/+$/, "");
+  const { baseUrl: base } = normalizeProviderUrl(provider, openaiFormat ?? "chat", baseUrl);
   if (provider === "anthropic") {
-    const root = (base || "https://api.anthropic.com").replace(/\/v1$/, "");
+    const root = base.replace(/\/v1$/, "");
     // Anthropic 的 /v1/models 默认每页 20 且游标分页;一次取满 1000 避免漏掉模型
     return `${root}/v1/models?limit=1000`;
   }
@@ -43,19 +44,16 @@ export function modelsEndpoint(provider: LlmProvider, baseUrl: string, openaiFor
 }
 
 /** OpenAI / Anthropic 的 /models 返回 { data: [{ id }] };Gemini 返回 { models: [{ name }] }。 */
-function parseModels(text: string): string[] {
-  let json: unknown;
-  try {
-    json = JSON.parse(text);
-  } catch {
-    return [];
-  }
-  const data = (json as { data?: unknown; models?: unknown })?.data ?? (json as { models?: unknown })?.models;
+function parseModels(json: unknown): string[] {
+  const list = json as { data?: unknown; models?: unknown };
+  const data = list.data ?? list.models;
   if (!Array.isArray(data)) return [];
   const ids = data
     .map((m) => {
       if (!m || typeof m !== "object") return "";
-      const raw = String((m as { id?: unknown; name?: unknown }).id ?? (m as { name?: unknown }).name ?? "");
+      const item = m as { id?: unknown; name?: unknown };
+      const id = item.id ?? item.name;
+      const raw = typeof id === "string" || typeof id === "number" ? String(id) : "";
       return raw.replace(/^models\//, "");
     })
     .filter(Boolean);
@@ -67,26 +65,24 @@ function extractError(text: string): string {
   try {
     const json = JSON.parse(text);
     const msg = json?.error?.message ?? json?.message ?? json?.error;
-    if (typeof msg === "string" && msg.trim()) return msg.trim().slice(0, 200);
+    if (typeof msg === "string" && msg.trim()) return msg.trim();
   } catch {
     // 非 JSON,回退原文
   }
-  return text.trim().replace(/\s+/g, " ").slice(0, 200);
+  return text.trim().replace(/\s+/g, " ");
 }
 
 export async function probeProvider(input: ProbeInput): Promise<ProbeResult> {
-  const baseUrl = input.baseUrl.trim();
-  if (input.provider === "openai" && !/^https?:\/\//.test(baseUrl)) {
-    return { ok: false, models: [], message: "请先填写 Base URL(http/https,通常以 /v1 结尾)。" };
-  }
-  if (baseUrl && !/^https?:\/\//.test(baseUrl)) {
-    return { ok: false, models: [], message: "Base URL 必须以 http(s):// 开头。" };
+  let url: string;
+  try {
+    url = modelsEndpoint(input.provider, input.baseUrl, input.openaiFormat);
+  } catch {
+    return { ok: false, models: [], message: "请填写无用户名和密码的有效 HTTP 或 HTTPS 供应商地址。" };
   }
   if (!input.apiKey) {
     return { ok: false, models: [], message: "请先填写 API Key(编辑时留空只是沿用,测试仍需提供)。" };
   }
 
-  const url = modelsEndpoint(input.provider, baseUrl, input.openaiFormat);
   const headers: Record<string, string> =
     input.provider === "anthropic"
       ? { "x-api-key": input.apiKey, "anthropic-version": "2023-06-01" }
@@ -96,16 +92,17 @@ export async function probeProvider(input: ProbeInput): Promise<ProbeResult> {
 
   try {
     const startedAt = Date.now();
-    const res = await fetch(url, { method: "GET", headers, signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) });
-    const ct = res.headers.get("content-type") ?? "";
+    const res = await fetch(url, { method: "GET", headers, redirect: "error", signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) });
+    const ct = res.headers.get("content-type")?.toLowerCase() ?? "";
     if (ct.includes("text/html")) {
+      void res.body?.cancel().catch(() => {});
       return {
         ok: false,
         models: [],
         message: "Base URL 返回的是网页而非 API,地址可能填错(应指向 API 地址,通常以 /v1 结尾)。",
       };
     }
-    const text = await res.text();
+    const text = await limitResponseBody(res, res.ok ? 1024 * 1024 : 16 * 1024).text();
     const latencyMs = Date.now() - startedAt;
     if (!res.ok) {
       const hint =
@@ -114,7 +111,7 @@ export async function probeProvider(input: ProbeInput): Promise<ProbeResult> {
           : res.status === 404
             ? "(地址可能填错)"
             : "";
-      const detail = extractError(text);
+      const detail = redactSecrets(extractError(text), input.apiKey).slice(0, 200);
       return {
         ok: false,
         models: [],
@@ -129,7 +126,17 @@ export async function probeProvider(input: ProbeInput): Promise<ProbeResult> {
         message: "Base URL 返回的是网页而非 API,地址可能填错(应指向 API 地址,通常以 /v1 结尾)。",
       };
     }
-    const models = parseModels(text);
+    let json: unknown;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      return { ok: false, models: [], message: "供应商未返回合法 JSON" };
+    }
+    if (!json || typeof json !== "object" || "error" in json) {
+      const detail = redactSecrets(extractError(text), input.apiKey).slice(0, 200);
+      return { ok: false, models: [], message: `供应商返回错误 ${detail}` };
+    }
+    const models = parseModels(json).map((id) => redactSecrets(id, input.apiKey));
     return {
       ok: true,
       models,
@@ -140,7 +147,7 @@ export async function probeProvider(input: ProbeInput): Promise<ProbeResult> {
     };
   } catch (err) {
     const raw = err instanceof Error ? err.message : String(err);
-    const friendly = /timeout|abort/i.test(raw) ? "请求超时(网络不通或地址无响应)" : raw;
+    const friendly = /timeout|abort/i.test(raw) ? "请求超时(网络不通或地址无响应)" : redactSecrets(raw, input.apiKey).slice(0, 240);
     return { ok: false, models: [], message: `连接失败:${friendly}` };
   }
 }
@@ -183,12 +190,19 @@ export async function probeModel(config: AppConfig, options: ModelProbeOptions =
       additionalProperties: false,
     },
     context: "ping",
+    maxOutputTokens: 1024,
     instruction: '返回 {"ok": true}。',
     signal: controller.signal,
   };
   let timer: ReturnType<typeof setTimeout> | undefined;
   let rejectOnAbort: (() => void) | undefined;
   try {
+    const probe = { ...withLightReasoning(config), llmResponseByteLimit: 1024 * 1024 };
+    if (probe.provider === "anthropic") {
+      probe.anthropicBaseUrl = normalizeProviderUrl("anthropic", "chat", probe.anthropicBaseUrl).baseUrl;
+    } else {
+      probe.openaiCompatBaseUrl = normalizeProviderUrl("openai", probe.openaiCompatFormat, probe.openaiCompatBaseUrl).baseUrl;
+    }
     const timeoutError = new Error("测试超时(60 秒未返回)");
     const aborted = new Promise<never>((_, reject) => {
       rejectOnAbort = () => reject(controller.signal.reason);
@@ -196,7 +210,17 @@ export async function probeModel(config: AppConfig, options: ModelProbeOptions =
       else controller.signal.addEventListener("abort", rejectOnAbort, { once: true });
     });
     timer = setTimeout(() => controller.abort(timeoutError), options.timeoutMs ?? MODEL_PROBE_TIMEOUT_MS);
-    const result = await Promise.race([createLlmClient(withLightReasoning(config)).complete(req, () => {}), aborted]);
+    const result = await Promise.race([createLlmClient(probe).complete(req, () => {}), aborted]);
+    if (result.truncated) return { ok: false, message: "模型回复被截断" };
+    let reply: unknown;
+    try {
+      reply = JSON.parse(result.text ?? "");
+    } catch {
+      return { ok: false, message: "模型未返回完整 JSON" };
+    }
+    if (!reply || typeof reply !== "object" || !("ok" in reply) || reply.ok !== true || "error" in reply) {
+      return { ok: false, message: "模型未返回预期的确认结果" };
+    }
     const firstDeltaMs = result.timing?.firstDeltaMs ?? null;
     const totalMs = result.timing?.totalMs;
     const timing =
@@ -206,12 +230,11 @@ export async function probeModel(config: AppConfig, options: ModelProbeOptions =
     const tier = config.codexUltrafast
       ? `；已请求 ultrafast，${result.serviceTier ? `中转返回 ${result.serviceTier}` : "中转未报告服务档位"}`
       : "";
-    return result.truncated
-      ? { ok: true, message: `模型可用(输出被截断,但连接正常${timing}${tier})`, firstDeltaMs, totalMs }
-      : { ok: true, message: `模型可用,连接正常${timing}${tier}`, firstDeltaMs, totalMs };
+    const message = redactSecrets(`模型可用,连接正常${timing}${tier}`, activeLlmKey(config));
+    return { ok: true, message, firstDeltaMs, totalMs };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    return { ok: false, message: msg.slice(0, 240) };
+    return { ok: false, message: redactSecrets(msg, activeLlmKey(config)).slice(0, 240) };
   } finally {
     clearTimeout(timer);
     if (rejectOnAbort) controller.signal.removeEventListener("abort", rejectOnAbort);

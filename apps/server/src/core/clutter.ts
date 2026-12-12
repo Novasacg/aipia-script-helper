@@ -6,7 +6,7 @@ import { sha256Hex } from "./hash.ts";
 import { createLlmClient } from "./llm.ts";
 import { promptCacheKey, withLightReasoning } from "./llm-compat.ts";
 import type { LlmClient, LlmUsage } from "./llm-types.ts";
-import { withScriptLifecycle } from "./script-lifecycle.ts";
+import { readCachedScriptDoc, withScriptWrite } from "./script-lifecycle.ts";
 
 /**
  * 「制作信息」识别:剧本开头/结尾的编剧、后期、CV 名单、版权/授权声明、群号联系方式、广告、分隔线等非剧情内容。
@@ -34,8 +34,10 @@ export const clutterKey = (id: string) => `clutter:${id}`;
 export const loadClutter = (store: KVStore, id: string) => getJson<ClutterDoc>(store, clutterKey(id));
 /** 返回是否写入;剧本已被彻底删除时不写,理由同 saveAiTags。 */
 export const saveClutter = (store: KVStore, id: string, doc: ClutterDoc): Promise<boolean> =>
-  withScriptLifecycle(store, id, async () => {
-    if ((await store.get(`script:${id}`)) === null) return false;
+  withScriptWrite(store, id, async () => {
+    const current = await readCachedScriptDoc(store, id);
+    if (current?.id !== id || doc.promptVersion !== CLUTTER_PROMPT_VERSION ||
+        doc.inputFingerprint !== await computeClutterFingerprint(current)) return false;
     await putJson(store, clutterKey(id), doc);
     return true;
   });
@@ -99,11 +101,15 @@ const CLUTTER_JSON_NOTE = '只输出 JSON:{"ranges":[{"start":段号,"end":段�
 const CLUTTER_FP_MEMO_MAX = 1_000;
 const clutterFpMemo = new Map<string, string>();
 
+function computeClutterFingerprint(doc: ScriptDoc): Promise<string> {
+  return sha256Hex(JSON.stringify([CLUTTER_PROMPT_VERSION, CLUTTER_SYSTEM_PROMPT, buildClutterInput(doc)]));
+}
+
 export async function clutterInputFingerprint(doc: ScriptDoc): Promise<string> {
   const key = `${doc.id}\0${doc.contentHash}\0${doc.title}`;
   const hit = clutterFpMemo.get(key);
   if (hit) return hit;
-  const fp = await sha256Hex(JSON.stringify([CLUTTER_PROMPT_VERSION, CLUTTER_SYSTEM_PROMPT, buildClutterInput(doc)]));
+  const fp = await computeClutterFingerprint(doc);
   if (clutterFpMemo.size >= CLUTTER_FP_MEMO_MAX) {
     const oldest = clutterFpMemo.keys().next().value;
     if (oldest !== undefined) clutterFpMemo.delete(oldest);
@@ -115,7 +121,7 @@ export async function clutterInputFingerprint(doc: ScriptDoc): Promise<string> {
 /* ── 校验:把模型(或规则)给出的段号收拢成开头/结尾块，任何台词/人物介绍都不折叠 ── */
 
 /** 夹在制作信息之间不打断连续性、本身也可以一起折叠的段落 */
-const isGap = (p: Paragraph) => p.type === "boundary" || !String(p.text ?? "").trim();
+const isGap = (p: Paragraph) => !NEVER.has(p.type) && (p.type === "boundary" || !String(p.text ?? "").trim());
 /** 制作/鸣谢类小标题:可以折叠，也不打断两侧名单 */
 const STAFF_META_HEADING = /^(感谢|鸣谢|特别鸣谢|致谢|友情赞助|制作组|配音组|参演\s*CV|试本(\s*CV|\s*人员)?|选用歌曲|免责声明|温馨提示|剧名\s*[:：]|预计时长|主要角色)|^(正文)\s*$|(赞助|冠名)|改编自|同人(剧情歌|曲|歌)|制作[组人员表]|职员表|^(编辑|编剧|后期|美工|宣传|校对|监制|导演|策划|作者|原著|原作|CV|配音|试本|音效|报幕)\s*[:：／/]/
 export function isStaffMetaHeading(text: string): boolean {
@@ -128,11 +134,11 @@ const THANKS_LEAD = /^(特别|超级|也特别|也|另外)?(感谢|鸣谢|致谢
 const SPONSOR_WORD = /冠名|赞助|永冠/;
 /** 作者口吻/制作语境:旁白里的感谢只有带这些词才算制作信息(避免剧情旁白「活在感谢里」) */
 const AUTHOR_CONTEXT = /作者|初稿|帮我|写本|做本|发本|后期|干音|试本|测本|cv|CV|@|支持|此本|此篇|本子|鸣谢|冠名|一键三连/;
-const DECOR = /^[\s\-—–=*~·•_🌸✿❀★☆【\[（(「『|｜]+/;
+const DECOR = /^[\s\-—–=*~·•_🌸✿❀★☆【[（(「『|｜]+/u;
 const SPOKEN_ANNOUNCE = /^(【?报幕】?\s*[:：]?|欢迎收听|欢迎来到)/;
 /** 冠名/赞助/感谢/鸣谢:开头/结尾窗口内一律折叠(报幕、剧本标题、剧情台词除外) */
 export function isSponsorThanks(p: Paragraph): boolean {
-  if (p.type === "dialogue") return Boolean(p.role && THANKS_WORD.test(p.role)); // 解析把「感谢试本:名单」当成了台词
+  if (p.type === "dialogue" || p.type === "image") return false;
   if (p.type === "cast" || p.type === "lyrics" || p.type === "sound" || p.type === "bgm") return false;
   const t = String(p.text ?? "").trim();
   if (!t || SPOKEN_ANNOUNCE.test(t) || isProtectedClutterText(t)) return false;
@@ -149,12 +155,6 @@ export function isProtectedClutterText(text: string): boolean {
 }
 /** 开篇进入正文的小标题:碰到就停止本侧扫描 */
 const STORY_SECTION_HEADING = /^(角色介绍|人物介绍|序幕?|第[一二三四五六七八九十百零0-9]+幕)/;
-/** 不打断扫描、但默认不折叠(剧本标题、幕名、插图);制作类小标题除外 */
-const isKeptFiller = (p: Paragraph) => {
-  if (p.type === "image") return true;
-  if (p.type === "prelude" || p.type === "heading") return !isStaffMetaHeading(String(p.text ?? ""));
-  return false;
-};
 /** 永远不折叠的类型(制作类小标题除外,见 isStaffMetaHeading) */
 const NEVER: ReadonlySet<Paragraph["type"]> = new Set(["dialogue", "cast", "sound", "bgm", "lyrics", "image", "prelude", "heading"]);
 /** 正文挡板:未入选的旁白/强调/公告碰到就停;台词/人物介绍/音效等只隔开，后面若还有鸣谢名单仍可折 */
@@ -162,54 +162,62 @@ const isStoryStop = (p: Paragraph) => ["narration", "emphasis", "announce"].incl
 
 export function validateClutter(doc: ScriptDoc, ranges: ClutterRange[]): ClutterRange[] {
   const { head, tail } = windows(doc);
-  const byIndex = new Map(doc.paragraphs.map((p) => [p.index, p]));
+  const window = [...head, ...tail];
+  const byIndex = new Map(window.map(p => [p.index, p]));
   const flagged = new Set<number>();
+  // 只为跨段候选建立一次前缀计数。按原有 index 排序的正文可二分定位，兼容历史跳号。
+  let blockers: Uint32Array | undefined;
+  const bound = (index: number) => {
+    let lo = 0, hi = doc.paragraphs.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (doc.paragraphs[mid].index < index) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  };
+  const blocks = (p: Paragraph) => (p.type === "dialogue" && !!p.role) || p.type === "cast";
+  const flag = (p: Paragraph) => {
+    if (isGap(p) || isProtectedClutterText(p.text)) return;
+    const staff = (p.type === "heading" || p.type === "prelude") && (isStaffMetaHeading(p.text) || isSponsorThanks(p));
+    if (staff || !NEVER.has(p.type)) flagged.add(p.index);
+  };
   for (const r of ranges) {
     const start = Math.min(r.start, r.end);
     const end = Math.max(r.start, r.end);
-    if (!Number.isInteger(start) || !Number.isInteger(end)) continue;
-    const inside = doc.paragraphs.filter((p) => p.index >= start && p.index <= end);
-    // 区间里有任何台词(带角色)或人物介绍:整段作废，宁可不折
-    if (inside.some((p) => (p.type === "dialogue" && p.role) || p.type === "cast")) continue;
-    for (const p of inside) {
-      if (isGap(p)) continue;
-      const raw = String(p.text ?? "");
-      if (isProtectedClutterText(raw)) continue;
-      const staffHeading = ((p.type === "heading" || p.type === "prelude") && isStaffMetaHeading(raw)) || ((p.type === "heading" || p.type === "prelude" || p.type === "image") && isSponsorThanks(p));
-      if (staffHeading || !NEVER.has(p.type)) flagged.add(p.index);
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)) continue;
+    if (start === end) {
+      const p = byIndex.get(start);
+      if (p) flag(p);
+      continue;
     }
-  }
-  const runs = (seq: Paragraph[]): ClutterRange[] => {
-    const out: ClutterRange[] = [];
-    let cur: ClutterRange | null = null;
-    for (const p of seq) {
-      if (flagged.has(p.index)) {
-        if (cur) cur.end = p.index;
-        else { cur = { start: p.index, end: p.index }; out.push(cur); }
-      } else if (isGap(p)) {
-        // 分隔线/空段:不打断，夹在两段制作信息之间时一起折叠
-      } else if ((p.type === "heading" || p.type === "prelude") && STORY_SECTION_HEADING.test(String(p.text ?? "").trim())) {
-        break; // 角色介绍/第N幕等:正文开始
-      } else if (p.type === "dialogue" || p.type === "cast" || isKeptFiller(p)) {
-        // 人物介绍/台词/普通标题不折叠，但后面若还有鸣谢名单仍可再开一块
-        cur = null;
-      } else if (p.type === "sound" || p.type === "bgm" || p.type === "lyrics" || isStoryStop(p)) {
-        // 音效/BGM/歌词或未入选旁白:若本侧已折过制作信息，视为正文开始并停止;
-        // 若还没折过(前面只是标题/题记/友情提示)，跳过继续找后面的职员/鸣谢
-        if (out.length > 0 || cur) break;
-        cur = null;
-      } else {
-        cur = null;
+    if (!blockers) {
+      blockers = new Uint32Array(doc.paragraphs.length + 1);
+      for (let i = 0; i < doc.paragraphs.length; i++) {
+        blockers[i + 1] = blockers[i] + Number(blocks(doc.paragraphs[i]));
       }
     }
-    return out;
-  };
-  const headRuns = runs(head);
-  const tailRuns = runs([...tail].reverse()).map((r) => ({ start: Math.min(r.start, r.end), end: Math.max(r.start, r.end) }));
-  // 冠名/感谢:不论位置一律并入(扫描挡板之后的也要)
+    if (blockers[bound(end + 1)] !== blockers[bound(start)]) continue;
+    for (const p of window) if (p.index >= start && p.index <= end) flag(p);
+  }
+  // 标记扫描可达的候选，最后只在原始窗口上合并一次，保护段始终会断开区间。
   const keep = new Set<number>();
-  for (const r of [...headRuns, ...tailRuns]) for (let i = r.start; i <= r.end; i++) keep.add(i);
-  for (const p of [...head, ...tail]) if (isSponsorThanks(p)) keep.add(p.index);
+  const scan = (seq: Paragraph[]) => {
+    let found = false;
+    for (const p of seq) {
+      if (flagged.has(p.index)) {
+        keep.add(p.index);
+        found = true;
+      } else if (!isGap(p)) {
+        if ((p.type === "heading" || p.type === "prelude") && STORY_SECTION_HEADING.test(p.text.trim())) break;
+        if (found && (p.type === "sound" || p.type === "bgm" || p.type === "lyrics" || isStoryStop(p))) break;
+      }
+    }
+  };
+  scan(head);
+  scan([...tail].reverse());
+  // 原规则允许正文挡板之后另有冠名、鸣谢。
+  for (const p of window) if (!isGap(p) && isSponsorThanks(p)) keep.add(p.index);
   const merge = (seq: Paragraph[]): ClutterRange[] => {
     const out: ClutterRange[] = [];
     let cur: ClutterRange | null = null;
@@ -221,9 +229,7 @@ export function validateClutter(doc: ScriptDoc, ranges: ClutterRange[]): Clutter
     return out;
   };
   // 结尾块按正序;开头和结尾窗口不重叠，区间也不会重叠
-  const all = [...merge(head), ...merge(tail)];
-  // 至少要有一段真正的文字(纯分隔线不算)
-  return all.filter((r) => [...byIndex.values()].some((p) => p.index >= r.start && p.index <= r.end && !isGap(p)));
+  return [...merge(head), ...merge(tail)];
 }
 
 /* ── 规则兜底(AI 结果还没有时用):只认非常明确的格式 ── */

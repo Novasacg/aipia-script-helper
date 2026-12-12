@@ -1,4 +1,4 @@
-import { closeModal, openModal, wireModalDialog } from "./dialog.js?v=5";
+import { closeModal, openModal, wireModalDialog } from "./dialog.js?v=6";
 
 const flashTimers = new WeakMap();
 const PAGE_SIZE = 120;
@@ -29,7 +29,7 @@ function jumpToParagraphIndex(index) {
   focusTarget.focus({ preventScroll: true });
   clearTimeout(flashTimers.get(target));
   target.classList.remove("evidence-target");
-  void target.offsetWidth;
+  const _width = target.offsetWidth; // 强制完成移除动画类后的布局，使连续跳转也能重新播放。
   target.classList.add("evidence-target");
   flashTimers.set(target, setTimeout(() => {
     target.classList.remove("evidence-target");
@@ -79,7 +79,7 @@ export function openOutlineDialog(doc) {
       </div>
       <div class="pia-modal-body">
         <input class="outline-search" type="search" placeholder="搜索台词、角色名或场景…" aria-label="在当前剧本中查找">
-        <p class="outline-summary" data-outline-status role="status" aria-live="polite" hidden></p>
+        <p class="outline-summary" data-outline-status role="status" aria-live="polite"></p>
         <ul class="outline-list"></ul>
       </div>
     </div>`;
@@ -104,22 +104,21 @@ export function openOutlineDialog(doc) {
       : tocItems;
     const rows = q ? allRows.slice(0, limit) : allRows;
     if (statusEl) {
+      statusEl.classList.toggle("visually-hidden", !q || !allRows.length);
       if (!q) {
         statusEl.textContent = "";
-        statusEl.hidden = true;
       } else if (!allRows.length) {
         statusEl.textContent = "没有找到匹配的台词或段落";
-        statusEl.hidden = true;
       } else {
         statusEl.textContent = allRows.length > rows.length
           ? `找到 ${allRows.length} 条匹配，当前显示前 ${rows.length} 条`
           : `找到 ${allRows.length} 条匹配结果`;
-        statusEl.hidden = false;
       }
     }
     if (!rows.length) {
       const empty = document.createElement("li");
       empty.className = "outline-empty";
+      if (q) empty.setAttribute("aria-hidden", "true");
       empty.textContent = q ? "没有找到匹配的台词或段落" : "这本没有分场或 BGM 标记,可以直接输入关键词查找";
       list.append(empty);
       return;

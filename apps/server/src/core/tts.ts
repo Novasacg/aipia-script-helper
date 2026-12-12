@@ -2,10 +2,11 @@ import type { AppConfig } from "../config.ts";
 import { getJson, putJson, type KVStore } from "../storage/types.ts";
 import type { AnnotationDistance, AnnotationItem } from "../types.ts";
 import { sha256Hex } from "./hash.ts";
+import { TtsUpstreamError } from "./tts-error.ts";
 import { levelPcmToMp3 } from "./tts-level.ts";
 import { applyPhrasing } from "./tts-phrasing.ts";
 import { SpeechAnalyzer, speechUnits, type SpeechFeatures } from "./tts-select.ts";
-import { fallbackVoiceId } from "./voice-library.ts";
+import { fallbackVoiceId, VOICE_ID_RE } from "./voice-library.ts";
 
 /**
  * 台词示范朗读:BreezeBlue 托管 API(Breeze TTS 2)。
@@ -34,7 +35,7 @@ export const BREEZE_API_BASE = "https://api.breeze.blue";
 /** 改了文本处理、指导拼法或合成参数时升级,旧音频自然失效 */
 export const TTS_PIPELINE_VERSION = 11;
 /** Breeze 单次请求的默认文本上限 */
-export const TTS_MAX_TEXT_CHARS = 1000;
+export { TTS_MAX_TEXT_CHARS } from "./tts-phrasing.ts";
 export const TTS_MAX_INSTRUCTION_CHARS = 500;
 /**
  * 有指导时适当加大引导强度(默认 1.0 时指导几乎不起作用;官方示例用 4.0)。
@@ -134,17 +135,7 @@ interface TtsCacheDoc {
   audio: string;
 }
 
-export class TtsUpstreamError extends Error {
-  readonly status: number;
-  /** 429 时上游让等多久再试(Retry-After);没给为 undefined */
-  readonly retryAfterMs: number | undefined;
-  constructor(status: number, message: string, retryAfterMs?: number) {
-    super(message);
-    this.name = "TtsUpstreamError";
-    this.status = status;
-    this.retryAfterMs = retryAfterMs;
-  }
-}
+export { TtsUpstreamError } from "./tts-error.ts";
 
 /** 本机排队等 Breeze 空位超时(见 tts-gate.ts);按上游 429 归类,给玩家看的也是「语音服务繁忙」 */
 export class TtsBusyError extends TtsUpstreamError {
@@ -230,7 +221,7 @@ async function fetchVoicePage(apiKey: string, query: URLSearchParams, fetchImpl:
     throw new TtsUpstreamError(0, `语音服务连接失败:${error instanceof Error ? error.message : String(error)}`);
   }
   if (!response.ok) {
-    const detail = await response.text().catch(() => "");
+    const detail = await errorDetail(response);
     throw new TtsUpstreamError(response.status, `语音服务返回 ${response.status}:${detail.slice(0, 300)}`);
   }
   const data = await response.json().catch(() => null) as Record<string, unknown> | null;
@@ -241,7 +232,7 @@ async function fetchVoicePage(apiKey: string, query: URLSearchParams, fetchImpl:
 function parseVoice(raw: unknown): BreezeVoice[] {
   const v = (raw ?? {}) as Record<string, unknown>;
   const voiceId = voiceText(v.voice_id);
-  if (!voiceId) return [];
+  if (!voiceId || !VOICE_ID_RE.test(voiceId)) return [];
   return [{
     voiceId,
     name: voiceText(v.name) ?? voiceId,
@@ -343,18 +334,23 @@ export interface CachedVoiceList extends BreezeVoiceList {
   cached: boolean;
 }
 
-const voiceListKeyHash = (apiKey: string): Promise<string> => sha256Hex(`pia-tts-voices-v1:${apiKey}`);
+export const voiceListKeyHash = (apiKey: string): Promise<string> => sha256Hex(`pia-tts-voices-v1:${apiKey}`);
+
+// 未保存的密钥只保留少量临时目录，不覆盖正式目录。正式配置即使切换也必须匹配摘要。
+const draftCatalogs = new WeakMap<KVStore, Map<string, VoiceListCache>>();
 
 async function loadVoiceListCache(store: KVStore, apiKey: string): Promise<VoiceListCache | null> {
-  const hit = await getJson<VoiceListCache>(store, VOICE_LIST_KEY);
+  const hash = await voiceListKeyHash(apiKey);
+  const draft = draftCatalogs.get(store)?.get(hash);
+  const hit = draft ?? await getJson<VoiceListCache>(store, VOICE_LIST_KEY);
   if (hit?.v !== VOICE_LIST_CACHE_VERSION || !Array.isArray(hit.voices) || !Array.isArray(hit.otherVoices)) return null;
-  return hit.keyHash === await voiceListKeyHash(apiKey) ? hit : null;
+  return hit.keyHash === hash ? hit : null;
 }
 
 export async function listBreezeVoicesCached(
   store: KVStore,
   apiKey: string,
-  { refresh = false, fetchImpl = fetch, now = Date.now() }: { refresh?: boolean; fetchImpl?: typeof fetch; now?: number } = {},
+  { refresh = false, fetchImpl = fetch, now = Date.now(), draft = false }: { draft?: boolean; refresh?: boolean; fetchImpl?: typeof fetch; now?: number } = {},
 ): Promise<CachedVoiceList> {
   if (!refresh) {
     const hit = await loadVoiceListCache(store, apiKey);
@@ -365,16 +361,21 @@ export async function listBreezeVoicesCached(
   const list = await listBreezeVoices(apiKey, fetchImpl);
   const fetchedAt = new Date(now).toISOString();
   const doc: VoiceListCache = { v: VOICE_LIST_CACHE_VERSION, keyHash: await voiceListKeyHash(apiKey), fetchedAt, ...list };
-  await putJson(store, VOICE_LIST_KEY, doc);
+  if (draft) {
+    let drafts = draftCatalogs.get(store);
+    if (!drafts) draftCatalogs.set(store, drafts = new Map());
+    drafts.set(doc.keyHash, doc);
+    if (drafts.size > 4) drafts.delete(drafts.keys().next().value!);
+  } else {
+    await putJson(store, VOICE_LIST_KEY, doc);
+    draftCatalogs.get(store)?.delete(doc.keyHash);
+  }
   return { ...list, fetchedAt, cached: false };
 }
 
-/**
- * 声音库缓存里每个声音的名字和样音地址,不核对是哪个 Key 列出来的:
- * 官方声音的名字和样音对谁都一样,只用来给音色库补样音地址、给默认声音显示名字。
- */
-export async function cachedVoiceInfo(store: KVStore): Promise<Map<string, { name: string; previewUrl: string | null }>> {
-  const hit = await getJson<VoiceListCache>(store, VOICE_LIST_KEY);
+/** 未提供密钥时不暴露任何目录信息。 */
+export async function cachedVoiceInfo(store: KVStore, apiKey = ""): Promise<Map<string, { name: string; previewUrl: string | null }>> {
+  const hit = apiKey ? await loadVoiceListCache(store, apiKey) : null;
   const voices = hit?.v === VOICE_LIST_CACHE_VERSION ? [...(hit.voices ?? []), ...(hit.otherVoices ?? [])] : [];
   return new Map(voices.map((v) => [v.voiceId, { name: v.name, previewUrl: v.previewUrl }]));
 }
@@ -405,11 +406,63 @@ export async function fetchVoiceSample(
     throw new TtsUpstreamError(0, `样音下载失败:${error instanceof Error ? error.message : String(error)}`);
   }
   const contentType = (response.headers.get("content-type") ?? "").split(";")[0].trim();
+  if (!response.ok || !contentType.startsWith("audio/")) void response.body?.cancel().catch(() => {});
   if (!response.ok) throw new TtsUpstreamError(response.status, `样音下载失败(HTTP ${response.status}),链接可能过期了:点「刷新声音库」后再试`);
   if (!contentType.startsWith("audio/")) throw new TtsUpstreamError(response.status, "样音不是音频文件");
-  const bytes = new Uint8Array(await response.arrayBuffer());
+  const bytes = await readAudioBytes(boundedBody(response, TTS_MAX_AUDIO_BYTES));
   if (!bytes.length || bytes.length > TTS_MAX_AUDIO_BYTES) throw new TtsUpstreamError(response.status, `样音大小不对(${bytes.length} 字节)`);
   return { contentType, bytes };
+}
+
+/** 24 kHz 单声道 s16le 到 96 kbps MP3，原始字节约为成品的四倍。 */
+export const TTS_MAX_PCM_BYTES = 4 * TTS_MAX_AUDIO_BYTES;
+
+async function errorDetail(response: Response): Promise<string> {
+  try {
+    return await new Response(boundedBody(response, 64 * 1024)).text();
+  } catch {
+    return "";
+  }
+}
+
+function boundedBody(response: Response, max: number): ReadableStream<Uint8Array> {
+  if (!response.body) throw new TtsUpstreamError(response.status, "语音服务返回了空音频");
+  const tooLarge = () => new TtsUpstreamError(response.status, "语音服务返回的数据过大");
+  if (Number(response.headers.get("content-length")) > max) {
+    void response.body.cancel().catch(() => {});
+    throw tooLarge();
+  }
+  let size = 0;
+  return response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      size += chunk.byteLength;
+      if (size > max) throw tooLarge(); // pipeThrough 的错误会取消上游
+      if (chunk.length) controller.enqueue(chunk);
+    },
+  }));
+}
+
+export async function readAudioBytes(body: ReadableStream<Uint8Array>): Promise<Uint8Array<ArrayBuffer>> {
+  const reader = body.getReader();
+  let size = 0;
+  const chunks: Uint8Array[] = [];
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.length;
+      if (size > TTS_MAX_AUDIO_BYTES) throw new TtsUpstreamError(200, "语音服务返回的音频过大");
+      if (value.length) chunks.push(value);
+    }
+    if (!size) throw new TtsUpstreamError(200, "语音服务返回了空音频");
+  } catch (error) {
+    void reader.cancel().catch(() => {});
+    throw error instanceof TtsUpstreamError ? error : new TtsUpstreamError(0, "语音流中断");
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
+  return bytes;
 }
 
 const STAGE_CUE_RE = /[(（【]([^()（）【】]*)[)）】]/g;
@@ -428,6 +481,7 @@ const READING_RE = /^(?:读音|音译|音)[:：]/u;
 const READABLE_RE = /[\p{L}\p{N}]/u;
 /** 摘掉舞台提示处先留的记号:落在两个汉字之间就不留空格(「我(停顿)不想」念「我不想」),别处换成空格 */
 const CUE_GAP = "\u0000";
+// oxlint-disable-next-line no-control-regex -- 仅匹配上一步插入的 NUL 舞台提示占位符。
 const HAN_CUE_GAP_RE = /(?<=\p{Script=Han})\u0000+(?=\p{Script=Han})/gu;
 
 const isPronunciationNote = (cue: string) =>
@@ -501,7 +555,7 @@ export function buildTtsRequest(
   const keepBreath = cues.some((cue) => BREATH_CUE_RE.test(cue)) || BREATH_VOICE_RE.test(voice);
   return {
     text: phrased ?? spoken,
-    instructions: parts.join("").slice(0, TTS_MAX_INSTRUCTION_CHARS),
+    instructions: Array.from(parts.join("")).slice(0, TTS_MAX_INSTRUCTION_CHARS).join(""),
     levelDb: annotation?.distance ? LEVEL_BY_DISTANCE[annotation.distance] : 0,
     ...(crying ? { crying: true } : {}),
     ...(keepBreath ? { keepBreath: true } : {}),
@@ -562,7 +616,7 @@ export interface SpeechTake {
 async function requestSpeech(
   config: AppConfig,
   request: TtsRequest,
-  { stream, fetchImpl }: { stream: boolean; fetchImpl: typeof fetch },
+  { stream, fetchImpl, signal }: { stream: boolean; fetchImpl: typeof fetch; signal?: AbortSignal },
 ): Promise<SpeechTake & { body: ReadableStream<Uint8Array<ArrayBuffer>> }> {
   const path = `/v1/text-to-speech/${encodeURIComponent(config.ttsVoiceId)}${stream ? "/stream" : ""}`;
   const body: Record<string, unknown> = {
@@ -584,21 +638,22 @@ async function requestSpeech(
       method: "POST",
       headers: { "xi-api-key": config.breezeApiKey, "content-type": "application/json", accept: "audio/*" },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(TTS_TIMEOUT_MS),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(TTS_TIMEOUT_MS)]) : AbortSignal.timeout(TTS_TIMEOUT_MS),
     });
   } catch (error) {
     throw new TtsUpstreamError(0, `语音服务连接失败:${error instanceof Error ? error.message : String(error)}`);
   }
   const contentType = (response.headers.get("content-type") ?? "").split(";")[0].trim();
   if (!response.ok || contentType !== "audio/pcm") {
-    const detail = response.ok ? `音频格式不对(${contentType || "未知"})` : await response.text().catch(() => "");
+    if (response.ok) void response.body?.cancel().catch(() => {});
+    const detail = response.ok ? `音频格式不对(${contentType || "未知"})` : await errorDetail(response);
     throw new TtsUpstreamError(response.status, `语音服务返回 ${response.status}:${detail.slice(0, 300)}`, response.ok ? undefined : retryAfterMs(response, detail));
   }
   if (!response.body) throw new TtsUpstreamError(response.status, "语音服务返回了空音频");
   const analyzer = new SpeechAnalyzer();
   return {
     contentType: TTS_CONTENT_TYPE,
-    body: response.body.pipeThrough(analyzer.stream()).pipeThrough(levelPcmToMp3(request.levelDb ?? 0, { keepTailBreath: request.keepBreath })),
+    body: boundedBody(response, TTS_MAX_PCM_BYTES).pipeThrough(analyzer.stream()).pipeThrough(levelPcmToMp3(request.levelDb ?? 0, { keepTailBreath: request.keepBreath })),
     features: () => analyzer.finish(),
   };
 }
@@ -611,8 +666,9 @@ export async function openSpeechStream(
   config: AppConfig,
   request: TtsRequest,
   fetchImpl: typeof fetch = fetch,
+  signal?: AbortSignal,
 ): Promise<SpeechTake> {
-  return requestSpeech(config, request, { stream: true, fetchImpl });
+  return requestSpeech(config, request, { stream: true, fetchImpl, signal });
 }
 
 /** 套餐允许同时合成几路(`GET /v1/entitlements` 的 max_concurrent_generations);读不到返回 null */
@@ -635,11 +691,10 @@ export async function synthesizeSpeech(
   config: AppConfig,
   request: TtsRequest,
   fetchImpl: typeof fetch = fetch,
+  signal?: AbortSignal,
 ): Promise<TtsAudio> {
-  const { contentType, body } = await requestSpeech(config, request, { stream: false, fetchImpl });
-  const bytes = new Uint8Array(await new Response(body).arrayBuffer());
-  if (!bytes.length) throw new TtsUpstreamError(502, "语音服务返回了空音频");
-  if (bytes.length > TTS_MAX_AUDIO_BYTES) throw new TtsUpstreamError(502, `语音服务返回的音频过大(${bytes.length} 字节)`);
+  const { contentType, body } = await requestSpeech(config, request, { stream: false, fetchImpl, signal });
+  const bytes = await readAudioBytes(body);
   return { contentType, bytes };
 }
 

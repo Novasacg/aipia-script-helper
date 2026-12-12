@@ -3,6 +3,7 @@ import type { ScriptDoc } from "../types.ts";
 import { getJson, putJson, type KVStore } from "../storage/types.ts";
 import { sha256Hex } from "./hash.ts";
 import { parseJsonValue } from "./json-repair.ts";
+import { addUsage } from "./llm-usage.ts";
 import { createLlmClient } from "./llm.ts";
 import {
   DEFAULT_FIRST_CHUNK_REPLY,
@@ -12,11 +13,12 @@ import {
   reasoningOutputBudget,
   REPAIR_FIRST_CHUNK_REPLY,
   shouldReplayFirstChunk,
+  supportsFirstChunkReplay,
   WarmAnchorCache,
 } from "./llm-compat.ts";
 import type { LlmClient, LlmUsage } from "./llm-types.ts";
 import { buildScriptContext, INJECTION_GUARD } from "./prompt.ts";
-import { captureScriptGeneration, ScriptUnavailableError, withCurrentScriptGeneration } from "./script-lifecycle.ts";
+import { isCurrentScriptGeneration, scriptSnapshotEpoch, ScriptUnavailableError, withCurrentScriptGeneration, type ScriptGenerationToken } from "./script-lifecycle.ts";
 import { buildTtsRequest, lineSpeed, splitStageCues, TTS_SPEEDS, type TtsRequest } from "./tts.ts";
 
 /**
@@ -213,6 +215,20 @@ export function directorBlocks(doc: ScriptDoc): DirectorBlock[] {
   return blocks;
 }
 
+const indexes = new WeakMap<ScriptDoc, ReturnType<typeof buildIndex>>();
+function buildIndex(doc: ScriptDoc) {
+  const blocks = directorBlocks(doc);
+  const blockByIndex = new Map<number, number>();
+  blocks.forEach((block, at) => block.lines.forEach(i => blockByIndex.set(i, at)));
+  return { blocks, blockByIndex, byIndex: new Map(doc.paragraphs.map(p => [p.index, p])) };
+}
+
+export function directorIndex(doc: ScriptDoc) {
+  let index = indexes.get(doc);
+  if (!index) indexes.set(doc, index = buildIndex(doc));
+  return index;
+}
+
 interface Carry {
   energy: Energy;
   tones: Record<string, string>;
@@ -226,7 +242,7 @@ export function buildBlockInstruction(
   carry: Carry | null,
   retry?: { missing: number[]; arc: string; beats: Beat[] },
 ): string {
-  const byIndex = new Map(doc.paragraphs.map((p) => [p.index, p]));
+  const { byIndex } = directorIndex(doc);
   const wanted = retry?.missing ?? block.lines;
   const lines = wanted.map((i) => `#${i} ${byIndex.get(i)?.role ?? "?"}:${byIndex.get(i)?.text.trim() ?? ""}`);
   const where = block.part
@@ -245,18 +261,24 @@ export function buildBlockInstruction(
 const pick = <T extends string>(value: unknown, allowed: readonly T[], fallback: T): T =>
   allowed.includes(value as T) ? (value as T) : fallback;
 
+const record = (value: unknown): value is Record<string, unknown> =>
+  !!value && typeof value === "object" && !Array.isArray(value);
+const safeIndex = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value);
+
 export function parseDirection(text: string | null, wanted: number[]): { arc: string; beats: Beat[]; lines: Map<number, DirectedLine> } {
   const lines = new Map<number, DirectedLine>();
   if (!text) return { arc: "", beats: [], lines };
-  let value: any;
+  let value: unknown;
   try {
     value = parseJsonValue(text);
   } catch {
     return { arc: "", beats: [], lines };
   }
+  if (!record(value)) return { arc: "", beats: [], lines };
   const want = new Set(wanted);
   for (const entry of Array.isArray(value?.lines) ? value.lines : []) {
-    const index = Number(entry?.index);
+    if (!record(entry) || !safeIndex(entry.index)) continue;
+    const index = entry.index;
     if (!want.has(index) || lines.has(index) || typeof entry.voice !== "string" || !entry.voice.trim()) continue;
     lines.set(index, {
       voice: entry.voice.trim(),
@@ -266,16 +288,16 @@ export function parseDirection(text: string | null, wanted: number[]): { arc: st
       entry: pick(entry.entry, ["cut", "follow", "beat"], "follow"),
     });
   }
-  const beats: Beat[] = (Array.isArray(value?.beats) ? value.beats : [])
-    .filter((b: any) => Number.isInteger(Number(b?.from)))
-    .map((b: any) => ({
-      from: Number(b.from),
-      energy: pick(b.energy, ["low", "mid", "high"], "mid"),
-      tones: Object.fromEntries((Array.isArray(b.tones) ? b.tones : [])
-        .filter((t: any) => typeof t?.role === "string" && typeof t?.tone === "string")
-        .map((t: any) => [t.role.trim(), t.tone.trim()])),
-    }))
-    .sort((a: Beat, b: Beat) => a.from - b.from);
+  const beats: Beat[] = [];
+  for (const beat of Array.isArray(value.beats) ? value.beats : []) {
+    if (!record(beat) || !safeIndex(beat.from)) continue;
+    const tones: Record<string, string> = Object.create(null);
+    for (const item of Array.isArray(beat.tones) ? beat.tones : []) {
+      if (record(item) && typeof item.role === "string" && typeof item.tone === "string") tones[item.role.trim()] = item.tone.trim();
+    }
+    beats.push({ from: beat.from, energy: pick(beat.energy, ["low", "mid", "high"], "mid"), tones });
+  }
+  beats.sort((a, b) => a.from - b.from);
   return { arc: typeof value?.arc === "string" ? value.arc.trim() : "", beats, lines };
 }
 
@@ -341,7 +363,8 @@ export interface DirectedSpeech {
 export function directedTtsRequest(text: string, role: string | undefined, line: DirectedLine, beat: Beat): DirectedSpeech | null {
   const energy = ENERGY[beat.energy];
   const crying = beat.energy === "high" && (line.cry !== "none" || CRY_CUE_RE.test(splitStageCues(text).cues.join("")));
-  const toneRaw = role ? beat.tones[role] : undefined;
+  const toneRaw = role && beat.tones && Object.hasOwn(beat.tones, role) && typeof beat.tones[role] === "string"
+    ? beat.tones[role] : undefined;
   // 哭的那句自己留着底色里的哭(v3 #279 底色被删成「恨到底」,后半段越哭越轻)
   const tone = crying ? (toneRaw ?? "") : cleanTone(toneRaw);
   const built = buildTtsRequest(text, { performance: "", distance: line.distance, voice: joinInstructions(tone, line.voice), phrasing: line.phrasing });
@@ -381,7 +404,15 @@ async function blockKey(doc: ScriptDoc, block: DirectorBlock, fingerprint: strin
 
 async function loadDirection(store: KVStore, key: string): Promise<StoredDirection | null> {
   const doc = await getJson<StoredDirection>(store, key);
-  return doc && doc.v === DIRECTOR_VERSION && doc.lines && Array.isArray(doc.beats) ? doc : null;
+  if (!doc || doc.v !== DIRECTOR_VERSION || !record(doc.lines) || !Array.isArray(doc.beats)) return null;
+  for (const [index, line] of Object.entries(doc.lines)) {
+    if (!line || typeof line.voice !== "string" || !line.voice.trim()) delete doc.lines[index];
+  }
+  return doc;
+}
+
+function missingLines(block: DirectorBlock, direction: StoredDirection | null): number[] {
+  return block.lines.filter(index => !direction?.lines[index]);
 }
 
 export interface LineDirection {
@@ -395,6 +426,7 @@ export interface DirectProgress {
   done: number;
   failed: number;
   running: boolean;
+  missingLines?: number[];
 }
 
 /** 整本一块块排时连着失败几块就停:多半是模型配置或上游的问题,后面的也排不出来 */
@@ -415,6 +447,21 @@ export interface VoiceDirectorOptions {
  * 一块排好后顺手排下一块,连读到下一场时多半已排好。注册表在进程内存,多实例部署需改共享存储。
  */
 export class VoiceDirector {
+  private readonly requests = new Map<string, Set<AbortController>>();
+
+  cancelScript(id: string): void {
+    for (const controller of this.requests.get(id) ?? []) controller.abort(new ScriptUnavailableError());
+    this.requests.delete(id);
+  }
+
+  private snapshot(doc: ScriptDoc): ScriptGenerationToken {
+    return { store: this.store, id: doc.id, epoch: scriptSnapshotEpoch(doc) };
+  }
+
+  private check(token: ScriptGenerationToken) {
+    if (!isCurrentScriptGeneration(this.store, token)) throw new ScriptUnavailableError();
+  }
+
   private readonly running = new Map<string, Promise<StoredDirection | null>>();
   private readonly failedUntil = new Map<string, number>();
   /** 整本排的任务,键 = 剧本 + 内容哈希 + 配置指纹 */
@@ -422,6 +469,8 @@ export class VoiceDirector {
   /** 冷启动预热闸门与首块锚点记忆：同一本剧本同一配置的首块先写稳前缀缓存，再放行并发块并复放首块锚点。 */
   private readonly warmups = new Map<string, Promise<void>>();
   private readonly warmAnchors = new WarmAnchorCache();
+  // 不支持复放的模型仍需串行预热首块，只记录过期时间，不保留场次指令。
+  private readonly warmedUntil = new Map<string, number>();
   private readonly waiting: (() => void)[] = [];
   private active = 0;
   private readonly concurrency: number;
@@ -442,36 +491,49 @@ export class VoiceDirector {
    * 这句的说戏和所在的段;没排出来(失败、超时、这句漏了)返回 null,调用方按标注读。
    * waitMs:这次最多等多久(制作台全本合成不设超时,传 Infinity)。
    */
-  async forLine(doc: ScriptDoc, index: number, config: AppConfig, options: { waitMs?: number } = {}): Promise<LineDirection | null> {
-    const blocks = directorBlocks(doc);
-    const at = blocks.findIndex((block) => block.lines.includes(index));
-    if (at < 0) return null;
+  async forLine(doc: ScriptDoc, index: number, config: AppConfig, options: { waitMs?: number; cachedOnly?: boolean; generation?: ScriptGenerationToken; prefetch?: boolean } = {}): Promise<LineDirection | null> {
+    const generation = options.generation ?? this.snapshot(doc);
+    this.check(generation);
+    const { blocks, blockByIndex } = directorIndex(doc);
+    const at = blockByIndex.get(index);
+    if (at === undefined) return null;
     const fingerprint = directorConfigFingerprint(config);
     const key = await blockKey(doc, blocks[at], fingerprint);
     let direction = await loadDirection(this.store, key);
-    if (!direction) {
-      if ((this.failedUntil.get(key) ?? 0) > Date.now()) return null;
+    if (!direction?.lines[index] && !options.cachedOnly) {
+      if ((this.failedUntil.get(generation.epoch + "|" + key) ?? 0) > Date.now()) return null;
       const waitMs = options.waitMs ?? this.waitMs;
-      const job = this.ensure(doc, blocks, at, key, fingerprint, config);
+      const job = this.ensure(doc, blocks, at, key, fingerprint, config, generation);
       if (Number.isFinite(waitMs)) {
         let timer: ReturnType<typeof setTimeout> | undefined;
         const timeout = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), waitMs); });
-        direction = await Promise.race([job, timeout]);
-        clearTimeout(timer);
+        try { direction = await Promise.race([job, timeout]); } finally { clearTimeout(timer); }
       } else {
         direction = await job;
       }
     }
-    if (direction && at + 1 < blocks.length) void this.prefetch(doc, blocks, at + 1, fingerprint, config);
+    this.check(generation);
+    if (direction && !options.cachedOnly && options.prefetch !== false && at + 1 < blocks.length) {
+      void this.prefetch(doc, blocks, at + 1, fingerprint, config, generation);
+    }
     const line = direction?.lines[String(index)];
     return line ? { line, beat: beatOf(direction!.beats, index) } : null;
+  }
+
+  /** 阅读器先确认合成额度，再决定是否允许预排下一场。 */
+  prefetchNext(doc: ScriptDoc, index: number, config: AppConfig, generation: ScriptGenerationToken): void {
+    const { blocks, blockByIndex } = directorIndex(doc);
+    const at = blockByIndex.get(index);
+    if (at !== undefined && at + 1 < blocks.length) {
+      void this.prefetch(doc, blocks, at + 1, directorConfigFingerprint(config), config, generation);
+    }
   }
 
   /** 已排好的各句说戏(按段号),不发导演请求:制作台一次算整本每句的状态用 */
   async cachedDirections(doc: ScriptDoc, config: AppConfig): Promise<Map<number, LineDirection>> {
     const fingerprint = directorConfigFingerprint(config);
     const out = new Map<number, LineDirection>();
-    for (const block of directorBlocks(doc)) {
+    for (const block of directorIndex(doc).blocks) {
       const direction = await loadDirection(this.store, await blockKey(doc, block, fingerprint));
       if (!direction) continue;
       for (const index of block.lines) {
@@ -486,21 +548,24 @@ export class VoiceDirector {
    * 整本从头一块块排(上一块排好再排下一块,好带上它最后一段的强度和底色),排好的跳过;
    * 制作台「AI 说戏」用:人点的,冷却里的失败块也重试。同一本同一配置只跑一条,后来的等同一条。
    */
-  directAll(doc: ScriptDoc, config: AppConfig): Promise<void> {
+  directAll(doc: ScriptDoc, config: AppConfig, generation = this.snapshot(doc)): Promise<void> {
     const fingerprint = directorConfigFingerprint(config);
-    const chainKey = `${doc.id}:${doc.contentHash}:${fingerprint}`;
+    const chainKey = `${generation.epoch}|${doc.id}:${doc.contentHash}:${fingerprint}`;
     const running = this.chains.get(chainKey);
     if (running) return running;
     const chain = (async () => {
-      const blocks = directorBlocks(doc);
+      const { blocks } = directorIndex(doc);
       let failures = 0;
       for (let at = 0; at < blocks.length && failures < DIRECT_ALL_MAX_FAILURES; at++) {
         const key = await blockKey(doc, blocks[at], fingerprint);
-        if (await loadDirection(this.store, key)) continue;
-        this.failedUntil.delete(key);
-        failures = (await this.ensure(doc, blocks, at, key, fingerprint, config)) ? 0 : failures + 1;
+        this.check(generation);
+        if (!missingLines(blocks[at], await loadDirection(this.store, key)).length) continue;
+        this.failedUntil.delete(generation.epoch + "|" + key);
+        failures = (await this.ensure(doc, blocks, at, key, fingerprint, config, generation)) ? 0 : failures + 1;
       }
-    })().finally(() => this.chains.delete(chainKey));
+    })().catch(error => {
+      if (!(error instanceof ScriptUnavailableError)) throw error;
+    }).finally(() => this.chains.delete(chainKey));
     this.chains.set(chainKey, chain);
     return chain;
   }
@@ -508,32 +573,40 @@ export class VoiceDirector {
   /** 整本排到哪了,不发请求 */
   async progress(doc: ScriptDoc, config: AppConfig): Promise<DirectProgress> {
     const fingerprint = directorConfigFingerprint(config);
-    const blocks = directorBlocks(doc);
-    let running = this.chains.has(`${doc.id}:${doc.contentHash}:${fingerprint}`);
+    const { blocks } = directorIndex(doc);
+    const epoch = scriptSnapshotEpoch(doc);
+    const missing: number[] = [];
+    let running = this.chains.has(`${epoch}|${doc.id}:${doc.contentHash}:${fingerprint}`);
     let done = 0;
     let failed = 0;
     for (const block of blocks) {
       const key = await blockKey(doc, block, fingerprint);
-      if (await loadDirection(this.store, key)) done++;
-      else if (this.running.has(key)) running = true;
-      else if ((this.failedUntil.get(key) ?? 0) > Date.now()) failed++;
+      const gaps = missingLines(block, await loadDirection(this.store, key));
+      missing.push(...gaps);
+      const task = epoch + "|" + key;
+      if (!gaps.length) done++;
+      else if (this.running.has(task)) running = true;
+      else if ((this.failedUntil.get(task) ?? 0) > Date.now()) failed++;
     }
-    return { total: blocks.length, done, failed, running };
+    return { total: blocks.length, done, failed, running, missingLines: missing };
   }
 
-  private async prefetch(doc: ScriptDoc, blocks: DirectorBlock[], at: number, fingerprint: string, config: AppConfig): Promise<void> {
+  private async prefetch(doc: ScriptDoc, blocks: DirectorBlock[], at: number, fingerprint: string, config: AppConfig, generation: ScriptGenerationToken): Promise<void> {
     try {
       const key = await blockKey(doc, blocks[at], fingerprint);
-      if (this.running.has(key) || (this.failedUntil.get(key) ?? 0) > Date.now()) return;
-      if (await loadDirection(this.store, key)) return;
-      await this.ensure(doc, blocks, at, key, fingerprint, config);
+      const task = generation.epoch + "|" + key;
+      if (this.running.has(task) || (this.failedUntil.get(task) ?? 0) > Date.now()) return;
+      if (!missingLines(blocks[at], await loadDirection(this.store, key)).length) return;
+      await this.ensure(doc, blocks, at, key, fingerprint, config, generation);
     } catch (error) {
       console.warn(`[voice-director] ${doc.id} 预排失败:${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
-  private ensure(doc: ScriptDoc, blocks: DirectorBlock[], at: number, key: string, fingerprint: string, config: AppConfig): Promise<StoredDirection | null> {
-    const running = this.running.get(key);
+  private ensure(doc: ScriptDoc, blocks: DirectorBlock[], at: number, key: string, fingerprint: string, config: AppConfig, generation: ScriptGenerationToken): Promise<StoredDirection | null> {
+    this.check(generation);
+    const task = generation.epoch + "|" + key;
+    const running = this.running.get(task);
     if (running) return running;
     const job = (async () => {
       let acquired = false;
@@ -541,16 +614,19 @@ export class VoiceDirector {
       let finishWarmup: (() => void) | undefined;
       try {
         const preCached = await loadDirection(this.store, key);
-        if (preCached) return preCached;
+        if (!missingLines(blocks[at], preCached).length) return preCached;
         // 排队等待预热/并发名额时不长期持有整本正文字符串，只保留摘要后的缓存键。
         const cacheKey = promptCacheKey("dir", await sha256Hex(buildScriptContext(doc)));
-        warmKey = `${cacheKey}|${fingerprint}`;
-        while (!this.warmAnchors.get(warmKey)) {
+        warmKey = `${generation.epoch}|${cacheKey}|${fingerprint}`;
+        const replay = supportsFirstChunkReplay(config);
+        const warmed = () => replay ? !!this.warmAnchors.get(warmKey) : (this.warmedUntil.get(warmKey) ?? 0) > Date.now();
+        while (!warmed()) {
           const pendingWarmup = this.warmups.get(warmKey);
           if (pendingWarmup) {
             await pendingWarmup;
             const warmedCached = await loadDirection(this.store, key);
-            if (warmedCached) return warmedCached;
+            this.check(generation);
+            if (!missingLines(blocks[at], warmedCached).length) return warmedCached;
             // 首块预热失败时重新竞争，只放行一个场次尝试预热，避免冷本惊群。
             continue;
           }
@@ -563,14 +639,18 @@ export class VoiceDirector {
         await this.acquire();
         acquired = true;
         const cached = await loadDirection(this.store, key);
-        if (cached) return cached;
-        const generation = await captureScriptGeneration(this.store, doc.id);
+        if (!missingLines(blocks[at], cached).length) return cached;
         const carry = await this.carryFor(doc, blocks, at, fingerprint);
         const started = Date.now();
-        const { direction, usage, replayed } = await this.direct(doc, blocks[at], carry, config, {
+        const { direction, usage, replayed } = await this.direct(doc, blocks[at], carry, config, generation, cached, {
           cacheKey,
           warmKey,
         });
+        if (!replay && finishWarmup) {
+          this.warmedUntil.delete(warmKey);
+          if (this.warmedUntil.size >= 200) this.warmedUntil.delete(this.warmedUntil.keys().next().value!);
+          this.warmedUntil.set(warmKey, Date.now() + 20 * 60 * 60_000);
+        }
         const missing = blocks[at].lines.length - Object.keys(direction.lines).length;
         const hitRate = formatCacheHitRate(config.provider, usage);
         const usageNote = usage.inputTokens > 0 || usage.outputTokens > 0 || usage.cacheReadTokens > 0
@@ -580,8 +660,10 @@ export class VoiceDirector {
         await withCurrentScriptGeneration(this.store, generation, () => putJson(this.store, key, direction));
         return direction;
       } catch (error) {
-        if (error instanceof ScriptUnavailableError) return null;
-        this.failedUntil.set(key, Date.now() + this.failMs);
+        this.check(generation);
+        if (error instanceof ScriptUnavailableError) throw error;
+        for (const [id, until] of this.failedUntil) if (until <= Date.now()) this.failedUntil.delete(id);
+        this.failedUntil.set(task, Date.now() + this.failMs);
         console.warn(`[voice-director] ${doc.id} #${blocks[at].from}–#${blocks[at].to} 失败:${error instanceof Error ? error.message : String(error)}`);
         return null;
       } finally {
@@ -590,10 +672,10 @@ export class VoiceDirector {
           this.warmups.delete(warmKey);
           finishWarmup();
         }
-        this.running.delete(key);
+        this.running.delete(task);
       }
     })();
-    this.running.set(key, job);
+    this.running.set(task, job);
     return job;
   }
 
@@ -612,49 +694,68 @@ export class VoiceDirector {
     block: DirectorBlock,
     carry: Carry | null,
     config: AppConfig,
+    generation: ScriptGenerationToken,
+    previous: StoredDirection | null,
     cache: { cacheKey: string; warmKey: string },
   ): Promise<{ direction: StoredDirection; usage: LlmUsage; replayed: boolean }> {
+    this.check(generation);
     const client = this.clientFor(config);
     const context = buildScriptContext(doc);
     const { cacheKey, warmKey } = cache;
-    const byIndex = new Map(doc.paragraphs.map((p) => [p.index, p]));
-    let arc = "";
-    let beats: Beat[] = [];
+    const { byIndex } = directorIndex(doc);
+    let arc = previous?.arc ?? "";
+    let beats: Beat[] = previous?.beats ?? [];
     const got = new Map<number, DirectedLine>();
+    for (const i of block.lines) if (previous?.lines[i]) got.set(i, previous.lines[i]);
+    const initial = got.size;
     const usage: LlmUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
     let replayed = false;
     for (let attempt = 0; attempt < 2; attempt++) {
       const missing = block.lines.filter((i) => !got.has(i));
       if (!missing.length) break;
       // 四十字以上的长台词说戏写整段走向,多给一点预算
-      const long = missing.filter((i) => [...(byIndex.get(i)?.text ?? "")].length >= 40).length;
-      const instruction = buildBlockInstruction(doc, block, carry, attempt ? { missing, arc, beats } : undefined);
-      const firstChunkInstruction = this.warmAnchors.get(warmKey);
+      const long = missing.filter((i) => Array.from(byIndex.get(i)?.text ?? "").length >= 40).length;
+      const instruction = buildBlockInstruction(doc, block, carry, attempt || initial ? { missing, arc, beats } : undefined);
+      const firstChunkInstruction = supportsFirstChunkReplay(config) ? this.warmAnchors.get(warmKey) : undefined;
       if (shouldReplayFirstChunk(config.model, { firstChunkInstruction, instruction })) replayed = true;
-      const result = await client.complete({
-        system: DIRECTOR_SYSTEM,
-        jsonNote: DIRECTOR_JSON_NOTE,
-        schema: DIRECTOR_SCHEMA as unknown as Record<string, unknown>,
-        context,
-        cacheKey,
-        instruction,
-        firstChunkInstruction,
-        firstChunkReply: attempt > 0 ? REPAIR_FIRST_CHUNK_REPLY : DEFAULT_FIRST_CHUNK_REPLY,
-        maxOutputTokens: reasoningOutputBudget(Math.max(2_500, missing.length * 280 + long * 200), config.openaiReasoningEffort ?? "high"),
-      });
-      usage.inputTokens += result.usage.inputTokens;
-      usage.outputTokens += result.usage.outputTokens;
-      usage.cacheReadTokens += result.usage.cacheReadTokens;
-      usage.cacheWriteTokens += result.usage.cacheWriteTokens;
+      this.check(generation);
+      const controller = new AbortController();
+      let active = this.requests.get(doc.id);
+      if (!active) this.requests.set(doc.id, active = new Set());
+      active.add(controller);
+      let result;
+      try {
+        result = await client.complete({
+          signal: controller.signal,
+          system: DIRECTOR_SYSTEM,
+          jsonNote: DIRECTOR_JSON_NOTE,
+          schema: DIRECTOR_SCHEMA as unknown as Record<string, unknown>,
+          context,
+          cacheKey,
+          instruction,
+          firstChunkInstruction,
+          firstChunkReply: attempt > 0 ? REPAIR_FIRST_CHUNK_REPLY : DEFAULT_FIRST_CHUNK_REPLY,
+          maxOutputTokens: reasoningOutputBudget(Math.max(2_500, missing.length * 280 + long * 200), config.openaiReasoningEffort ?? "high"),
+        });
+      } catch (error) {
+        this.check(generation);
+        if (error instanceof ScriptUnavailableError || got.size === initial) throw error;
+        break; // 补句请求失败也保留本轮已得到的有效行
+      } finally {
+        active.delete(controller);
+        if (!active.size && this.requests.get(doc.id) === active) this.requests.delete(doc.id);
+      }
+      this.check(generation);
+      addUsage(usage, result.usage);
       const parsed = parseDirection(result.text, missing);
-      if (!firstChunkInstruction && (result.usage.inputTokens > 0 || (!result.truncated && parsed.lines.size > 0))) {
+      if (supportsFirstChunkReplay(config) && !firstChunkInstruction && (result.usage.inputTokens > 0 || (!result.truncated && parsed.lines.size > 0))) {
         this.warmAnchors.set(warmKey, instruction);
       }
       if (!arc) arc = parsed.arc;
       if (!beats.length) beats = parsed.beats;
       for (const [i, line] of parsed.lines) got.set(i, line);
     }
-    if (!got.size) throw new Error("没有返回可用的说戏");
+    if (got.size === initial) throw new Error("没有返回可用的说戏");
     return {
       direction: {
         v: DIRECTOR_VERSION,

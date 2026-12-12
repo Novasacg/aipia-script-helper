@@ -8,18 +8,18 @@
 <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=1">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=1">
 <script>(function(){try{var t=localStorage.getItem('pia.theme')||'auto';var d=t==='dark'||(t==='auto'&&matchMedia('(prefers-color-scheme: dark)').matches);var m=document.querySelector('meta[name="color-scheme"]');if(m)m.content=t==='light'||t==='dark'?t:'light dark';document.documentElement.setAttribute('data-theme',d?'dark':'light');}catch(e){}})();</script>
-<link rel="stylesheet" href="/css/base.css?v=8">
-<link rel="stylesheet" href="/css/admin.css?v=42">
-<link rel="modulepreload" href="/js/admin.js?v=82">
-<link rel="modulepreload" href="/js/admin-ui.js?v=4">
-<link rel="modulepreload" href="/js/admin-scripts.js?v=4">
-<link rel="modulepreload" href="/js/admin-users.js?v=4">
-<link rel="modulepreload" href="/js/admin-tts.js?v=5">
+<link rel="stylesheet" href="/css/base.css?v=9">
+<link rel="stylesheet" href="/css/admin.css?v=43">
+<link rel="modulepreload" href="/js/admin.js?v=85">
+<link rel="modulepreload" href="/js/admin-ui.js?v=6">
+<link rel="modulepreload" href="/js/admin-scripts.js?v=7">
+<link rel="modulepreload" href="/js/admin-users.js?v=6">
+<link rel="modulepreload" href="/js/admin-tts.js?v=7">
 <link rel="modulepreload" href="/js/theme.js?v=7">
-<link rel="modulepreload" href="/js/voice-picker.js?v=10">
-<link rel="modulepreload" href="/js/http.js?v=1">
-<link rel="modulepreload" href="/js/session.js?v=3">
-<link rel="modulepreload" href="/js/dialog.js?v=5">
+<link rel="modulepreload" href="/js/voice-picker.js?v=11">
+<link rel="modulepreload" href="/js/http.js?v=2">
+<link rel="modulepreload" href="/js/session.js?v=4">
+<link rel="modulepreload" href="/js/dialog.js?v=6">
 </head>
 <body class="admin">
 
@@ -85,6 +85,7 @@
 <header class="page-heading"><div><h1 class="page-title" tabindex="-1">用户管理</h1><p class="page-sub">账号、每日配额与登录地区。</p></div><div class="page-actions"><button type="button" id="btn-new-user">＋ 添加用户</button></div></header>
       <nav class="section-tabs" aria-label="用户管理分区"><button type="button" data-user-view="list" aria-current="page">用户列表</button><button type="button" data-user-view="security">登录地区<span class="dot" title="有疑似共享的账号"><span class="visually-hidden">有疑似共享的账号</span></span></button></nav>
       <div class="user-view card" data-user-panel="list"><div class="card-head"><h2 id="user-table-title">用户列表 <span id="user-count" class="badge"></span></h2><span class="field-note">配额修改后自动保存</span></div>
+        <p id="user-identity-warning" class="hint" hidden>当前身份暂时无法确认，用户列表只读。<button type="button" class="ghost mini" id="retry-identity">重新获取当前身份</button></p>
         <div class="filter-bar"><input id="user-search" type="search" placeholder="搜索账号" aria-label="搜索用户"><select id="user-status" aria-label="按账号状态筛选"><option value="">全部状态</option><option value="enabled">启用中</option><option value="disabled">已停用</option><option value="admin">管理员</option></select></div>
         <div class="table-wrap" tabindex="0" role="region" aria-label="用户列表"><table id="user-table" aria-labelledby="user-table-title"><thead><tr><th scope="col">账号</th><th scope="col">今日标注 / 上限</th><th scope="col">今日分析 / 上限</th><th scope="col">今日导入 / 上限</th><th scope="col">状态</th><th scope="col">操作</th></tr></thead><tbody></tbody></table></div>
         <p class="form-note">上限:留空 = 跟随站点默认;填「不限」或 0 = 不限次数。停用或重置密码后,该账号已登录的会话会立即失效。</p>
@@ -218,9 +219,9 @@
               </select>
             </label>
             <label id="vendor-baseurl-wrap">接口地址 (Base URL) <input id="vendor-baseurl" type="text" placeholder="https://api.deepseek.com/v1"></label>
-            <label id="vendor-apikey-wrap">API Key <input id="vendor-apikey" type="password" placeholder="填写供应商提供的 API Key"></label>
+            <label id="vendor-apikey-wrap">API Key <input id="vendor-apikey" type="password" autocomplete="new-password" aria-describedby="vendor-key-hint" placeholder="填写供应商提供的 API Key"></label>
           </div>
-          <p class="hint" id="vendor-hint">OpenAI 类协议的 接口地址 (Base URL) 通常以 /v1 结尾;Antigravity/Gemini 通常以 /antigravity/v1beta 结尾;编辑供应商时 API Key 留空表示沿用原 Key。</p>
+          <p class="hint" id="vendor-hint">OpenAI 类协议的 接口地址 (Base URL) 通常以 /v1 结尾;Antigravity/Gemini 通常以 /antigravity/v1beta 结尾;<span id="vendor-key-hint" role="status"></span></p>
           <input type="hidden" id="vendor-id">
     <p id="provider-test-result" class="probe-result" role="status"></p>
   </div><div class="dialog-foot"><p class="dialog-status" role="alert" hidden></p><button type="button" id="btn-delete-provider" class="ghost danger-action dialog-foot-start" hidden>删除供应商</button><button type="button" id="btn-test-provider" class="ghost">测试连接</button><button type="button" id="btn-clear-provider" class="ghost">清空</button><button type="button" class="ghost" data-close-dialog>取消</button><button type="button" id="btn-save-provider">保存供应商</button></div>
@@ -244,6 +245,6 @@
 </dialog>
 <p id="admin-status" class="status" role="status" aria-live="polite" hidden></p>
 </div>
-<script type="module" src="/js/admin.js?v=82"></script>
+<script type="module" src="/js/admin.js?v=85"></script>
 </body>
 </html>

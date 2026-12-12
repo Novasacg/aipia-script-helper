@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { AppConfig } from "../config.ts";
 import type { AnalysisDoc, ScriptDoc } from "../types.ts";
+import { addUsage } from "./llm-usage.ts";
 import { createLlmClient } from "./llm.ts";
 import { llmReasoningFingerprint, promptCacheKey, reasoningOutputBudget } from "./llm-compat.ts";
 import type { LlmClient, LlmRequest, LlmResult, LlmUsage } from "./llm-types.ts";
@@ -98,10 +99,7 @@ export async function analyzeScript(
       throw error;
     }
     throwIfAborted(signal);
-    usage.inputTokens += result.usage.inputTokens;
-    usage.outputTokens += result.usage.outputTokens;
-    usage.cacheReadTokens += result.usage.cacheReadTokens;
-    usage.cacheWriteTokens += result.usage.cacheWriteTokens;
+    addUsage(usage, result.usage);
     if (result.truncated || result.text === null) {
       outputError = new Error("分析输出被截断,请重试");
     } else {

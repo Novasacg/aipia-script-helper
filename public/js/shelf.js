@@ -1,7 +1,8 @@
-import { api } from "./api.js?v=41";
-import { getToken } from "./settings.js?v=9";
-import { appendStatusBadges, bookFace, clearFailedCovers, updateCover } from "./book-cover.js?v=5";
-import * as shelfFilter from "./library-filter.js?v=5";
+import { tokenSignature } from "./session.js?v=4";
+import { api } from "./api.js?v=43";
+import { getToken } from "./settings.js?v=10";
+import { appendStatusBadges, bookFace, clearFailedCovers, updateCover } from "./book-cover.js?v=6";
+import * as shelfFilter from "./library-filter.js?v=6";
 
 const SHELF_CACHE_KEY = "pia.shelfCache.v1";
 const SHELF_CACHE_META_KEY = "pia.shelfCacheMeta";
@@ -23,17 +24,6 @@ const delIconTemplate = (() => {
   return svg;
 })();
 
-/** 与 index.html 内联脚本一致的 32 位 FNV-1a 会话指纹,仅用于隔离不同账号的本地书架快照。 */
-function tokenSignature(token) {
-  if (typeof token !== "string" || !token) return "";
-  let sig = 2166136261;
-  for (let i = 0; i < token.length; i++) {
-    sig ^= token.charCodeAt(i);
-    sig = Math.imul(sig, 16777619);
-  }
-  return (sig >>> 0).toString(36);
-}
-
 /** 识别本站分享链接，或服务端支持的爱Pia戏本号及详情页链接(支持分享文案/全角数字/无协议头链接)。 */
 function normalizeDigits(text) {
   return text.replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0));
@@ -45,13 +35,13 @@ function parseScriptUrl(raw) {
     const u = new URL(candidate);
     if (u.origin === location.origin && u.pathname === "/") {
       const id = decodeURIComponent(u.hash.slice(1));
-      return /^[\w-]+$/.test(id) ? { id, shared: true } : null;
+      return /^[\w-]{1,64}$/.test(id) ? { id, shared: true } : null;
     }
     if (!["aipiaxi.com", "www.aipiaxi.com", "m.aipiaxi.com"].includes(u.hostname)) return null;
     const m = u.pathname.match(/^\/article-detail\/(\d+)/) ??
       u.pathname.match(/^\/article\/(\d+)\/detail/) ??
       u.pathname.match(/^\/Index\/post\/id\/(\d+)/i);
-    return m ? { id: m[1] } : null;
+    return m && m[1].length <= 64 ? { id: m[1] } : null;
   } catch {
     return null;
   }
@@ -59,7 +49,7 @@ function parseScriptUrl(raw) {
 export function scriptRef(input) {
   const s = normalizeDigits(String(input ?? "")).trim();
   if (!s) return null;
-  if (/^\d+$/.test(s)) return { id: s };
+  if (/^\d{1,64}$/.test(s)) return { id: s };
   const direct = parseScriptUrl(s);
   if (direct) return direct;
   // 分享文案中嵌入的 URL(如「《剧名》https://www.aipiaxi.com/article-detail/123456」)
@@ -70,7 +60,7 @@ export function scriptRef(input) {
     if (fromUrl) return fromUrl;
   }
   const idMatch = s.match(/(?:本号|剧本号|剧号|房间号|ID)\s*[:：#]?\s*(\d{3,})/i);
-  if (idMatch) return { id: idMatch[1] };
+  if (idMatch && idMatch[1].length <= 64) return { id: idMatch[1] };
   return null;
 }
 
@@ -81,11 +71,16 @@ export function validReadPos(pos) {
 }
 
 export function createShelf({
-  $, on, appState, currentScriptId, currentView, clearCurrent, setView, showStatus, isAbortError, fetchScript, openOnboarding, syncChipFade,
+  $, on, appState, currentScriptId, currentView, clearCurrent, setView, showStatus, isAbortError, fetchScript, openFromLibrary, openOnboarding, syncChipFade,
 }) {
   const loadingRows = Array.from($("script-list").children);
   let listRequestSeq = 0;
   let coversDuringListRequest = null;
+  let progressDuringListRequest = null;
+  let sortedItems = null;
+  let sortedSource = null;
+  let listedItems = [];
+  const renderedRows = new Map();
   let libraryItems = null; // 最近一次拉到的书架;null = 还没加载
   let libraryStatus = "loading"; // loading | error | ready
   let libraryError = "";
@@ -210,6 +205,7 @@ export function createShelf({
 
   function syncCovers(items = libraryItems, ul = listEl) {
     if (!appState.readerUnlocked || !getToken() || currentView() !== "library") return;
+    if (!items?.length) return coverSync?.pause();
     if (!hasCoverCandidates(items)) {
       coverSync?.update([], ul);
       return;
@@ -220,7 +216,7 @@ export function createShelf({
     }
     if (coverSyncPromise) return;
     const seq = coverSyncSessionSeq;
-    coverSyncPromise = import("./cover-sync.js?v=4").then(({ createCoverSync }) => {
+    coverSyncPromise = import("./cover-sync.js?v=5").then(({ createCoverSync }) => {
       coverSyncPromise = null;
       if (seq !== coverSyncSessionSeq || !appState.readerUnlocked || !getToken()) return;
       coverSync = createCoverSync({
@@ -238,7 +234,7 @@ export function createShelf({
           if (mini.dataset.id === id) updateCover(mini.firstElementChild, item, { mini: true, eager: true });
         },
       });
-      if (libraryItems && currentView() === "library") coverSync.update(libraryItems, listEl);
+      if (libraryItems && currentView() === "library") coverSync.update(listedItems, listEl);
     }).catch(() => {
       coverSyncPromise = null;
     });
@@ -283,7 +279,9 @@ export function createShelf({
       lastReadAt: lastReadAt !== undefined ? (typeof lastReadAt === "string" && lastReadAt ? lastReadAt : null) : (prev?.lastReadAt ?? null),
       readPos: readPos !== undefined ? validReadPos(readPos) : (prev?.readPos ?? null),
     };
+    if (prev?.lastReadAt !== nextRec.lastReadAt) sortedItems = null;
     cloudReading.set(key, nextRec);
+    progressDuringListRequest?.set(key, nextRec);
     const item = libraryItems?.find((entry) => String(entry.id) === key);
     if (item) {
       if (nextRec.lastReadAt) item.lastReadAt = nextRec.lastReadAt;
@@ -302,11 +300,13 @@ export function createShelf({
     for (const item of list) {
       const key = String(item.id);
       keepIds.add(key);
-      const pending = pendingProgress.get(key);
+      const pending = progressDuringListRequest?.get(key) ?? pendingProgress.get(key) ?? unsyncedProgress.get(key);
       if (pending) {
         // 刚保存的进度还在发往云端:保留本页较新值,避免较早出发的列表响应把界面闪回旧进度
-        item.lastReadAt = pending.lastReadAt;
-        item.readPos = pending.readPos;
+        if (pending.lastReadAt) item.lastReadAt = pending.lastReadAt;
+        else delete item.lastReadAt;
+        if (pending.readPos) item.readPos = pending.readPos;
+        else delete item.readPos;
         cloudReading.set(key, { lastReadAt: pending.lastReadAt, readPos: pending.readPos });
         patched = true;
         continue;
@@ -323,7 +323,7 @@ export function createShelf({
       }
       cloudReading.set(key, { lastReadAt: serverReadAt, readPos: serverPos });
     }
-    for (const key of [...cloudReading.keys()]) {
+    for (const key of Array.from(cloudReading.keys())) {
       if (!keepIds.has(key) && !pendingProgress.has(key) && key !== activeId) {
         cloudReading.delete(key);
       }
@@ -335,15 +335,15 @@ export function createShelf({
     for (const rawId of ids) {
       const key = String(rawId);
       cloudReading.delete(key);
+      progressDuringListRequest?.delete(key);
       pendingProgress.delete(key);
       unsyncedProgress.delete(key);
       confirmedProgressSeq.delete(key);
     }
   }
 
-  function snapshotOf(item) {
-    const key = String(item.id);
-    const full = libraryItems?.find((entry) => String(entry.id) === key) ?? item;
+  function snapshotOf(full) {
+    const key = String(full.id);
     const rec = cloudReading.get(key);
     const readPos = rec?.readPos ?? validReadPos(full.readPos);
     const lastReadAt = rec?.lastReadAt ?? (typeof full.lastReadAt === "string" && full.lastReadAt ? full.lastReadAt : undefined);
@@ -392,11 +392,12 @@ export function createShelf({
 
   function retryPendingProgress() {
     if (!appState.readerUnlocked || !getToken() || !unsyncedProgress.size) return;
-    for (const [key, entry] of [...unsyncedProgress.entries()]) {
-      if (entry.seq <= (confirmedProgressSeq.get(key) ?? 0)) {
+    for (const [key, entry] of Array.from(unsyncedProgress.entries())) {
+      if (entry.seq !== progressSeqs.get(key) || entry.seq <= (confirmedProgressSeq.get(key) ?? 0)) {
         unsyncedProgress.delete(key);
         continue;
       }
+      if (pendingProgress.has(key)) continue;
       saveCloudProgress(key, entry.readPos);
     }
   }
@@ -405,16 +406,22 @@ export function createShelf({
     const clean = validReadPos(pos);
     if (!clean || !appState.readerUnlocked || !getToken()) return;
     const key = String(id);
-    const nowIso = new Date().toISOString();
+    let state = pendingProgress.get(key);
+    // 一次位置变更只分配一个序号。离线重发、离页 keepalive 均沿用它。
+    const last = state ?? unsyncedProgress.get(key);
+    const retry = last && last.seq === progressSeqs.get(key) &&
+      last.readPos.i === clean.i && last.readPos.p === clean.p;
+    if (retry && state && (!keepalive || state.keepaliveSeq === state.seq)) return;
+    const seq = retry ? last.seq : (progressSeqs.get(key) ?? 0) + 1;
+    progressSeqs.set(key, seq);
+    unsyncedProgress.delete(key);
+    const nowIso = retry ? last.lastReadAt : new Date().toISOString();
     applyReadingToLibraryItem(key, { lastReadAt: nowIso, readPos: clean });
 
-    let state = pendingProgress.get(key);
     if (!state) {
       state = { seq: 0, settledSeq: 0, keepaliveSeq: 0, inFlight: false, keepaliveInFlight: 0, queued: null, readPos: clean, lastReadAt: nowIso };
       pendingProgress.set(key, state);
     }
-    const seq = (progressSeqs.get(key) ?? 0) + 1;
-    progressSeqs.set(key, seq);
     state.seq = seq;
     state.readPos = clean;
     state.lastReadAt = nowIso;
@@ -436,7 +443,7 @@ export function createShelf({
           applyReadingToLibraryItem(key, { lastReadAt: res.lastReadAt ?? nowIso, readPos: res.readPos ?? clean });
         }
       }).catch(() => {
-        markProgressFailed(key, seq, clean, nowIso);
+        if (pendingProgress.get(key) === state) markProgressFailed(key, seq, clean, nowIso);
       }).finally(() => {
         state.keepaliveInFlight = Math.max(0, state.keepaliveInFlight - 1);
         state.settledSeq = Math.max(state.settledSeq, seq);
@@ -459,7 +466,7 @@ export function createShelf({
           applyReadingToLibraryItem(key, { lastReadAt: res.lastReadAt ?? cur.lastReadAt, readPos: res.readPos ?? targetPos });
         }
       } catch {
-        markProgressFailed(key, targetSeq, targetPos, state.lastReadAt);
+        if (pendingProgress.get(key) === state) markProgressFailed(key, targetSeq, targetPos, state.lastReadAt);
         /* 离线或偶发网络波动不打断阅读;网络恢复或离页时自动重发 */
       }
       const cur = pendingProgress.get(key);
@@ -481,7 +488,9 @@ export function createShelf({
   /** 最近打开或刚加入书架的排最前(与服务端 listLibrary 排序规则一致) */
   function sortedLibrary() {
     if (!libraryItems) return [];
-    return libraryItems
+    if (sortedItems && sortedSource === libraryItems) return sortedItems;
+    sortedSource = libraryItems;
+    sortedItems = libraryItems
       .map((item, index) => ({
         item,
         index,
@@ -490,14 +499,13 @@ export function createShelf({
       }))
       .sort((a, b) => b.at - a.at || b.hasRead - a.hasRead || a.index - b.index)
       .map(({ item }) => item);
+    return sortedItems;
   }
 
   /** 只按搜索框过滤(不含分类筛选):支持剧名、本号、角色名和标签 */
-  function librarySearchMatches() {
-    const query = $("script-url").value.trim();
+  function librarySearchMatches(query, ref) {
     const items = sortedLibrary();
     if (!query) return items;
-    const ref = scriptRef(query);
     if (ref) return items.filter((item) => String(item.id) === ref.id);
     const q = query.toLowerCase();
     return items.filter((item) =>
@@ -509,15 +517,19 @@ export function createShelf({
   }
 
   /** 搜索 + 分类筛选;本号/链接精确查找不受筛选影响 */
-  function libraryMatches() {
-    const query = $("script-url").value.trim();
-    if (query && scriptRef(query)) return librarySearchMatches();
-    return librarySearchMatches().filter(shelfFilter.itemPasses);
-  }
-
-  function syncOmni() {
+  function computeListing() {
     const query = $("script-url").value.trim();
     const ref = query ? scriptRef(query) : null;
+    const searched = librarySearchMatches(query, ref);
+    const items = ref || !shelfFilter.filterActive() ? searched : searched.filter(shelfFilter.itemPasses);
+    return { query, ref, searched, items };
+  }
+
+  function libraryMatches() {
+    return computeListing().items;
+  }
+
+  function syncOmni({ query, ref, searched, items } = computeListing()) {
     const btn = $("btn-fetch");
     const hint = $("omni-hint");
     $("omni-clear").hidden = !$("script-url").value;
@@ -527,20 +539,20 @@ export function createShelf({
     if (!query) {
       btn.textContent = "添加";
       btn.disabled = false;
-      hint.textContent = filtering ? `筛选「${label}」:${libraryMatches().length} 个` : "";
+      hint.textContent = filtering ? `筛选「${label}」:${items.length} 个` : "";
     } else if (ref) {
-      const owned = libraryItems?.find((item) => String(item.id) === ref.id);
+      const owned = searched[0];
       btn.textContent = owned || ref.shared ? "打开" : "添加";
       btn.disabled = false;
       const outside = owned && filtering && !shelfFilter.itemPasses(owned) ? "(不在当前筛选内)" : "";
       hint.textContent = owned ? `本号 ${ref.id} 已在书架${outside},回车直接打开`
         : ref.shared ? "回车打开分享的剧本并加入书架" : `回车添加本号 ${ref.id}`;
     } else {
-      const count = libraryMatches().length;
+      const count = items.length;
       btn.textContent = "打开";
       btn.disabled = count === 0;
       if (filtering) {
-        const all = librarySearchMatches().length;
+        const all = searched.length;
         hint.textContent = count
           ? `在「${label}」中找到 ${count} 个,回车打开第一个`
           : all
@@ -590,6 +602,10 @@ export function createShelf({
     card.onclick = (event) => {
       if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
       appState.enteredFromLibrary = true;
+      if (location.hash === event.currentTarget.hash) {
+        event.preventDefault();
+        openFromLibrary(event.currentTarget.hash.slice(1));
+      }
     };
     const mini = $("continue-cover");
     mini.dataset.id = String(last.id);
@@ -612,9 +628,13 @@ export function createShelf({
     const focusedIndex = focusedRow ? [...ul.children].indexOf(focusedRow) : -1;
     const focusPart = active?.classList?.contains("del") ? ".del" : ".grow";
     ul.textContent = "";
-    renderShelfFilter();
+    renderedRows.clear();
+    const listing = computeListing();
+    const { items } = listing;
+    listedItems = items;
+    renderShelfFilter(listing);
+    syncOmni(listing);
     const filtering = shelfFilter.filterActive();
-    const items = libraryItems ? libraryMatches() : [];
     $("shelf-count").textContent = !libraryItems?.length
       ? ""
       : filtering ? `${items.length} / ${libraryItems.length}` : String(libraryItems.length);
@@ -645,17 +665,15 @@ export function createShelf({
       }
       if (actions.length) li.append(group);
       ul.append(li);
-      syncCovers(libraryItems ?? [], ul);
-      syncOmni();
+      syncCovers([], ul);
     };
     if (!libraryItems?.length && shelfManaging) setShelfManaging(false);
-    renderShelfManage([]);
+    renderShelfManage(items);
     if (!libraryItems) {
       if (libraryStatus === "error") {
         return empty(`书架加载失败:${libraryError}`, [["重试", () => void refreshList(null, { manual: true })]]);
       }
       ul.append(...loadingRows);
-      syncOmni();
       return;
     }
     if (!libraryItems.length) {
@@ -678,8 +696,7 @@ export function createShelf({
     const frag = document.createDocumentFragment();
     for (let i = 0; i < syncLimit; i++) frag.append(libraryRow(items[i], i));
     ul.append(frag);
-    syncCovers(libraryItems, ul);
-    renderShelfManage(items);
+    syncCovers(items, ul);
     if (focusedRow) {
       const rows = [...ul.children];
       const row = rows.find((li) => li.dataset.id === focusedRow.dataset.id)
@@ -690,7 +707,6 @@ export function createShelf({
         $("script-url")?.focus({ preventScroll: true });
       }
     }
-    syncOmni();
     const wantScrollY = typeof restoreScrollY === "number" && restoreScrollY > 0 ? restoreScrollY : null;
     let restorePending = wantScrollY !== null;
     const clearScrollWatch = () => {
@@ -722,7 +738,7 @@ export function createShelf({
       let offset = syncLimit;
       const appendNextChunk = () => {
         renderFrame = 0;
-        if (myRenderSeq !== renderSeq) return;
+        if (myRenderSeq !== renderSeq || currentView() !== "library") return;
         const end = Math.min(items.length, offset + CHUNK_RENDER_SIZE);
         const batchFrag = document.createDocumentFragment();
         const added = [];
@@ -741,7 +757,7 @@ export function createShelf({
     }
   }
 
-  function renderShelfFilter() {
+  function renderShelfFilter(listing) {
     const panel = $("shelf-filter");
     const toggle = $("btn-filter");
     const summary = $("shelf-active-filters");
@@ -783,8 +799,8 @@ export function createShelf({
       panel.hidden = true;
       return;
     }
-    const query = $("script-url").value.trim();
-    const pool = query && !scriptRef(query) ? librarySearchMatches() : libraryItems;
+    const { ref, searched } = listing ?? computeListing();
+    const pool = ref ? libraryItems : searched;
     shelfFilter.renderFilter(panel, pool, () => { shelfActivitySeq++; renderLibrary(); }, { allItems: libraryItems });
     panel.querySelectorAll(".facet-chips").forEach(syncChipFade);
   }
@@ -792,6 +808,7 @@ export function createShelf({
   function libraryRow(item, index = 0) {
     const li = document.createElement("li");
     li.dataset.id = item.id;
+    renderedRows.set(item.id, li);
 
     const grow = document.createElement("a");
     grow.className = "grow";
@@ -805,6 +822,10 @@ export function createShelf({
       }
       if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
       appState.enteredFromLibrary = true;
+      if (location.hash === event.currentTarget.hash) {
+        event.preventDefault();
+        openFromLibrary(event.currentTarget.hash.slice(1));
+      }
     };
     const coverView = listEl.dataset.view === "cover";
     if (shelfManaging) {
@@ -839,7 +860,7 @@ export function createShelf({
     name.title = item.title;
     const meta = document.createElement("span");
     meta.className = "meta";
-    const bits = [item.source === "upload" ? "文件导入" : `本号 ${item.id}`, `${item.dialogueCount} 句`];
+    const bits = rowBits(item);
     if (!coverView) {
       meta.append(document.createTextNode(bits.join(" · ")));
       appendStatusBadges(meta, item);
@@ -860,10 +881,6 @@ export function createShelf({
       meta.append(tags);
     }
     const progress = pos?.p ?? 0;
-    const label = [item.title, ...bits, progress >= 97 ? "已读完" : `阅读进度 ${progress}%`,
-      item.hasAnnotations ? "已标注" : "未标注", item.maybeTruncated && "可能不完整", tagLine].filter(Boolean).join("，");
-    grow.title = label;
-    grow.setAttribute("aria-label", label);
     const eager = coverView ? index < 10 : index < 8;
     const highPriority = coverView && index < 2;
     if (coverView) {
@@ -871,7 +888,6 @@ export function createShelf({
       count.className = "meta-count";
       count.textContent = item.source === "upload" ? bits.join(" · ") : bits[1];
       meta.append(count);
-      name.title = label;
       grow.append(bookFace(item, { progress, eager, highPriority }), name, meta);
     } else {
       const details = document.createElement("span");
@@ -892,7 +908,20 @@ export function createShelf({
     };
     if (shelfManaging) li.append(grow);
     else li.append(grow, del);
+    updateLibraryRowLabel(li, item, tagLine);
     return li;
+  }
+
+  const rowBits = item => [item.source === "upload" ? "文件导入" : `本号 ${item.id}`, `${item.dialogueCount} 句`];
+
+  function updateLibraryRowLabel(row, item, tagLine = shelfFilter.tagText(item.tags)) {
+    const progress = readPosOf(item.id)?.p ?? 0;
+    const label = [item.title, ...rowBits(item), progress >= 97 ? "已读完" : `阅读进度 ${progress}%`,
+      item.hasAnnotations ? "已标注" : "未标注", item.maybeTruncated && "可能不完整", tagLine].filter(Boolean).join("，");
+    const grow = row.querySelector(".grow");
+    grow.title = label;
+    grow.setAttribute("aria-label", label);
+    if (listEl.dataset.view === "cover") grow.querySelector(".name").title = label;
   }
 
   /* ── 书架管理:批量移出 ── */
@@ -910,11 +939,17 @@ export function createShelf({
   function toggleShelfPick(id) {
     if (shelfRemoving) return;
     shelfActivitySeq++;
-    if (shelfPicked.has(id)) shelfPicked.delete(id); else shelfPicked.add(id);
-    const row = [...$("script-list").children].find((li) => li.dataset.id === String(id));
-    row?.classList.toggle("picked", shelfPicked.has(id));
-    row?.querySelector(".grow")?.setAttribute("aria-checked", String(shelfPicked.has(id)));
-    renderShelfManage(libraryMatches());
+    setPicked(id, !shelfPicked.has(id));
+    renderShelfManage(listedItems);
+  }
+
+  function setPicked(id, picked) {
+    if (shelfPicked.has(id) === picked) return;
+    if (picked) shelfPicked.add(id);
+    else shelfPicked.delete(id);
+    const row = renderedRows.get(id);
+    row?.classList.toggle("picked", picked);
+    row?.querySelector(".grow")?.setAttribute("aria-checked", String(picked));
   }
 
   /** 管理条:已选几本、全选当前列出的、选已读完的、移出 */
@@ -926,7 +961,7 @@ export function createShelf({
     if (!shelfManaging) return;
     // 别处刷新书架后,已经不在架上的不再算选中
     const onShelf = new Set((libraryItems ?? []).map((item) => item.id));
-    for (const id of [...shelfPicked]) if (!onShelf.has(id)) shelfPicked.delete(id);
+    for (const id of Array.from(shelfPicked)) if (!onShelf.has(id)) shelfPicked.delete(id);
     const n = shelfPicked.size;
     const listedIds = new Set(listed.map((item) => item.id));
     const hiddenPicked = [...shelfPicked].filter((id) => !listedIds.has(id)).length;
@@ -948,6 +983,7 @@ export function createShelf({
     remove.textContent = shelfRemoving ? "移出中…" : n ? `移出 ${n} 本` : "移出书架";
   }
 
+  /** @param {string | null} singleTitle */
   async function restoreRemovedSnapshots(snapshots, singleTitle = null) {
     const restoredIds = [];
     try {
@@ -983,22 +1019,41 @@ export function createShelf({
     const ids = items.map((item) => item.id);
     const remove = $("btn-shelf-remove");
     shelfRemoving = true;
-    renderShelfManage(libraryMatches());
+    renderShelfManage(listedItems);
     const removedIds = [];
+    const attempted = new Set();
+    const session = getToken();
     let removeErr = null;
     try {
       for (let i = 0; i < ids.length; i += 500) {
         const chunk = ids.slice(i, i + 500);
-        await api.removeScripts(chunk);
-        removedIds.push(...chunk);
+        for (const id of chunk) attempted.add(id);
+        const result = await api.removeScripts(chunk);
+        if (Array.isArray(result?.removed)) removedIds.push(...result.removed);
+        else if (result?.ok !== false) removedIds.push(...chunk);
+        if (result?.ok === false || result?.failed?.length || (result?.removed && result.removed.length !== chunk.length)) removeErr = new Error("请稍后重试");
       }
     } catch (err) {
       removeErr = err;
-    } finally {
-      shelfRemoving = false;
     }
+    if (!appState.readerUnlocked || session !== getToken()) return;
+    if (removeErr) {
+      // 响应丢失时服务器可能已经写入部分条目，只为已尝试且确认不在架上的本生成撤销。
+      invalidateShelfEtag({ immediate: true });
+      const fresh = await refreshList(null, { quiet: true });
+      if (!appState.readerUnlocked || session !== getToken()) return;
+      if (fresh) {
+        const remaining = new Set(fresh.map(item => item.id));
+        removedIds.length = 0;
+        for (const id of attempted) if (!remaining.has(id)) removedIds.push(id);
+        if (removedIds.length === ids.length) removeErr = null;
+      } else {
+        removeErr = new Error("未能核对全部结果，请刷新书架确认");
+      }
+    }
+    shelfRemoving = false;
     if (!removedIds.length) {
-      renderShelfManage(libraryMatches());
+      renderShelfManage(listedItems);
       if (removeErr && !isAbortError(removeErr)) showStatus(`移出书架失败:${removeErr.message}`, true);
       return;
     }
@@ -1016,32 +1071,22 @@ export function createShelf({
     if (hadRemoveFocus) {
       ($("script-list").querySelector(".grow") ?? $("btn-shelf-done") ?? $("script-url"))?.focus({ preventScroll: true });
     }
-    if (removeErr) {
-      if (!isAbortError(removeErr)) {
-        const singleTitle = removedItems.length === 1 ? removedItems[0].title : null;
-        showStatus(`已移出 ${removedIds.length} 本，其余 ${ids.length - removedIds.length} 本移出失败:${removeErr.message}`, {
-          sticky: true,
-          action: {
-            label: "撤销已移出",
-            run: () => restoreRemovedSnapshots(removedSnapshots, singleTitle),
-          },
-        });
-      }
-      void refreshList();
-      return;
-    }
-    const label = removedItems.length === 1 ? `《${removedItems[0].title}》` : ` ${removedItems.length} 本剧本`;
     const singleTitle = removedItems.length === 1 ? removedItems[0].title : null;
-    showStatus(`已移出${label}`, {
+    const message = removeErr
+      ? `已移出 ${removedIds.length} 本，其余 ${ids.length - removedIds.length} 本未完成：${removeErr.message}`
+      : singleTitle ? `已移出《${singleTitle}》` : `已移出 ${removedItems.length} 本剧本`;
+    showStatus(message, {
+      layer: "undo",
       action: {
-        label: "撤销",
+        label: removeErr ? "撤销已移出" : "撤销",
         run: () => restoreRemovedSnapshots(removedSnapshots, singleTitle),
       },
     });
-    void refreshList();
+    if (!removeErr) void refreshList();
   }
 
   let listAbort = null;
+  /** @param {Promise<unknown> | null} prefetched */
   async function refreshList(prefetched = null, { quiet = false, manual = false } = {}) {
     if (!appState.readerUnlocked) return;
     if (manual) {
@@ -1057,6 +1102,8 @@ export function createShelf({
     const ctrl = new AbortController();
     listAbort = ctrl;
     const requestSeq = ++listRequestSeq;
+    const recentProgress = new Map();
+    progressDuringListRequest = recentProgress;
     const recentCovers = new Map();
     coversDuringListRequest = recentCovers;
     const isCurrentRequest = () => appState.readerUnlocked && requestSeq === listRequestSeq;
@@ -1082,16 +1129,17 @@ export function createShelf({
           renderLibrary();
           if (!quiet) showStatus("书架已是最新");
         } else {
-          syncCovers(libraryItems, listEl);
+          syncCovers(listedItems, listEl);
         }
-        return;
+        return libraryItems;
       }
       const list = Array.isArray(res) ? res : res?.items;
       const nextEtag = typeof res?.etag === "string" ? res.etag : "";
       lastListSyncAt = Date.now();
       libraryStatus = "ready";
       libraryError = "";
-      const next = Array.isArray(list) ? list : [];
+      if (!Array.isArray(list)) throw new Error("书架数据不完整");
+      const next = list;
       let locallyPatched = false;
       // 列表请求可能比刚完成的补写更早读取服务器；保留本页已经确认的封面。
       for (const item of next) {
@@ -1111,14 +1159,15 @@ export function createShelf({
           renderLibrary();
           if (!quiet) showStatus("书架已是最新");
         } else {
-          syncCovers(libraryItems, listEl);
+          syncCovers(listedItems, listEl);
         }
-        return;
+        return libraryItems;
       }
       libraryItems = next;
       renderLibrary();
       // 先完成首屏绘制,再异步写入本地快照,避免在首绘前执行同步大对象序列化
       scheduleShelfCacheSave(next, persistEtag, 0);
+      return next;
     } catch (err) {
       if (!isCurrentRequest()) return;
       if (!libraryItems) {
@@ -1128,13 +1177,14 @@ export function createShelf({
       }
       if (!quiet) showStatus(`加载书架失败:${err.message}`);
     } finally {
+      if (progressDuringListRequest === recentProgress) progressDuringListRequest = null;
       if (coversDuringListRequest === recentCovers) coversDuringListRequest = null;
     }
   }
 
   /** 移出书架不再弹确认框:立刻生效,提示里给「撤销」(保留移出前的阅读进度与排序) */
   async function removeFromShelf(item) {
-    const snapshot = snapshotOf(item);
+    const snapshot = snapshotOf(libraryItems?.find(entry => entry.id === item.id) ?? item);
     try {
       await api.deleteScript(item.id);
     } catch (err) {
@@ -1153,6 +1203,7 @@ export function createShelf({
     }
     renderLibrary();
     showStatus(`已移出《${item.title}》`, {
+      layer: "undo",
       action: {
         label: "撤销",
         run: () => restoreRemovedSnapshots([snapshot], item.title),
@@ -1161,6 +1212,7 @@ export function createShelf({
     void refreshList();
   }
 
+  /** @param {Promise<unknown> | null} prefetched */
   async function loadTagVocabulary(prefetched = null) {
     const prevVocab = shelfFilter.vocabulary();
     if (prevVocab && !prefetched) return prevVocab;
@@ -1181,8 +1233,13 @@ export function createShelf({
     if (!appState.readerUnlocked || !libraryItems) return shelfFilter.vocabulary();
     // 封面视图无筛选且无搜索词时只刷新筛选控件,避免词表晚到把已渲染好的封面卡片整棵推倒重画
     if (listEl.dataset.view === "cover" && !hadFilter && !shelfFilter.filterActive() && !hasQuery) {
-      renderShelfFilter();
-      syncOmni();
+      for (const item of listedItems) {
+        const row = renderedRows.get(item.id);
+        if (row) updateLibraryRowLabel(row, item);
+      }
+      const listing = computeListing();
+      renderShelfFilter(listing);
+      syncOmni(listing);
     } else {
       renderLibrary();
     }
@@ -1196,7 +1253,9 @@ export function createShelf({
     coverSyncPromise = null;
     coverSync?.stop();
     listRequestSeq++;
-    libraryItems = null;
+    libraryItems = sortedSource = sortedItems = null;
+    listedItems = [];
+    renderedRows.clear();
     libraryStatus = "loading";
     libraryError = "";
     shelfRemoving = false;
@@ -1249,7 +1308,6 @@ export function createShelf({
       shelfActivitySeq++;
       $("script-url").value = "";
       renderLibrary();
-      syncOmni();
     };
     on("script-url", "onkeydown", (e) => {
       if (e.isComposing || e.keyCode === 229) return;
@@ -1268,10 +1326,8 @@ export function createShelf({
       shelfActivitySeq++;
       if ((libraryItems?.length ?? 0) <= 80) {
         renderLibrary();
-        syncOmni();
         return;
       }
-      syncOmni();
       if (omniInputFrame) return;
       omniInputFrame = requestAnimationFrame(() => {
         omniInputFrame = 0;
@@ -1304,16 +1360,16 @@ export function createShelf({
     on("btn-shelf-pick-all", "onclick", () => {
       if (shelfRemoving) return;
       shelfActivitySeq++;
-      const listed = libraryMatches();
+      const listed = listedItems;
       const allPicked = listed.every((item) => shelfPicked.has(item.id));
-      for (const item of listed) if (allPicked) shelfPicked.delete(item.id); else shelfPicked.add(item.id);
-      renderLibrary();
+      for (const item of listed) setPicked(item.id, !allPicked);
+      renderShelfManage(listed);
     });
     on("btn-shelf-pick-read", "onclick", () => {
       if (shelfRemoving) return;
       shelfActivitySeq++;
-      for (const item of libraryMatches()) if (isFinished(item)) shelfPicked.add(item.id);
-      renderLibrary();
+      for (const item of listedItems) if (isFinished(item)) setPicked(item.id, true);
+      renderShelfManage(listedItems);
     });
     on("btn-shelf-remove", "onclick", () => void removePickedFromShelf());
     const panel = $("shelf-filter");
@@ -1331,10 +1387,19 @@ export function createShelf({
       if (open) $("shelf-filter").querySelector(".facet-chip")?.focus();
     });
     window.addEventListener("online", retryPendingProgress);
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) coverSync?.pause();
+      else if (currentView() === "library") syncCovers(listedItems);
+    });
   }
 
   return {
+    leaveLibrary() {
+      cancelPendingRender();
+      coverSync?.pause();
+    },
     bindControls, clearSession, hydrateCache, renderLibrary, refreshList, libraryMatches, syncOmni,
+    hasLocalProgress: id => pendingProgress.has(String(id)) || unsyncedProgress.has(String(id)),
     readPosOf, saveCloudProgress, hasUnsyncedProgress, hasUnconfirmedProgress, applyReadingToLibraryItem, removeFromShelf, loadTagVocabulary,
     readFilterFromUrl: shelfFilter.readFilterFromUrl,
     cachedEtag: () => cachedListEtag,

@@ -1,5 +1,5 @@
-import { getToken } from "./settings.js?v=9";
-import { HttpError } from "./http.js?v=1";
+import { getToken } from "./settings.js?v=10";
+import { HttpError } from "./http.js?v=2";
 export { HttpError };
 
 /** 会话失效时由 main/admin 注入:清 token + 弹登录门 */
@@ -107,8 +107,8 @@ export const api = {
   listScripts: (opts = {}) => req("/api/scripts", opts),
   listScriptsConditional,
   tagVocabulary: (opts = {}) => req("/api/tags/vocabulary", opts),
-  suggestTags: (id, body) => req(`/api/scripts/${encodeURIComponent(id)}/tag-suggestions`, { method: "POST", body }),
-  setScriptTags: (id, body) => req(`/api/admin/scripts/${encodeURIComponent(id)}/tags`, { method: "PUT", body }),
+  suggestTags: (id, body, { signal } = {}) => req(`/api/scripts/${encodeURIComponent(id)}/tag-suggestions`, { method: "POST", body, signal }),
+  setScriptTags: (id, body, { signal } = {}) => req(`/api/admin/scripts/${encodeURIComponent(id)}/tags`, { method: "PUT", body, signal }),
   addScript: (url, opts = {}) => req("/api/scripts", { method: "POST", body: { url, ...opts } }),
   // 服务器没有这个本时(addScript 回 code fetch_in_browser):把浏览器取到的详情交给服务器入库
   addScriptFromBrowser: (url, detail) => req("/api/scripts/from-browser", { method: "POST", body: { url, detail } }),
@@ -131,34 +131,38 @@ export const api = {
   removeScripts: (ids) => req("/api/scripts/remove", { method: "POST", body: { ids } }),
   restoreScripts: (ids, entries) =>
     req("/api/scripts/restore", { method: "POST", body: entries?.length ? { ids, entries } : { ids } }),
-  getAnnotations: (id, opts = {}) => req(`/api/annotations/${encodeURIComponent(id)}`, { cache: "no-store", ...opts }),
+  getAnnotations(id, opts = {}) {
+    const timeout = AbortSignal.timeout(20_000);
+    const signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
+    return req(`/api/annotations/${encodeURIComponent(id)}`, { cache: "no-store", ...opts, signal });
+  },
   // 暂停后台标注任务(只有发起人/管理员可以);结果通过标注流里的 cancelled 事件送达
-  cancelAnnotation: (id) => req(`/api/annotations/${encodeURIComponent(id)}/cancel`, { method: "POST" }),
+  cancelAnnotation: (id, jobId) => req(`/api/annotations/${encodeURIComponent(id)}/cancel`, {
+    method: "POST", body: jobId ? { jobId } : undefined, signal: AbortSignal.timeout(20_000),
+  }),
   // 剧本分析:一次生成简介、人物小传、演绎建议。
   getAnalysis: (id, opts = {}) => req(`/api/analysis/${encodeURIComponent(id)}`, opts),
   async generateAnalysis(id, force = false, { signal, onPreview } = {}) {
     const path = `/api/analysis/${encodeURIComponent(id)}`;
-    if (!onPreview) return req(path, { method: "POST", body: { force }, signal });
-    const headers = { "content-type": "application/json", accept: "text/event-stream" };
-    const token = getToken();
-    if (token) headers.authorization = `Bearer ${token}`;
-    const res = await fetch(path, { method: "POST", headers, body: JSON.stringify({ force }), signal });
-    if (res.ok && res.headers.get("content-type")?.includes("application/json")) {
-      const cached = await res.json();
-      checkSession(token);
-      return cached;
+    if (!onPreview) {
+      const timeout = AbortSignal.timeout(45_000);
+      return req(path, { method: "POST", body: { force }, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
     }
+    const headers = { "content-type": "application/json", accept: "text/event-stream" };
     let result;
-    await pumpSSE(res, (event, data) => {
-      checkSession(token);
-      if (event === "preview") {
-        if (!Array.isArray(data?.parts)) throw new Error("分析连接返回了不完整的数据，请重试");
-        onPreview(data);
-      } else if (event === "error") {
-        throw new HttpError(data?.status || 502, data?.error || "分析生成失败，请重试");
-      } else if (event === "done") result = data;
-    }, path, token, { signal });
-    checkSession(token);
+    await openSSE(path, { method: "POST", headers, body: JSON.stringify({ force }) }, {
+      signal,
+      idleMs: 45_000,
+      onJson: data => { result = data; },
+      onEvent(event, data) {
+        if (event === "preview") {
+          if (!Array.isArray(data?.parts)) throw new Error("分析连接返回了不完整的数据，请重试");
+          onPreview(data);
+        } else if (event === "error") {
+          throw new HttpError(data?.status || 502, data?.error || "分析生成失败，请重试");
+        } else if (event === "done") result = data;
+      },
+    });
     if (!result) throw new Error("分析连接中断，请重试");
     return result;
   },
@@ -192,7 +196,7 @@ function parseSseFrame(frame) {
 
 async function emitSseFrame(frame, onEvent) {
   const { event, data, hasData } = parseSseFrame(frame);
-  if (event === "ping" || !frame.trim() || !hasData) return;
+  if (!frame.trim() || !hasData) return;
   let parsed = null;
   if (data) {
     try {
@@ -202,7 +206,7 @@ async function emitSseFrame(frame, onEvent) {
       return;
     }
   }
-  await onEvent(event, parsed);
+  return onEvent(event, parsed);
 }
 
 const SSE_IDLE_TIMEOUT_MS = 45_000;
@@ -256,7 +260,10 @@ async function pumpSSE(res, onEvent, path, token, { signal, idleMs = SSE_IDLE_TI
       while ((match = /\r?\n\r?\n/.exec(buf))) {
         const frame = buf.slice(0, match.index);
         buf = buf.slice(match.index + match[0].length);
-        await emitSseFrame(frame, onEvent);
+        if (await emitSseFrame(frame, onEvent) === true) {
+          void reader.cancel().catch(() => {});
+          return;
+        }
       }
     }
     // 流结束时 flush 尾部(部分代理会吞掉最后的空行)
@@ -271,7 +278,7 @@ async function pumpSSE(res, onEvent, path, token, { signal, idleMs = SSE_IDLE_TI
   }
 }
 
-async function openSSE(path, init, { onEvent, signal, idleMs = SSE_IDLE_TIMEOUT_MS, onActivity } = {}) {
+async function openSSE(path, init, { onEvent, onJson, signal, idleMs = SSE_IDLE_TIMEOUT_MS, onActivity } = {}) {
   const token = getToken();
   const headers = { ...init.headers };
   if (token) headers["authorization"] = `Bearer ${token}`;
@@ -288,9 +295,18 @@ async function openSSE(path, init, { onEvent, signal, idleMs = SSE_IDLE_TIMEOUT_
     : null;
   try {
     const res = await fetch(path, { ...init, headers, cache: "no-store", signal: controller.signal });
-    clearTimeout(headerTimer);
     onActivity?.();
-    await pumpSSE(res, onEvent, path, token, { signal: controller.signal, idleMs, onActivity });
+    if (res.ok && onJson && res.headers.get("content-type")?.includes("application/json")) {
+      const data = await res.json();
+      checkSession(token);
+      onJson(data);
+      return;
+    }
+    if (res.ok) clearTimeout(headerTimer);
+    await pumpSSE(res, (event, data) => {
+      checkSession(token);
+      return onEvent(event, data);
+    }, path, token, { signal: controller.signal, idleMs, onActivity });
   } catch (error) {
     clearTimeout(headerTimer);
     if (!controller.signal.aborted) controller.abort();

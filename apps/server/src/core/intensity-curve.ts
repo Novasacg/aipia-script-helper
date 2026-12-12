@@ -1,3 +1,4 @@
+import { addUsage } from "./llm-usage.ts";
 import type { OpenAIReasoningEffort } from "../config.ts";
 import type { ScriptDoc, StoredIntensityCurve } from "../types.ts";
 import { promptCacheKey, reasoningOutputBudget } from "./llm-compat.ts";
@@ -94,6 +95,7 @@ function rawCurveFromText(text: string | null): Map<number, { intensity: number;
   for (const entry of list) {
     if (!entry || typeof entry !== "object") continue;
     const { index, intensity, turn } = entry as Record<string, unknown>;
+    if (typeof index !== "number" && !(typeof index === "string" && /^\d+$/.test(index.trim()))) continue;
     const i = Number(index);
     const v = Math.round(Number(intensity));
     if (!Number.isInteger(i) || !(v >= 1 && v <= 5) || out.has(i)) continue;
@@ -128,7 +130,7 @@ export function capPeaks(
 
 /**
  * 同一角色相邻两句没标突转的,往上至多升一档、往下至多落两档(被压下去落得快,冲上去要一步步来);
- * 漏排的句子沿用本角色上一句(没有就当 2)。换场后每个角色重新起。
+ * 漏排时高档自然回落，低档沿用上一句(没有就当 2)。换场后每个角色重新起。
  */
 export function smoothIntensityCurve(
   doc: ScriptDoc,
@@ -146,12 +148,21 @@ export function smoothIntensityCurve(
     const role = p.role ?? "?";
     const prev = last.get(role);
     const entry = raw.get(p.index);
-    const planned = entry?.intensity ?? prev?.intensity ?? 2;
+    const planned = entry?.intensity ?? (prev && prev.intensity >= 4 ? prev.intensity - 1 : prev?.intensity ?? 2);
     const turn = entry?.turn ?? "";
     let intensity = planned;
     if (prev && !turn) intensity = Math.min(prev.intensity + 1, Math.max(prev.intensity - 2, intensity));
     curve.set(p.index, { intensity, planned, turn, ...(prev ? { prev } : {}) });
     last.set(role, { index: p.index, intensity });
+  }
+  // 先补齐再限峰，最后按同一角色的最终强度重建 prev，避免前后分组读到旧值。
+  const capped = capPeaks(curve, wanted.size);
+  for (const [index, point] of curve) {
+    point.intensity = capped.get(index)!.intensity;
+    if (point.prev) {
+      point.prev.intensity = curve.get(point.prev.index)!.intensity;
+      if (!point.turn) point.intensity = Math.min(point.intensity, point.prev.intensity + 1);
+    }
   }
   return curve;
 }
@@ -166,7 +177,7 @@ export function restoreCurve(stored: StoredIntensityCurve | undefined): Intensit
   const curve: IntensityCurve = new Map();
   for (const [key, point] of Object.entries(stored.points)) {
     const index = Number(key);
-    if (Number.isInteger(index) && point && typeof point.intensity === "number") curve.set(index, point);
+    if (Number.isInteger(index) && point && Number.isInteger(point.intensity) && point.intensity >= 1 && point.intensity <= 5) curve.set(index, point);
   }
   return curve.size ? curve : undefined;
 }
@@ -179,7 +190,8 @@ export async function planIntensityCurve(
   effort: OpenAIReasoningEffort = "high",
   signal?: AbortSignal,
 ): Promise<{ curve: IntensityCurve; planned: number }> {
-  const count = curveLines(doc).length;
+  const wanted = new Set(curveLines(doc).map(p => p.index));
+  const count = wanted.size;
   const result = await client.complete({
     system: INTENSITY_PLAN_SYSTEM,
     jsonNote: INTENSITY_PLAN_JSON_NOTE,
@@ -190,12 +202,10 @@ export async function planIntensityCurve(
     maxOutputTokens: reasoningOutputBudget(Math.min(12_000, Math.max(1_600, count * 30)), effort),
     signal,
   });
-  usage.inputTokens += result.usage.inputTokens;
-  usage.outputTokens += result.usage.outputTokens;
-  usage.cacheReadTokens += result.usage.cacheReadTokens;
-  usage.cacheWriteTokens += result.usage.cacheWriteTokens;
+  addUsage(usage, result.usage);
   const raw = rawCurveFromText(result.text);
-  return { curve: smoothIntensityCurve(doc, capPeaks(raw, count)), planned: raw.size };
+  for (const index of raw.keys()) if (!wanted.has(index)) raw.delete(index);
+  return { curve: smoothIntensityCurve(doc, raw), planned: raw.size };
 }
 
 const STEP_WORDS = ["持平", "高一档", "高两档", "高三档", "高四档"];

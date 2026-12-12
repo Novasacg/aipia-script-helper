@@ -11,45 +11,80 @@ export function isRetryableLlmReadError(error: unknown): boolean {
     (error instanceof Error && error.name === "TimeoutError");
 }
 
+export const LLM_RESPONSE_LIMIT = 16 * 1024 * 1024;
+export const SSE_EVENT_LIMIT = 8 * 1024 * 1024;
+export class LlmResponseLimitError extends Error {
+  constructor(part = "响应正文") {
+    super("LLM " + part + "过大");
+    this.name = "LlmResponseLimitError";
+  }
+}
+
 export type SseEvent = { event: string; data: string };
-export function createSseParser(onEvent: (event: SseEvent) => void): {
-  push(chunk: string): void;
+export function createSseParser(onEvent: (event: SseEvent) => void, limit = SSE_EVENT_LIMIT): {
+  push: (chunk: string) => void;
   finish(): void;
 } {
-  let buf = "";
+  let line = "";
+  let lineBytes = 0;
+  let eventBytes = 0;
+  let afterCR = false;
   let eventName = "";
-  let dataLines: string[] = [];
+  let data = "";
+  let hasData = false;
+  const encoder = new TextEncoder();
 
   const flush = () => {
-    if (!eventName && dataLines.length === 0) return;
-    onEvent({ event: eventName, data: dataLines.join("\n") });
-    eventName = "";
-    dataLines = [];
+    if (hasData) onEvent({ event: eventName, data });
+    eventName = data = "";
+    hasData = false;
+    eventBytes = 0;
   };
-
-  const pushLine = (rawLine: string) => {
-    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-    if (!line) {
-      flush();
-      return;
+  const append = (part: string) => {
+    if (!part) return;
+    const bytes = encoder.encode(part).byteLength;
+    lineBytes += bytes;
+    eventBytes += bytes;
+    if (lineBytes > limit) throw new LlmResponseLimitError("SSE 单行");
+    if (eventBytes > limit) throw new LlmResponseLimitError("SSE 事件");
+    line += part;
+  };
+  const finishLine = () => {
+    const raw = line;
+    line = "";
+    lineBytes = 0;
+    if (!raw) return flush();
+    const colon = raw.indexOf(":");
+    const field = colon < 0 ? raw : raw.slice(0, colon);
+    const value = colon < 0 ? "" : raw.slice(colon + (raw[colon + 1] === " " ? 2 : 1));
+    if (field === "event") eventName = value;
+    if (field === "data") {
+      data += (hasData ? "\n" : "") + value;
+      hasData = true;
     }
-    if (line.startsWith(":")) return;
-    if (line.startsWith("event:")) eventName = line.slice(6).trim();
-    if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
   };
-
   return {
-    push(chunk: string) {
-      buf += chunk;
-      let idx;
-      while ((idx = buf.indexOf("\n")) >= 0) {
-        pushLine(buf.slice(0, idx));
-        buf = buf.slice(idx + 1);
+    push(chunk) {
+      let start = 0;
+      for (let i = 0; i < chunk.length; i++) {
+        const ch = chunk[i];
+        if (afterCR) {
+          afterCR = false;
+          if (ch === "\n") {
+            start = i + 1;
+            continue;
+          }
+        }
+        if (ch !== "\r" && ch !== "\n") continue;
+        append(chunk.slice(start, i));
+        finishLine();
+        afterCR = ch === "\r";
+        start = i + 1;
       }
+      append(chunk.slice(start));
     },
     finish() {
-      if (buf) pushLine(buf);
-      buf = "";
+      if (line) finishLine();
       flush();
     },
   };
@@ -61,7 +96,9 @@ export async function readUtf8Stream(
   body: ReadableStream<Uint8Array>,
   onText: (text: string) => void,
   signal?: AbortSignal,
+  limit = LLM_RESPONSE_LIMIT,
 ): Promise<void> {
+  let bytes = 0;
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let naturalEof = false;
@@ -72,6 +109,7 @@ export async function readUtf8Stream(
       const { done, value } = await waitForRead(pending, signal).catch((error: unknown) => {
         // 显式取消与请求 deadline 必须保留原始原因；仅包装上游读取失败。
         throwIfAborted(signal);
+        if (error instanceof LlmResponseLimitError) throw error;
         throw new LlmStreamInterruptedError("大模型流读取中断", { cause: error });
       });
       // read 与 abort 同时完成时以取消为准，不得误判为自然 EOF。
@@ -80,6 +118,8 @@ export async function readUtf8Stream(
         naturalEof = true;
         break;
       }
+      bytes += value.byteLength;
+      if (bytes > limit) throw new LlmResponseLimitError();
       onText(decoder.decode(value, { stream: true }));
     }
   } finally {

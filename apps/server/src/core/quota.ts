@@ -1,10 +1,28 @@
 import type { KVStore } from "../storage/types.ts";
-import { getJson, putJson } from "../storage/types.ts";
+import type { Identity } from "./users.ts";
+import { readJsonRecord, putJson } from "../storage/types.ts";
 import { ScopedSerialLock } from "./serial-lock.ts";
 import { AccountUnavailableError, withAccountWrite } from "./account-lifecycle.ts";
 
 interface QuotaRecord {
   used: number;
+}
+
+function readQuota(store: KVStore, key: string) {
+  return readJsonRecord<QuotaRecord>(store, key, (r) => Number.isSafeInteger(r.used) && r.used >= 0);
+}
+
+export function resolveEffectiveQuota(
+  user: Pick<Identity, "isAdmin"> & Partial<Pick<Identity, "dailyLimit" | "analysisLimit" | "uploadLimit">>,
+  global: { annotate: number; analyze: number; upload: number; tts: number },
+) {
+  if (user.isAdmin) return { annotate: 0, analyze: 0, upload: 0, tts: 0 };
+  return {
+    annotate: user.dailyLimit ?? global.annotate,
+    analyze: user.analysisLimit ?? global.analyze,
+    upload: user.uploadLimit ?? global.upload,
+    tts: global.tts,
+  };
 }
 
 /** 配额种类:标注 / 分析 / 文件导入 / 标签建议 / 示范朗读 各自独立计数 */
@@ -39,7 +57,7 @@ export async function getUsedToday(
   kind: QuotaKind,
   day: string = todayStr(),
 ): Promise<number> {
-  const record = await getJson<QuotaRecord>(store, quotaKey(userSlug, kind, day));
+  const record = await readQuota(store, quotaKey(userSlug, kind, day));
   return record?.used ?? 0;
 }
 
@@ -55,7 +73,7 @@ export async function consumeQuota(
   const key = quotaKey(userSlug, kind, day);
   return withAccountWrite(store, userSlug, () =>
     quotaLocks.run(store, key, async () => {
-      const record = (await getJson<QuotaRecord>(store, key)) ?? { used: 0 };
+      const record = (await readQuota(store, key)) ?? { used: 0 };
       if (record.used >= limit) return { ok: false, charged: false, used: record.used, limit, day };
       record.used += 1;
       await putJson(store, key, record);
@@ -73,18 +91,20 @@ export async function refundQuota(
   userSlug: string,
   kind: QuotaKind,
   day: string = todayStr(),
-): Promise<void> {
+): Promise<boolean> {
   const key = quotaKey(userSlug, kind, day);
   try {
-    await withAccountWrite(store, userSlug, () =>
+    return await withAccountWrite(store, userSlug, () =>
       quotaLocks.run(store, key, async () => {
-        const record = await getJson<QuotaRecord>(store, key);
-        if (!record) return;
-        record.used = Math.max(0, record.used - 1);
+        const record = await readQuota(store, key);
+        if (!record?.used) return false;
+        record.used--;
         await putJson(store, key, record);
-      })
+        return true;
+      }), { allowDisabled: true }
     );
   } catch (error) {
     if (!(error instanceof AccountUnavailableError)) throw error;
+    return false;
   }
 }

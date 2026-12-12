@@ -84,7 +84,7 @@ export async function loadOnboardingDemo(store: KVStore, preferredId = "226466")
     if (script?.roles.some(role => !role.voiceEffect)) {
       const [ann, analysis, review] = await Promise.all([
         cachedAnnotations(store, script), cachedAnalysis(store, script),
-        loadReviewCacheState(store, await reviewCacheIdentity(script), { migrate: false }),
+        reviewCacheIdentity(script).then((identity) => loadReviewCacheState(store, identity, { migrate: false })),
       ]);
       if (ann && analysis && await isCurrentScript(store, script.id, script.contentHash)) {
         return {

@@ -1,3 +1,4 @@
+import { TtsUpstreamError } from "./tts-error.ts";
 import { Mp3Encoder } from "@breezystack/lamejs";
 
 /**
@@ -57,7 +58,9 @@ export const DEFAULT_LEVEL: LevelOptions = { targetDb: -20, strength: 1, maxBoos
 
 export class SpeechLeveler {
   private readonly opts: LevelOptions;
-  private carry: number[] = []; // 不满一块的输入样本
+  private carry = new Float32Array(BLOCK);
+  private used = 0;
+  private samples = 0;
   private oddByte: number | null = null;
   /** 待输出的块(延迟线) */
   private queue: Float32Array[] = [];
@@ -80,24 +83,36 @@ export class SpeechLeveler {
   /** 喂入 s16le PCM 字节(任意切分),返回已处理好的样本(比输入晚约 LOOKAHEAD_MS) */
   push(bytes: Uint8Array): Int16Array {
     const out: Float32Array[] = [];
+    const append = (sample: number) => {
+      this.samples++;
+      this.carry[this.used++] = sample;
+      if (this.used === BLOCK) {
+        this.enqueue(this.carry, out);
+        this.carry = new Float32Array(BLOCK);
+        this.used = 0;
+      }
+    };
     let i = 0;
     if (this.oddByte !== null && bytes.length > 0) {
-      this.carry.push(toSample(this.oddByte, bytes[0]));
+      append(toSample(this.oddByte, bytes[0]));
       this.oddByte = null;
       i = 1;
     }
-    for (; i + 1 < bytes.length; i += 2) this.carry.push(toSample(bytes[i], bytes[i + 1]));
+    for (; i + 1 < bytes.length; i += 2) append(toSample(bytes[i], bytes[i + 1]));
     if (i < bytes.length) this.oddByte = bytes[i];
-    while (this.carry.length >= BLOCK) {
-      this.enqueue(Float32Array.from(this.carry.splice(0, BLOCK)), out);
-    }
     return toInt16(out);
+  }
+
+  assertComplete(): void {
+    if (this.oddByte !== null) throw new TtsUpstreamError(200, "PCM 末尾样本截断");
+    if (!this.samples) throw new TtsUpstreamError(200, "语音服务返回了空 PCM");
   }
 
   /** 输入结束:把延迟线里剩下的都吐出来 */
   flush(): Int16Array {
     const out: Float32Array[] = [];
-    if (this.carry.length) this.enqueue(Float32Array.from(this.carry.splice(0)), out);
+    if (this.used) this.enqueue(this.carry.slice(0, this.used), out);
+    this.used = 0;
     while (this.queue.length) this.release(this.queue.shift()!, out);
     if (this.pending) this.emit(this.pending, null, out);
     this.pending = null;
@@ -239,7 +254,8 @@ export class SilenceTrimmer {
   private readonly speechMs: number;
   private readonly voicedMinMs: number;
   private readonly trimTailBreath: boolean;
-  private carry: number[] = [];
+  private carry = new Int16Array(BLOCK);
+  private used = 0;
   /** 正在攒的一段静音(10ms 块) */
   private silent: Int16Array[] = [];
   /** 停顿之后、还没确认是说话的声音(连同其间的静音):说到句尾也没确认就整段剪掉 */
@@ -257,17 +273,27 @@ export class SilenceTrimmer {
 
   push(samples: Int16Array): Int16Array {
     const out: Int16Array[] = [];
-    for (const x of samples) this.carry.push(x);
-    while (this.carry.length >= BLOCK) this.take(Int16Array.from(this.carry.splice(0, BLOCK)), out);
+    for (let i = 0; i < samples.length;) {
+      const n = Math.min(BLOCK - this.used, samples.length - i);
+      this.carry.set(samples.subarray(i, i + n), this.used);
+      this.used += n;
+      i += n;
+      if (this.used === BLOCK) {
+        this.take(this.carry, out);
+        this.carry = new Int16Array(BLOCK);
+        this.used = 0;
+      }
+    }
     return concat(out);
   }
 
   flush(): Int16Array {
     const out: Int16Array[] = [];
-    if (this.carry.length) this.take(Int16Array.from(this.carry.splice(0)), out);
+    if (this.used) this.take(this.carry.slice(0, this.used), out);
+    this.used = 0;
     // 停顿后那段声音到句尾也没确认是说话:是句尾的气,连同它后面的静音一起剪掉,停顿按句尾空白留
     this.held = [];
-    // 整句都没出声:原样吐出,不凭空剪成空音频
+    // 整句都没出声:吐出保留的窗口,不凭空剪成空音频
     if (!this.started) out.push(...this.silent);
     else out.push(...fadeOut(this.silent.slice(0, Math.round(TAIL_KEEP_S * 100))));
     this.silent = [];
@@ -293,6 +319,10 @@ export class SilenceTrimmer {
       return;
     }
     if (entry.silent) {
+      // 只保留接缝两端和一块交叉淡化余量，句首只需最近的窗口。
+      const keep = Math.round((this.started ? PAUSE_MAX_S : LEAD_KEEP_S) * 100);
+      if (this.started && this.silent.length > keep) this.silent.splice(Math.ceil(keep / 2), 1);
+      if (!this.started && this.silent.length === keep) this.silent.shift();
       this.silent.push(entry.block);
       return;
     }
@@ -393,6 +423,7 @@ export function levelPcmToMp3(targetOffsetDb = 0, trim: TrimOptions = {}): Trans
       if (samples.length) send(encoder.encodeBuffer(samples), controller);
     },
     flush(controller) {
+      leveler.assertComplete();
       const samples = concat([trimmer.push(leveler.flush()), trimmer.flush()]);
       if (samples.length) send(encoder.encodeBuffer(samples), controller);
       send(encoder.flush(), controller);

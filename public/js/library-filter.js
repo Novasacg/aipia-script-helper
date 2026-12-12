@@ -16,10 +16,15 @@ const DIMS = [
 ];
 
 let vocab = null;
+const labelMap = entries => new Map((entries ?? []).map(({ key, label }) => [key, label]));
+const labels = { status: labelMap(STATUS_OPTIONS) };
 const selected = { era: new Set(), genre: new Set(), status: new Set() };
 
 export function setVocabulary(v, { pruneUrl = true } = {}) {
   vocab = v && Array.isArray(v.eras) && Array.isArray(v.genres) ? v : null;
+  labels.era = labelMap(vocab?.eras);
+  labels.genre = labelMap(vocab?.genres);
+  labels.sub = labelMap(vocab?.subEras);
   if (!vocab) return;
   // 词表到位后重新校验 URL 里的值;仅服务端新鲜词表才清理未知值,避免旧本地缓存删掉新分类链接
   const before = location.search;
@@ -38,7 +43,7 @@ function options(dim) {
 }
 function labelOf(dim, key) {
   if (key === NONE) return "未分类";
-  return options(dim).find((o) => o.key === key)?.label ?? key;
+  return labels[dim]?.get(key) ?? key;
 }
 
 /** 一本剧本在某维度上的值(数组);空数组 = 未分类 */
@@ -70,8 +75,8 @@ export function tagText(tags) {
   if (!tags || !vocab) return "";
   const parts = [];
   if (tags.era) {
-    const sub = tags.subEra === "fantasy-other" ? vocab.subEras?.find((s) => s.key === tags.subEra) : null;
-    parts.push(sub?.label ?? labelOf("era", tags.era));
+    const sub = tags.subEra === "fantasy-other" ? labels.sub.get(tags.subEra) : null;
+    parts.push(sub ?? labelOf("era", tags.era));
   }
   for (const g of tags.genres ?? []) parts.push(labelOf("genre", g));
   return parts.join(" · ");

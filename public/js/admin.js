@@ -1,11 +1,11 @@
-import { isSessionStorageKey, logoutAllSessions, getAdminToken, getStoredAdminSessionOnly, setAdminToken, setReaderToken } from "./session.js?v=3";
-import { HttpError } from "./http.js?v=1";
+import { isSessionStorageKey, logoutAllSessions, getAdminToken, getStoredAdminSessionOnly, setAdminToken, setReaderToken } from "./session.js?v=4";
+import { HttpError, readJsonResponse } from "./http.js?v=2";
 import { initThemeToggle } from "./theme.js?v=7";
-import { askConfirm, closeModal, trapFocus } from "./dialog.js?v=5";
-import { createAdminUi, escapeHtml, formatLimit, formatLimitValue, parseLimitText, validateLimitInput } from "./admin-ui.js?v=4";
-import { createAdminScripts } from "./admin-scripts.js?v=4";
-import { createAdminTts } from "./admin-tts.js?v=5";
-import { createAdminUsers } from "./admin-users.js?v=4";
+import { askConfirm, closeModal, trapFocus } from "./dialog.js?v=6";
+import { changedFields, createAdminUi, escapeHtml, formatLimit, formatLimitValue, parseLimitText, validateLimitInput } from "./admin-ui.js?v=6";
+import { createAdminScripts } from "./admin-scripts.js?v=7";
+import { createAdminTts } from "./admin-tts.js?v=7";
+import { createAdminUsers } from "./admin-users.js?v=6";
 
 const $ = (id) => document.getElementById(id);
 
@@ -58,7 +58,7 @@ async function request(path, opts = {}, signal = session.signal) {
   const res = await fetch(path, {
     method: opts.method ?? "GET", signal, headers, body: JSON.stringify(opts.body),
   });
-  const data = opts.audio && res.ok ? await res.blob() : await res.json().catch(() => ({}));
+  const data = opts.audio && res.ok ? await res.blob() : await readJsonResponse(res);
   signal.throwIfAborted();
   if (!res.ok) {
     const error = new HttpError(res.status, data.error || data.message || `HTTP ${res.status}`, data.code || "");
@@ -178,18 +178,19 @@ async function doLogin() {
 
 async function mountWorkbench(root, me, signal, warning) {
   const ui = createAdminUi(root, signal);
-  const { $, showStatus, openAdminDialog, closeAdminDialog, currentDialogSession, ownsDialog, setDialogBusy } = ui;
+  const { $, handle, showStatus, openAdminDialog, closeAdminDialog, currentDialogSession, ownsDialog, setDialogBusy } = ui;
   let settingsLoaded = false;
   let siteEffectiveLimits = null;
-  let currentDefaultPreset = "";
   let lastQuickfillName = "";
   /* 站点设置与标注参数是两份独立草稿:各自保存,互不覆盖;刷新数据时不冲掉未保存的修改 */
   const drafts = {
-    global: { form: "global-settings", state: "global-save-state", clean: "所有设置已保存", draft: 0, saved: 0 },
-    tuning: { form: "tuning-settings", state: "tuning-save-state", clean: "所有参数已保存", draft: 0, saved: 0 },
-    tts: { form: "tts-settings", state: "tts-save-state", clean: "示范朗读设置已保存", draft: 0, saved: 0 },
+    global: { form: "global-settings", state: "global-save-state", clean: "所有设置已保存" },
+    tuning: { form: "tuning-settings", state: "tuning-save-state", clean: "所有参数已保存" },
+    tts: { form: "tts-settings", state: "tts-save-state", clean: "示范朗读设置已保存" },
   };
-  const isDirty = (key) => drafts[key].draft !== drafts[key].saved;
+  drafts.global.read = globalFields;
+  drafts.tuning.read = tuningFields;
+  const isDirty = (key) => Object.keys(changedFields(drafts[key])).length > 0;
   function updateSaveState(key) {
     const { state, clean } = drafts[key];
     const dirty = isDirty(key);
@@ -212,7 +213,9 @@ async function mountWorkbench(root, me, signal, warning) {
   const req = (path, options) => request(path, options, signal);
   async function mutate(path, options, affected = []) {
     const result = await req(path, options);
-    for (const key of ["overview", "audit", ...affected]) refreshPanel(key);
+    for (const key of ["overview", "audit", ...affected]) {
+      refreshPanel(key)?.catch((error) => showStatus(`操作已完成，但面板刷新失败，${error.message}`, true));
+    }
     return result;
   }
 
@@ -222,7 +225,7 @@ async function mountWorkbench(root, me, signal, warning) {
   });
   const { loadScripts } = createAdminScripts({ ui, req, mutate, signal, isAdminAuthError });
   const { renderTts, stopVoiceAudio, ensureTtsVoices } = createAdminTts({
-    $, req, mutate, showStatus, drafts, updateSaveState, isDirty, signal, settingsReady: () => settingsLoaded,
+    $, req, mutate, handle, showStatus, drafts, updateSaveState, isDirty, signal, settingsReady: () => settingsLoaded,
     refreshSettings: () => refreshPanel("settings"),
   });
 
@@ -382,10 +385,13 @@ async function mountWorkbench(root, me, signal, warning) {
   ];
 
   async function loadSettings({ includeGlobal = true } = {}) {
+    const revision = assignmentSaveRevision;
     const s = await req("/api/admin/settings");
     renderProviderGroups(s);
-    renderDefaultPreset(s);
-    renderAssignments(s);
+    if (revision === assignmentSaveRevision && revision === assignmentWrittenRevision) {
+      renderDefaultPreset(s);
+      renderAssignments(s);
+    }
     $("provider-count").textContent = `${(s.providers ?? []).length} 个供应商 · ${s.presets.length} 个模型`;
     if (!includeGlobal && settingsLoaded) return;
     envDefaults = s.envDefaults;
@@ -406,6 +412,7 @@ async function mountWorkbench(root, me, signal, warning) {
       }
       $("s-moderate").checked = s.moderateUploads !== false;
       $("s-bookmarklet-import").checked = s.bookmarkletImportEnabled !== false;
+      drafts.global.baseline = drafts.global.read();
       updateSaveState("global");
     }
     if (!isDirty("tuning")) {
@@ -421,12 +428,13 @@ async function mountWorkbench(root, me, signal, warning) {
       $("s-reasoning").value = s.openaiReasoningEffort ?? "";
       $("s-reasoning").querySelector("option[value='']").textContent = `使用服务器默认(${s.envDefaults.openaiReasoningEffort})`;
       $("s-curve").checked = s.annotationCurve === true;
+      drafts.tuning.baseline = drafts.tuning.read();
       updateSaveState("tuning");
     }
     renderTuningEffective();
     if (s.tts) renderTts(s.tts);
+    if (!settingsLoaded) setDraftFormsReady(true);
     settingsLoaded = true;
-    setDraftFormsReady(true);
   }
   let envDefaults = null;
 
@@ -489,6 +497,7 @@ async function mountWorkbench(root, me, signal, warning) {
       lastQuickfillName = cp.name;
     }
     $("vendor-baseurl").value = cp.baseUrl;
+    syncProviderKey();
     updateBaseUrlPlaceholder();
     setProbeResult("");
     $("vendor-apikey").focus();
@@ -503,7 +512,39 @@ async function mountWorkbench(root, me, signal, warning) {
     el.className = "probe-result" + (ok === true ? " ok" : ok === false ? " err" : "");
   }
 
+  // 与服务端 normalizeProviderUrl 一致，默认端口、大小写、路径不改变来源。
+  function providerTarget({ provider, openaiFormat, baseUrl }) {
+    const fallback = provider === "anthropic" ? "https://api.anthropic.com" :
+      openaiFormat === "gemini" ? "https://generativelanguage.googleapis.com" : "";
+    const target = baseUrl.trim() || fallback;
+    try {
+      const url = new URL(target);
+      if (!/^https?:\/\//i.test(target) || url.username || url.password) return null;
+      return JSON.stringify([provider, openaiFormat, url.origin]);
+    } catch {
+      return null;
+    }
+  }
+
+  let keyTarget = null;
+  function syncProviderKey() {
+    const input = $("vendor-apikey");
+    const target = providerTarget({ ...parseProtocolValue($("vendor-provider").value), baseUrl: $("vendor-baseurl").value });
+    // 已经输入的明文同样不能跟随快捷模板发往别的来源。
+    if (keyTarget && keyTarget !== target) input.value = "";
+    keyTarget = target;
+    const reuse = editingProvider?.hasKey && target && target === editingProvider.originalTarget;
+    const note = reuse ? `留空 = 沿用原 Key(${editingProvider.apiKeyMasked})`
+      : editingProvider?.hasKey ? "协议、格式或地址来源已改变，请重新填写 API Key" : "请填写 API Key";
+    input.placeholder = note;
+    $("vendor-key-hint").textContent = note;
+    input.required = !reuse;
+    input.setCustomValidity(!reuse && !input.value.trim() ? note : "");
+    return input;
+  }
+
   async function testProviderForm() {
+    if (!syncProviderKey().reportValidity()) return;
     const session = currentDialogSession("provider-dialog");
     const signature = () => ["vendor-id", "vendor-provider", "vendor-baseurl", "vendor-apikey"].map((id) => $(id).value).join("\n");
     const tested = signature();
@@ -546,8 +587,7 @@ async function mountWorkbench(root, me, signal, warning) {
   const modelLabel = (p) => (p.model && p.model !== p.name ? `${p.name}(${p.model})` : p.name);
 
   function renderDefaultPreset(s) {
-    currentDefaultPreset = s.defaultPreset ?? "";
-    $("default-preset").innerHTML = presetOptions(s, currentDefaultPreset, "使用服务器默认模型");
+    $("default-preset").innerHTML = presetOptions(s, s.defaultPreset ?? "", "使用服务器默认模型");
   }
 
   function renderAssignments(s) {
@@ -566,7 +606,7 @@ async function mountWorkbench(root, me, signal, warning) {
       sel.setAttribute("aria-label", `${t.label}使用的模型`);
       const fallbackLabel = t.fallback ? `跟随${s.tasks.find((x) => x.key === t.fallback)?.label ?? "默认"}` : "跟随默认";
       sel.innerHTML = presetOptions(s, s.assignments?.[t.key] ?? "", fallbackLabel);
-      sel.onchange = () => saveAssignment(t.key, sel.value);
+      sel.onchange = handle(() => saveAssignment(t.key, sel.value));
       tdSel.append(sel);
       tr.append(tdName, tdSel);
       tb.append(tr);
@@ -597,26 +637,43 @@ async function mountWorkbench(root, me, signal, warning) {
   }
 
   /* 供应商分组:每个供应商一张卡,旗下模型嵌在卡内,卡内直接加/改模型 */
+  const providerCards = new Map();
   function renderProviderGroups(s) {
     const wrap = $("provider-groups");
-    wrap.textContent = "";
     const providers = s.providers ?? [];
+    const ids = new Set(providers.map((p) => p.id));
+    for (const [id, card] of providerCards) {
+      if (ids.has(id)) continue;
+      card.el.remove();
+      providerCards.delete(id);
+    }
     if (!providers.length) {
       wrap.innerHTML = '<div class="admin-empty"><strong>连接第一个 AI 供应商</strong><p>保存接口与密钥，添加可用模型，再回到「任务分配」选择它。</p><button class="ghost" data-new-provider>添加供应商</button></div>';
       return;
     }
-    for (const p of providers) wrap.append(buildProviderCard(s, p));
+    wrap.querySelector(".admin-empty")?.remove();
+    providers.forEach((p, index) => {
+      const models = s.presets.filter((m) => m.providerId === p.id);
+      const signature = JSON.stringify([p, models.map((m) => [m, m.id === s.defaultPreset, usedByLabels(s, m.id)])]);
+      let card = providerCards.get(p.id);
+      if (!card || card.signature !== signature) {
+        const next = buildProviderCard(s, p, models, card?.form);
+        card?.el.replaceWith(next.el);
+        card = { ...next, signature };
+        providerCards.set(p.id, card);
+      }
+      if (wrap.children[index] !== card.el) wrap.insertBefore(card.el, wrap.children[index] ?? null);
+    });
   }
 
-  function buildProviderCard(s, provider) {
-    const models = s.presets.filter((m) => m.providerId === provider.id);
+  function buildProviderCard(s, provider, models, previousForm) {
     const card = document.createElement("div");
     card.className = "vgroup";
 
     // 共享 datalist(拉取模型后填进去,本卡的「加模型」输入框可下拉选)
-    const dl = document.createElement("datalist");
+    const dl = previousForm?.dl ?? document.createElement("datalist");
     dl.id = `dl-${provider.id}`;
-    const form = buildModelForm(provider, dl);
+    const form = previousForm && !previousForm.el.hidden ? previousForm : buildModelForm(provider, dl);
 
     // 头部:名称 · 协议 · 地址 · 凭据 + 操作
     const head = document.createElement("div");
@@ -646,7 +703,7 @@ async function mountWorkbench(root, me, signal, warning) {
     probeLine.hidden = true;
     const btnTest = miniGhost("测试连接");
     btnTest.setAttribute("aria-label", `测试「${provider.name}」的连接`);
-    btnTest.onclick = async () => {
+    btnTest.onclick = handle(async () => {
       if (btnTest.disabled) return;
       btnTest.disabled = true;
       probeLine.hidden = false;
@@ -666,7 +723,7 @@ async function mountWorkbench(root, me, signal, warning) {
       } finally {
         btnTest.disabled = false;
       }
-    };
+    });
     const btnEdit = miniGhost("编辑");
     btnEdit.setAttribute("aria-label", `编辑供应商 ${provider.name}`);
     btnEdit.title = "修改名称、地址、密钥,或删除此供应商";
@@ -691,7 +748,7 @@ async function mountWorkbench(root, me, signal, warning) {
     }
 
     card.append(head, probeLine, list, dl, form.el);
-    return card;
+    return { el: card, form };
   }
 
   function buildModelRow(s, m, onEdit) {
@@ -728,7 +785,7 @@ async function mountWorkbench(root, me, signal, warning) {
       const setDef = miniGhost("设为默认");
       setDef.classList.add("set-default-btn");
       setDef.setAttribute("aria-label", `设为默认模型 ${m.name}`);
-      setDef.onclick = () => saveDefaultPreset(m.id);
+      setDef.onclick = handle(() => saveDefaultPreset(m.id));
       tags.append(setDef);
     }
     const used = usedByLabels(s, m.id);
@@ -749,7 +806,7 @@ async function mountWorkbench(root, me, signal, warning) {
     const btnTest = miniGhost("试调用");
     btnTest.setAttribute("aria-label", `试调用模型 ${m.name}`);
     btnTest.title = "向该模型发一次极小的请求,确认真的能用";
-    btnTest.onclick = async () => {
+    btnTest.onclick = handle(async () => {
       probeLine.hidden = false;
       probeLine.className = "vmodel-probe";
       probeLine.textContent = "测试中…(会向该模型发一次极小请求)";
@@ -764,7 +821,7 @@ async function mountWorkbench(root, me, signal, warning) {
       } finally {
         btnTest.disabled = false;
       }
-    };
+    });
     const btnEdit = miniGhost("编辑");
     btnEdit.title = "修改或删除此模型";
     btnEdit.setAttribute("aria-label", `编辑模型 ${m.name}`);
@@ -830,15 +887,18 @@ async function mountWorkbench(root, me, signal, warning) {
     let editingPreset = null;
     let savingModel = false;
     let openTrigger = null;
+    let baseline = "";
+    const snapshot = () => JSON.stringify([idInput.value, nameInput.value, ultrafast.checked]);
+    const dirty = () => !el.hidden && snapshot() !== baseline;
     const closeForm = ({ restoreFocus = false } = {}) => {
       el.hidden = true;
       if (restoreFocus && openTrigger?.isConnected) openTrigger.focus({ preventScroll: true });
     };
-    btnDelete.onclick = () => {
-      if (editingPreset) void removePreset(editingPreset);
-    };
+    btnDelete.onclick = handle(async () => {
+      if (editingPreset && await removePreset(editingPreset)) closeForm();
+    });
 
-    btnFetch.onclick = async () => {
+    btnFetch.onclick = handle(async () => {
       status.className = "probe-result";
       status.textContent = "拉取中…";
       btnFetch.disabled = true;
@@ -862,7 +922,7 @@ async function mountWorkbench(root, me, signal, warning) {
       } finally {
         btnFetch.disabled = false;
       }
-    };
+    });
 
     btnCancel.onclick = () => closeForm({ restoreFocus: true });
 
@@ -876,6 +936,7 @@ async function mountWorkbench(root, me, signal, warning) {
         idInput.focus();
         return;
       }
+      const submitted = snapshot();
       savingModel = true;
       btnSave.disabled = true;
       btnSave.textContent = "保存中…";
@@ -884,8 +945,8 @@ async function mountWorkbench(root, me, signal, warning) {
           method: "POST",
           body: { id: editingId || undefined, providerId: provider.id, model, name, codexUltrafast: !tierField.hidden && ultrafast.checked },
         });
-        showStatus("模型已保存");
-        refreshPanel("settings", { includeGlobal: false });
+        if (submitted === snapshot()) closeForm();
+        await refreshModels("模型已保存");
       } catch (err) {
         status.className = "probe-result err";
         status.textContent = err.message;
@@ -895,7 +956,7 @@ async function mountWorkbench(root, me, signal, warning) {
         btnSave.textContent = "保存模型";
       }
     };
-    btnSave.onclick = () => void submitModel();
+    btnSave.onclick = handle(submitModel);
 
     el.addEventListener("keydown", (event) => {
       if (event.isComposing || event.keyCode === 229) return;
@@ -905,13 +966,18 @@ async function mountWorkbench(root, me, signal, warning) {
         closeForm({ restoreFocus: true });
       } else if (event.key === "Enter" && (event.target === idInput || event.target === nameInput)) {
         event.preventDefault();
-        void submitModel();
+        handle(submitModel)();
       }
     });
 
     el.append(heading, fields, tierField, actions);
 
     function open(preset, trigger = null) {
+      if (dirty() || savingModel) {
+        showStatus("请先保存或取消当前模型的修改", true);
+        idInput.focus();
+        return;
+      }
       editingId = preset?.id ?? "";
       editingPreset = preset ?? null;
       openTrigger = trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
@@ -923,12 +989,13 @@ async function mountWorkbench(root, me, signal, warning) {
       heading.textContent = preset ? `编辑模型 · ${provider.name}` : `给「${provider.name}」添加模型`;
       status.textContent = "";
       status.className = "probe-result";
+      baseline = snapshot();
       el.hidden = false;
       el.scrollIntoView({ block: "nearest" });
       idInput.focus();
     }
 
-    return { el, open };
+    return { el, open, dl, dirty };
   }
 
   function clearProviderForm() {
@@ -937,10 +1004,10 @@ async function mountWorkbench(root, me, signal, warning) {
     $("vendor-provider").value = "openai-chat";
     $("vendor-baseurl").value = "";
     $("vendor-apikey").value = "";
-    $("vendor-apikey").placeholder = "填写供应商提供的 API Key";
     $("provider-form-title").textContent = "添加供应商";
     $("btn-delete-provider").hidden = true;
     editingProvider = null;
+    syncProviderKey();
     lastQuickfillName = "";
     updateBaseUrlPlaceholder();
     setProbeResult("");
@@ -954,17 +1021,18 @@ async function mountWorkbench(root, me, signal, warning) {
     $("vendor-provider").value = protocolValue(p.provider, p.openaiFormat);
     $("vendor-baseurl").value = p.baseUrl;
     $("vendor-apikey").value = "";
-    $("vendor-apikey").placeholder = p.hasKey ? `留空 = 沿用原 Key(${p.apiKeyMasked})` : "请填写 API Key";
     lastQuickfillName = "";
     updateBaseUrlPlaceholder();
     setProbeResult("");
     $("provider-form-title").textContent = `编辑供应商:${p.name}`;
-    editingProvider = p;
+    editingProvider = { ...p, originalTarget: providerTarget(p) };
+    syncProviderKey();
     $("btn-delete-provider").hidden = false;
     openAdminDialog("provider-dialog", "vendor-name");
   }
 
   async function saveProvider() {
+    if (!syncProviderKey().reportValidity()) return;
     const session = currentDialogSession("provider-dialog");
     const name = $("vendor-name").value.trim();
     if (!name) return showStatus("请填写供应商名称", true, { dialog: session.dialog });
@@ -986,8 +1054,7 @@ async function mountWorkbench(root, me, signal, warning) {
         closeAdminDialog(session.dialog);
         clearProviderForm();
       }
-      showStatus("供应商已保存", false, { dialog: null });
-      refreshPanel("settings", { includeGlobal: false });
+      await refreshModels("供应商已保存");
     } catch (err) {
       showStatus(`保存失败:${err.message}`, true, { dialog: ownsDialog(session) ? session.dialog : null });
     } finally {
@@ -1008,8 +1075,7 @@ async function mountWorkbench(root, me, signal, warning) {
         closeAdminDialog(dialog);
         clearProviderForm();
       }
-      showStatus("已删除供应商");
-      refreshPanel("settings", { includeGlobal: false });
+      await refreshModels("已删除供应商");
     } catch (err) {
       showStatus(`删除失败:${err.message}`, true, { dialog: ownsDialog(session) ? dialog : null });
     } finally {
@@ -1021,47 +1087,50 @@ async function mountWorkbench(root, me, signal, warning) {
     if (!await askConfirm({ title: `删除模型《${p.name}》`, body: "使用该模型的任务将改用默认模型。", confirmLabel: "删除模型", danger: true })) return;
     try {
       await mutate(`/api/admin/presets/${encodeURIComponent(p.id)}`, { method: "DELETE" });
-      showStatus("已删除");
-      refreshPanel("settings", { includeGlobal: false });
+      await refreshModels("模型已删除");
+      return true;
     } catch (err) {
       showStatus(`删除失败:${err.message}`, true);
     }
   }
 
-  async function saveDefaultPreset(id) {
-    const prev = currentDefaultPreset;
+  async function refreshModels(message, revision) {
+    let loaded;
     try {
-      await mutate("/api/admin/default-preset", { method: "PUT", body: { id: id || null } });
-      currentDefaultPreset = id || "";
-      showStatus("默认模型已更新");
-      refreshPanel("settings", { includeGlobal: false });
-    } catch (err) {
-      $("default-preset").value = prev;
-      showStatus(`保存失败:${err.message}`, true);
+      loaded = await refreshPanel("settings", { includeGlobal: false });
+    } catch {
+      loaded = false;
     }
+    if (revision !== undefined && revision !== assignmentSaveRevision) return;
+    showStatus(loaded === false ? `${message}，但列表刷新失败，请重试` : message, loaded === false);
   }
 
   let assignmentSaveTail = Promise.resolve();
   let assignmentSaveRevision = 0;
+  let assignmentWrittenRevision = 0;
+
+  function saveDefaultPreset(id) {
+    return saveAssignment(null, id);
+  }
 
   function saveAssignment(task, id) {
     const revision = ++assignmentSaveRevision;
+    const path = task ? "/api/admin/assignments" : "/api/admin/default-preset";
+    const body = task ? { [task]: id || null } : { id: id || null };
     assignmentSaveTail = assignmentSaveTail.then(async () => {
+      let message = task ? "任务模型分配已保存" : "默认模型已更新";
       try {
-        await mutate("/api/admin/assignments", { method: "PUT", body: { [task]: id || null } });
-        if (revision === assignmentSaveRevision) {
-          await refreshPanel("settings", { includeGlobal: false });
-          showStatus("任务模型分配已保存");
-        }
+        await mutate(path, { method: "PUT", body });
       } catch (err) {
-        showStatus(`保存失败:${err.message}`, true);
-        if (revision === assignmentSaveRevision) await refreshPanel("settings", { includeGlobal: false });
+        message = `保存失败，${err.message}`;
       }
+      assignmentWrittenRevision = revision;
+      if (revision === assignmentSaveRevision) await refreshModels(message, revision);
     });
     return assignmentSaveTail;
   }
 
-  async function saveDraft(key, button, buildBody, successText) {
+  async function saveDraft(key, button, successText) {
     if (!settingsLoaded) return;
     const form = $(drafts[key].form);
     form.querySelectorAll(".limit-input").forEach(validateLimitInput);
@@ -1070,14 +1139,15 @@ async function mountWorkbench(root, me, signal, warning) {
       invalid.reportValidity();
       return;
     }
-    const revision = drafts[key].draft;
+    const body = changedFields(drafts[key]);
+    if (!Object.keys(body).length) return updateSaveState(key);
     $(button).disabled = true;
     try {
-      await mutate("/api/admin/settings", { method: "PUT", body: buildBody() }, key === "global" ? ["users"] : []);
+      await mutate("/api/admin/settings", { method: "PUT", body }, key === "global" ? ["users"] : []);
       showStatus(successText);
-      drafts[key].saved = revision;
+      Object.assign(drafts[key].baseline, body);
       updateSaveState(key);
-      await refreshPanel("settings");
+      if (await refreshPanel("settings") === false) showStatus(`${successText}，但设置刷新失败，请重试`, true);
     } catch (err) {
       showStatus(`保存失败:${err.message}`, true);
     } finally {
@@ -1087,25 +1157,25 @@ async function mountWorkbench(root, me, signal, warning) {
 
   const intOrNull = (id) => ($(id).value === "" ? null : Number($(id).value));
 
-  function saveGlobal() {
-    return saveDraft("global", "btn-save-global", () => ({
+  function globalFields() {
+    return {
       defaultDailyLimit: parseLimitText($("s-daily").value),
       uploadLimit: parseLimitText($("s-upload-limit").value),
       analysisLimit: parseLimitText($("s-analysis-limit").value),
       moderateUploads: $("s-moderate").checked,
       bookmarkletImportEnabled: $("s-bookmarklet-import").checked,
-    }), "站点设置已保存");
+    };
   }
 
-  function saveTuning() {
-    return saveDraft("tuning", "btn-save-tuning", () => ({
+  function tuningFields() {
+    return {
       chunkSize: intOrNull("s-chunk"),
       openaiReasoningEffort: $("s-reasoning").value || null,
       annotationStarterChunkSize: intOrNull("s-starter-chunk"),
       annotationFollowupChunkSize: intOrNull("s-followup-chunk"),
       annotationPrefetchConcurrency: intOrNull("s-prefetch"),
       annotationCurve: $("s-curve").checked,
-    }), "标注参数已保存");
+    };
   }
   async function migrateLibrary() {
     if (!await askConfirm({ title: "复制现有剧本给所有用户", body: "所有缓存剧本都会加入每个用户的书架，已在架的剧本会跳过。", confirmLabel: "复制到书架" })) return;
@@ -1150,7 +1220,7 @@ async function mountWorkbench(root, me, signal, warning) {
       retry.className = "ghost mini";
       retry.dataset.retryPanel = definition.key;
       retry.textContent = "重试";
-      retry.onclick = () => void loadPanel(definition.key, { force: true, announce: true });
+      retry.onclick = handle(() => loadPanel(definition.key, { force: true, announce: true }));
       alert.append(message, retry);
 
       panel.querySelector(".page-heading").after(alert);
@@ -1183,7 +1253,7 @@ async function mountWorkbench(root, me, signal, warning) {
     }
     if (!force && panel.state === "error") return false;
     const { definition } = panel;
-    panel.pending = (async () => {
+    const pending = (async () => {
       do {
         panel.state = "loading";
         clearPanelLoadError(definition);
@@ -1202,7 +1272,8 @@ async function mountWorkbench(root, me, signal, warning) {
       if (announce) showStatus(`${definition.label}已重新加载`);
       return panel.state === "loaded";
     })().finally(() => { panel.pending = null; });
-    const loaded = await panel.pending;
+    panel.pending = pending;
+    const loaded = await pending;
     if (loaded && key === "settings" && activeRoute === "presets/tts") ensureTtsVoices();
     return loaded;
   }
@@ -1269,7 +1340,7 @@ async function mountWorkbench(root, me, signal, warning) {
   /** 点击时立即切换分区(不等异步的 hashchange);浏览器前进/后退由 popstate/hashchange 接手 */
   function goToAdminRoute(route) {
     if (location.hash !== `#${route}`) history.pushState(null, "", `${location.pathname}${location.search}#${route}`);
-    renderAdminRoute({ focus: true });
+    handle(() => renderAdminRoute({ focus: true }))();
   }
 
   function newProvider() {
@@ -1280,49 +1351,52 @@ async function mountWorkbench(root, me, signal, warning) {
   $("panels").hidden = false;
   $("admin-who").textContent = me?.name ? `当前管理员:${me.name}` : "管理员身份信息暂不可用";
   initThemeToggle($("theme-toggle"), true, signal);
-  $("btn-admin-logout").onclick = async (event) => {
+  $("btn-admin-logout").onclick = handle(async (event) => {
     event.preventDefault();
     if (!await askConfirm({ title: "退出管理后台", body: "退出后需重新登录。", confirmLabel: "退出登录" })) return;
     if (signal.aborted) return;
     resetWorkbench();
     showAdminLoginGate({ focus: true });
     await logoutAllSessions();
-  };
+  });
   for (const [id, key] of [["overview", "overview"], ["sec", "security"], ["audit", "audit"], ["scripts", "scripts"]]) {
-    $(`btn-refresh-${id}`).onclick = () => loadPanel(key, { force: true });
+    $(`btn-refresh-${id}`).onclick = handle(() => loadPanel(key, { force: true }));
   }
-  $("btn-migrate-lib").onclick = migrateLibrary;
-  $("btn-save-provider").onclick = saveProvider;
-  $("btn-test-provider").onclick = testProviderForm;
-  $("btn-clear-provider").onclick = async () => {
+  $("btn-migrate-lib").onclick = handle(migrateLibrary);
+  $("btn-save-provider").onclick = handle(saveProvider);
+  $("btn-test-provider").onclick = handle(testProviderForm);
+  $("btn-clear-provider").onclick = handle(async () => {
     if (editingProvider && !await askConfirm({ title: "清空供应商表单", body: `放弃对《${editingProvider.name}》的修改？`, confirmLabel: "清空表单", danger: true })) return;
     clearProviderForm();
-  };
+  });
   $("vendor-provider").onchange = () => {
+    syncProviderKey();
     updateBaseUrlPlaceholder();
     setProbeResult("");
   };
   updateBaseUrlPlaceholder();
-  $("provider-dialog").addEventListener("input", () => setProbeResult(""));
+  $("provider-dialog").addEventListener("input", () => {
+    syncProviderKey();
+    setProbeResult("");
+  });
   $("provider-dialog").addEventListener("keydown", (event) => {
     if (event.isComposing || event.keyCode === 229) return;
     if (event.key === "Enter" && event.target.matches?.("input") && !$("btn-save-provider").disabled) {
       event.preventDefault();
-      void saveProvider();
+      handle(saveProvider)();
     }
   });
-  $("default-preset").onchange = () => saveDefaultPreset($("default-preset").value);
+  $("default-preset").onchange = handle(() => saveDefaultPreset($("default-preset").value));
   setDraftFormsReady(false);
-  $("btn-save-global").onclick = saveGlobal;
-  $("btn-save-tuning").onclick = saveTuning;
-  $("btn-delete-provider").onclick = () => {
-    if (editingProvider) void removeProvider(editingProvider);
-  };
+  $("btn-save-global").onclick = handle(() => saveDraft("global", "btn-save-global", "站点设置已保存"));
+  $("btn-save-tuning").onclick = handle(() => saveDraft("tuning", "btn-save-tuning", "标注参数已保存"));
+  $("btn-delete-provider").onclick = handle(() => {
+    if (editingProvider) return removeProvider(editingProvider);
+  });
   $("btn-new-provider").onclick = newProvider;
   for (const key of Object.keys(drafts)) {
     $(drafts[key].form).addEventListener("input", (event) => {
       if (event.target.classList?.contains("limit-input")) validateLimitInput(event.target);
-      drafts[key].draft += 1;
       updateSaveState(key);
       if (key === "tuning") renderTuningEffective();
     });
@@ -1347,28 +1421,33 @@ async function mountWorkbench(root, me, signal, warning) {
   });
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && !document.querySelector("dialog[open]")) {
-      const status = $("admin-status");
-      if (status && !status.hidden) status.hidden = true;
+      ui.clearStatus();
     }
   }, { signal });
   window.addEventListener("beforeunload", (event) => {
-    if (isDirty("global") || isDirty("tuning") || isDirty("tts")) {
+    if (Object.keys(drafts).some(isDirty) || Array.from(providerCards.values()).some((card) => card.form.dirty())) {
       event.preventDefault();
       event.returnValue = "";
     }
   }, { signal });
-  window.addEventListener("hashchange", () => renderAdminRoute({ focus: true }), { signal });
-  window.addEventListener("popstate", () => renderAdminRoute({ focus: true }), { signal });
+  window.addEventListener("hashchange", handle(() => renderAdminRoute({ focus: true })), { signal });
+  window.addEventListener("popstate", handle(() => renderAdminRoute({ focus: true })), { signal });
 
   if (warning) showStatus(warning, true);
   await renderAdminRoute();
+}
+
+function loginFailure(error) {
+  if (error.name === "AbortError") return;
+  $("login-error").textContent = error.message;
+  showAdminLoginGate({ focus: true });
 }
 
 initThemeToggle($("login-theme-toggle"), true);
 prepareAdminLoginGate();
 $("login-gate").querySelector("form").onsubmit = (event) => {
   event.preventDefault();
-  void doLogin();
+  doLogin().catch(loginFailure);
 };
 const clearLoginError = () => {
   const err = $("login-error");
@@ -1393,7 +1472,7 @@ window.addEventListener("storage", (event) => {
   resetWorkbench();
   if (nextToken) {
     hideAdminLoginGate();
-    void tryRestore();
+    tryRestore().catch(loginFailure);
   } else {
     $("login-error").setAttribute("role", "alert");
     $("login-error").classList.remove("is-pending");
@@ -1401,4 +1480,4 @@ window.addEventListener("storage", (event) => {
     showAdminLoginGate({ focus: true });
   }
 });
-void tryRestore();
+tryRestore().catch(loginFailure);

@@ -23,7 +23,7 @@ function waitForTurn(previous: Promise<void>, signal?: AbortSignal): Promise<voi
     previous.then(() => {
       signal.removeEventListener("abort", onAbort);
       resolve();
-    });
+    }).catch(reject);
   });
 }
 

@@ -3,7 +3,7 @@ import type { AppConfig } from "../config.ts";
 import { createLlmClient } from "./llm.ts";
 import { promptCacheKey, withLightReasoning } from "./llm-compat.ts";
 import { parseJsonValue } from "./json-repair.ts";
-import { splitTextChunks } from "./text-chunks.ts";
+import { splitChunkInHalfSafe, splitTextChunks } from "./text-chunks.ts";
 import {
   MODERATION_JSON_NOTE,
   MODERATION_JSON_SCHEMA,
@@ -66,11 +66,10 @@ async function moderateChunk(
   if (result.text === null) {
     // 截断:大块二分重试(任一半 block 即整体 block);小块仍截断则保守拦截
     if (chunk.length > 2000) {
-      const cut = chunk.lastIndexOf("\n", Math.floor(chunk.length / 2));
-      const splitAt = cut > 0 ? cut + 1 : Math.floor(chunk.length / 2);
-      const a = await moderateChunk(chunk.slice(0, splitAt), config, budget, signal);
+      const [first, second] = splitChunkInHalfSafe(chunk);
+      const a = await moderateChunk(first, config, budget, signal);
       if (!a.allowed) return a;
-      return moderateChunk(chunk.slice(splitAt), config, budget, signal);
+      return moderateChunk(second, config, budget, signal);
     }
     return {
       allowed: false,

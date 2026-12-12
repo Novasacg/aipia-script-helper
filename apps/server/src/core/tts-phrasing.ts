@@ -12,6 +12,8 @@
  * 分组请求曾只列每句台词的前 24 个字,模型有时照着那段抄,长句约两成因此作废。
  */
 
+export const TTS_MAX_TEXT_CHARS = 1000;
+
 /** 能删掉让前后连起来的标点 */
 const LINKABLE_RE = /[，,、；;：:]/gu;
 /** 已经是一个停顿点的标点(「停」遇到它不用再补) */
@@ -21,7 +23,7 @@ const STRONG_RE = /[。！？!?…—]/u;
 /** 引号书名号不管停连,判断「这里的标点删没删」时不算 */
 const QUOTE_RE = /[“”‘’「」『』《》"'\s]/gu;
 /** 一个「字」:汉字/字母/数字,或 Breeze 的方括号声音事件 [笑] 整个算一个 */
-const UNIT_RE = /\[[^\[\]]*\]|[\p{L}\p{N}]/gu;
+const UNIT_RE = /\[[^[\]]*\]|[\p{L}\p{N}]/gu;
 
 type Mark = "keep" | "link" | "pause" | "break";
 
@@ -75,5 +77,5 @@ export function applyPhrasing(spoken: string, phrasing: string | undefined, stri
     // 只改停连稿抄到的字与字之间;句尾、稿子没抄到的后半句(连同交界处的标点)照原文
     out += i + 1 < covered ? rewriteGap(gap, markOf(gap, target.gaps[i + 1])) : gap;
   }
-  return out;
+  return Array.from(out).length > TTS_MAX_TEXT_CHARS && Array.from(spoken).length <= TTS_MAX_TEXT_CHARS ? spoken : out;
 }

@@ -1,3 +1,4 @@
+import { isCurrentScriptGeneration, ScriptUnavailableError, type ScriptGenerationToken } from "./script-lifecycle.ts";
 import type { KVStore } from "../storage/types.ts";
 import { TtsBusyError, TtsUpstreamError, type SpeechTake, type TtsAudio } from "./tts.ts";
 import type { SpeechFeatures } from "./tts-select.ts";
@@ -175,7 +176,11 @@ const errorText = (error: unknown) => error instanceof Error ? error.message : S
 export const TTS_TICKET_TTL_MS = 30 * 60_000;
 const MAX_TICKETS = 10_000;
 
+const FALLBACK_TTL_MS = 2 * 60_000;
+const FALLBACK_BYTES = 32 * 1024 * 1024;
+
 interface Ticket {
+  generation?: ScriptGenerationToken;
   store: KVStore;
   key: string;
   expiresAt: number;
@@ -189,6 +194,43 @@ interface Ticket {
 export class TtsJobRegistry {
   private readonly jobs = new WeakMap<KVStore, Map<string, TtsJob>>();
   private readonly tickets = new Map<string, Ticket>();
+  private readonly completed = new Map<string, { generation: ScriptGenerationToken; audio: TtsAudio; until: number }>();
+  private fallbackBytes = 0;
+
+  private sweep(now: number, deleted?: { store: KVStore; id: string }) {
+    for (const [key, entry] of this.completed) {
+      if (entry.until <= now || (entry.generation.store === deleted?.store && entry.generation.id === deleted.id)) {
+        this.completed.delete(key);
+        this.fallbackBytes -= entry.audio.bytes.length;
+      }
+    }
+  }
+
+  remember(generation: ScriptGenerationToken, key: string, audio: TtsAudio, now = Date.now()): boolean {
+    this.sweep(now);
+    if (!isCurrentScriptGeneration(generation.store, generation)) return false;
+    const bytes = this.fallbackBytes + audio.bytes.length - (this.completed.get(key)?.audio.bytes.length ?? 0);
+    if (bytes > FALLBACK_BYTES) return false;
+    this.fallbackBytes = bytes;
+    this.completed.set(key, { generation, audio, until: now + FALLBACK_TTL_MS });
+    return true;
+  }
+
+  fallback(store: KVStore, key: string, now = Date.now()): TtsAudio | null {
+    const entry = this.completed.get(key);
+    if (!entry) return null;
+    if (entry.until <= now) { this.sweep(now); return null; }
+    return isCurrentScriptGeneration(store, entry.generation) ? entry.audio : null;
+  }
+
+  revokeScript(store: KVStore, id: string): void {
+    this.sweep(Date.now(), { store, id });
+    for (const [ticketId, ticket] of this.tickets) {
+      if (ticket.store === store && ticket.generation?.id === id) this.tickets.delete(ticketId);
+    }
+    const jobs = this.jobs.get(store);
+    if (jobs) for (const key of jobs.keys()) if (key.startsWith("tts:" + id + ":")) jobs.delete(key);
+  }
 
   running(store: KVStore, key: string): TtsJob | null {
     return this.jobs.get(store)?.get(key) ?? null;
@@ -204,7 +246,8 @@ export class TtsJobRegistry {
     });
   }
 
-  issueTicket(store: KVStore, key: string, now = Date.now()): string {
+  issueTicket(store: KVStore, key: string, now = Date.now(), generation?: ScriptGenerationToken): string {
+    if (generation && !isCurrentScriptGeneration(store, generation)) throw new ScriptUnavailableError();
     if (this.tickets.size >= MAX_TICKETS) {
       for (const [id, ticket] of this.tickets) if (ticket.expiresAt <= now) this.tickets.delete(id);
       // 仍满:丢最早发的(Map 按插入顺序)
@@ -215,14 +258,14 @@ export class TtsJobRegistry {
     }
     const bytes = crypto.getRandomValues(new Uint8Array(16));
     const id = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
-    this.tickets.set(id, { store, key, expiresAt: now + TTS_TICKET_TTL_MS });
+    this.tickets.set(id, { store, key, generation, expiresAt: now + TTS_TICKET_TTL_MS });
     return id;
   }
 
   redeem(id: string, now = Date.now()): { store: KVStore; key: string } | null {
     const ticket = this.tickets.get(id);
     if (!ticket) return null;
-    if (ticket.expiresAt <= now) {
+    if (ticket.expiresAt <= now || (ticket.generation && !isCurrentScriptGeneration(ticket.store, ticket.generation))) {
       this.tickets.delete(id);
       return null;
     }

@@ -2,7 +2,7 @@ html:not([data-view="reader"]) { --font-serif: var(--font-shelf-serif); }
 
 :root { --bar-h: 52px; }
 /* ── 字体层次:全局宋体打底,功能性界面用回无衬线,内容(剧本正文/剧名)留宋体 ── */
-.library, .pop, #status { font-family: var(--font); font-weight: 400; }
+.library, .pop, #status-stack { font-family: var(--font); font-weight: 400; }
 #script-list .name, .lib-brand { font-family: var(--font-serif); font-weight: var(--font-serif-weight); }
 
 /* ── 两个视图:书架 / 阅读,由 <html data-view> 切换(head 内联脚本先按地址栏设好,防闪) ── */
@@ -352,7 +352,7 @@ html[data-view="reader"] #library { display: none; }
 }
 
 @media print {
-  #library, #sheet-mask, #status, .pop, .pia-modal-dialog { display: none !important; }
+  #library, #sheet-mask, #status-stack, .pop, .pia-modal-dialog { display: none !important; }
 }
 
 /* 聚光窗四周接收指针，中心保留阅读器原有的点击、滚动和焦点。 */

@@ -1,8 +1,8 @@
 #reader-bar, .mine-nav, .next-mine, .prev-mine { font-family: var(--font); font-weight: 400; }
 .ai-num { font-family: var(--font); }
 
-body.has-next-mine #status { bottom: calc(76px + env(safe-area-inset-bottom)); }
-body.tts-open.has-next-mine #status { bottom: calc(20px + var(--tts-bar-h) + var(--next-mine-h) + 20px + env(safe-area-inset-bottom)); }
+body.has-next-mine #status-stack { bottom: calc(76px + env(safe-area-inset-bottom)); }
+body.tts-open.has-next-mine #status-stack { bottom: calc(20px + var(--tts-bar-h) + var(--next-mine-h) + 20px + env(safe-area-inset-bottom)); }
 
 .reader-skeleton { display: grid; grid-template-columns: 3em minmax(0, 1fr); gap: 1.4em 1em; padding-block: 1.4em; }
 .reader-skeleton .pia-skel:nth-of-type(4) { width: 72%; }
@@ -227,7 +227,7 @@ body.reader-bold #reader { -webkit-text-stroke: 0.3px currentColor; }
   box-shadow: 0 8px 18px -10px rgba(42, 39, 34, 0.35);
 }
 /* 跳转目标(上次读到的位置、我的下一句)停在顶栏下方 */
-.script-cues > li > *, #reader .dialogue { scroll-margin-top: calc(var(--bar-h) + 14px); }
+.script-cues > li > *, .clutter-fold > [data-paragraph-index], #reader .dialogue { scroll-margin-top: calc(var(--bar-h) + 14px); }
 
 /* 我的下一句 / 上一句:贴在正文栏右下角,滚动时一直在手边 */
 .mine-nav {
@@ -382,6 +382,7 @@ mark {
     0 1px 2px rgba(0, 0, 0, 0.35),
     0 6px 14px -8px rgba(0, 0, 0, 0.7);
 }
+@media screen {
 /* 圆角上限 28px:单行时自动收成完整的半圆端头(浏览器按半高截断),三四行的长台词端头仍是大圆弧,不会变成椭圆 */
 .dialogue:is(.mine, .tts-current) {
   /* 在元素上直接算,保证读到行内 --role-c */
@@ -402,6 +403,7 @@ mark {
 @media (max-width: 640px) { :root { --mine-pad-x: 14px; --mine-out: 7px; } }
 .dialogue:is(.mine, .tts-current) .text { font-size: 1.05em; }
 .dialogue:is(.mine, .tts-current) { transition: none; }
+}
 /* content-visibility:auto 自带绘制裁剪,会切掉卡片伸出去的圆角和阴影;高亮台词所在块照常渲染 */
 #reader .script-cues > li > .line-block:is(.is-mine, .is-tts-current) { content-visibility: visible; }
 /* 「我的下一句」跳到的行:卡片外圈闪一下描边,不盖掉卡片本身 */
@@ -507,7 +509,7 @@ body.has-mine .dialogue.tts-current:not(.mine) .text { color: var(--ink) !import
 @media (prefers-reduced-motion: reduce) { .tts-bar.loading .tts-main { animation: none; opacity: 0.6; } }
 /* 播放条开着:「我的下一句」浮到它上面,提示条也让开;正文底部多留出它的高度 */
 body.tts-open .mine-nav { bottom: calc(12px + var(--tts-bar-h) + 10px + env(safe-area-inset-bottom)); }
-body.tts-open #status { bottom: calc(20px + var(--tts-bar-h) + 10px + env(safe-area-inset-bottom)); }
+body.tts-open #status-stack { bottom: calc(20px + var(--tts-bar-h) + 10px + env(safe-area-inset-bottom)); }
 @media screen {
   body.tts-open #reader { padding-bottom: calc(var(--reader-pad-b) + var(--tts-bar-h) + 24px + env(safe-area-inset-bottom)); }
   body.tts-open.has-mine #reader {
@@ -537,6 +539,19 @@ body.tts-open #status { bottom: calc(20px + var(--tts-bar-h) + 10px + env(safe-a
   .tts-btn { width: 44px; height: 44px; }
   .tts-main { width: auto; min-width: 48px; padding: 0 12px; }
   .tts-chip { height: 36px; }
+}
+@media screen and (max-width: 420px) {
+  .tts-role { min-width: 0; max-width: 40%; overflow: hidden; text-overflow: ellipsis; }
+  .tts-controls { min-width: 0; gap: 2px; padding: 0; }
+  .tts-controls .tts-main { min-width: 42px; padding-inline: 6px; }
+  .tts-controls .tts-chip { padding-inline: 5px; }
+  .tts-controls .tts-rate { min-width: 36px; }
+  .tts-bar.cue .tts-main span { display: none; }
+}
+@media screen and (max-width: 375px) {
+  .tts-controls .tts-chip { padding-inline: 3px; font-size: 11px; }
+  .tts-controls .tts-btn { min-width: 36px; width: 36px; }
+  .tts-controls .tts-rate { min-width: 32px; }
 }
 @media print { .tts-bar { display: none !important; } }
 @media screen {
@@ -576,7 +591,7 @@ body.has-mine .dialogue:not(.mine) + .ann-bar.pinned { display: block; }
 /* 窄屏:不再留左侧角色名列(那一列在名字下面全是空白)。台词上方单独一行小号角色名，台词和标注都从左边起 */
 @media screen and (max-width: 640px) {
   #reader .dialogue { display: block; padding-top: 5px; padding-bottom: 5px; }
-  #reader .dialogue .role { display: block; min-width: 0; font-size: 0.8em; line-height: 1.5; letter-spacing: 0.04em; margin-bottom: 1px; }
+  #reader .dialogue .role { display: block; min-width: 0; white-space: normal; overflow-wrap: anywhere; font-size: 0.8em; line-height: 1.5; letter-spacing: 0.04em; margin-bottom: 1px; }
   #reader .dialogue .text { display: block; }
   #reader .dialogue:is(.mine, .tts-current) { padding-top: 7px; padding-bottom: 8px; }
   #reader .ann-bar { margin-left: 2px; padding-left: 10px; }
@@ -814,8 +829,10 @@ body.analysis-sheet { overflow: hidden; }
   .bar-inner { gap: 2px; padding: 0 4px; }
   .bar-lbl { display: none; }
   .back-btn { padding: 0 8px; }
-  .bar-ann { margin-right: 2px; }
-  #btn-annotate { padding: 0 14px; }
+  .bar-ann { margin-right: 2px; flex: 0 1 auto; min-width: 0; gap: 4px; }
+  .ann-progress { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .bar-title { padding-inline: 0; }
+  #btn-annotate { flex: none; padding: 0 14px; }
   body.has-ann-content .bar-toggles { display: none; }
   .display-panel { left: 8px; width: auto; max-width: none; }
   .rehearsal-workspace { display: block; padding: 8px 8px 96px; }
@@ -852,6 +869,13 @@ body.analysis-sheet { overflow: hidden; }
   .outline-search { font-size: 16px; }
   .pia-modal-foot-export .pia-btn-go { flex-basis: 100%; min-height: 42px; }
 }
+@media screen and (max-width: 420px) {
+  .bar-btn { padding-inline: 6px; }
+  #btn-annotate { padding-inline: 9px; }
+}
+@media screen and (max-width: 375px) {
+  #btn-annotate { padding-inline: 6px; font-size: 12px; }
+}
 @media (max-width: 360px) {
   .ann-progress { display: none; }
 }
@@ -875,7 +899,7 @@ body.analysis-sheet { overflow: hidden; }
   body.analysis-sheet #analysis-panel, .clutter-fold > summary, .clutter-fold > summary::before,
   #analysis-panel, .bar-title, .role-chip, .ann-meter i,
   #btn-analysis.busy::after, .jump-flash, .sheet-mask { transition: none; animation: none; }
-  .ann-meter.busy i { width: 100%; opacity: 0.5; }
+  .ann-meter.busy i { width: 100%; opacity: 0.5; animation: none; transform: none; }
 }
 
 /* 离屏导出宿主:不占版面、不抢交互 */
@@ -957,6 +981,9 @@ body.analysis-sheet { overflow: hidden; }
 .pia-export-root .dialogue:not(.mine) { opacity: 1 !important; }
 body.has-mine .pia-export-root .dialogue:not(.mine) .text { color: var(--ink) !important; }
 /* html2canvas 只识别传统颜色格式，导出时用纸面的三种浅色。 */
+.pia-export-root .original-sound { color: #7a654c; }
+.pia-export-root .pill.bgm.is-clickable { border-color: transparent; }
+.pia-export-root:not(.export-mine) .dialogue.mine .text { font-size: 1em; }
 .pia-export-root .tag-perf { background-color: #efe8dc; }
 .pia-export-root .tag-scene { background-color: #e1e9ee; }
 .pia-export-root .tag-sub { background-color: #eae6f1; }
@@ -1086,7 +1113,9 @@ body.has-mine .pia-export-root .dialogue:not(.mine) .text { color: var(--ink) !i
   .line-block, .para, .announce, .prelude, .char-card, .ann-bar { break-inside: avoid; }
   .heading, .prelude { break-after: avoid; } /* 标题不孤悬在页尾 */
   .dialogue { padding: 1px 0; margin: 0 0 1px; border-left: none; }
-  .dialogue.mine { background: none; box-shadow: none; border-radius: 0; margin-top: 0; padding-top: 1px; padding-bottom: 1px; }
+  .dialogue.mine { background: none; box-shadow: none; border-radius: 0; padding: 1px 0; margin: 0 0 1px; }
+  body:not(.print-mine) .dialogue.mine { box-shadow: none !important; padding-inline: 0; }
+  body:not(.print-mine) .dialogue.mine .text { font-size: 1em; }
   /* 临时播放高亮不进入纸面 */
   .dialogue.tts-current:not(.mine) { background: none; box-shadow: none !important; border-radius: 0; padding: 1px 0; margin: 0 0 1px; }
   .dialogue.tts-current:not(.mine) .text { font-size: 1em; }
@@ -1115,7 +1144,7 @@ body.has-mine .pia-export-root .dialogue:not(.mine) .text { color: var(--ink) !i
   /* 黑白省墨 */
   body.print-mono, body.print-mono * { color: #1a1a1a !important; }
   body.print-mono .dialogue .role, body.print-mono .pc-title, body.print-mono .ai-num { color: #000 !important; }
-  body.print-mono .tag { color: #000 !important; background: none !important; border: 1px solid #555; }
+  body.print-mono .ann-cue, body.print-mono .tag { box-shadow: none !important; color: #000 !important; background: none !important; border: 1px solid #555; }
   body.print-mono .pc-dot { background: #000 !important; }
   body.print-mono .pill, body.print-mono .pill.bgm, body.print-mono .announce, body.print-mono .voice-tag, body.print-mono mark, body.print-mono .role-chip { background: none !important; border: 1px solid #999; }
   body.print-mono .pc-roles-h { color: #000 !important; }

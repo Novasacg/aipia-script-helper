@@ -214,3 +214,14 @@ body.studio .node-select { display: flex; align-items: center; gap: 8px; padding
 @media (prefers-reduced-motion: reduce) {
   .line.st-busy .st { animation: none; }
 }
+
+/* 短横屏让工具栏单行横滚，检查器与画布并排，保留垂直拖动空间。 */
+@media (max-height: 500px) {
+  #toolbar { flex: none; flex-wrap: nowrap; overflow-x: auto; gap: 6px; padding: 4px 8px; }
+  #toolbar > * { flex-shrink: 0; white-space: nowrap; }
+  .tb-title { max-width: 10em; }
+  #notice { max-height: 15dvh; overflow-y: auto; }
+  #workspace { flex-direction: row; }
+  #inspector { width: min(42vw, 330px); height: auto; border-left: 1px solid var(--line); border-top: 0; padding: 8px 10px 20px; }
+  .selbar { max-height: 45%; overflow: auto; bottom: 6px; }
+}

@@ -1,15 +1,16 @@
 import { Hono } from "hono";
-import type { AppDeps } from "../http/context.ts";
+import { adminJson } from "../http/admin-input.ts";
+import type { AppDeps, AppEnv } from "../http/context.ts";
 import { activeLlmKey } from "../config.ts";
-import { AdminSettingsInputError, parseAdminInteger } from "../core/admin-settings.ts";
+import { adminText, parseAdminBoolean, parseAdminInteger } from "../core/admin-settings.ts";
 import { countAnnotatedScripts } from "../core/annotation-cache.ts";
 import { countAnalyzedScripts } from "../core/analysis-cache.ts";
 import { recentEvents, securitySummary } from "../core/audit.ts";
 import { recordAction } from "../http/audit.ts";
 import { copyAllScriptsToAllUsers } from "../core/library.ts";
-import { getUsedToday } from "../core/quota.ts";
+import { getUsedToday, resolveEffectiveQuota, todayStr } from "../core/quota.ts";
 import { deleteScript, listAllScripts, loadScript } from "../core/script-service.ts";
-import { deleteStudioProject } from "../core/studio.ts";
+import type { StudioRunner } from "../core/studio-runner.ts";
 import {
   getSettings,
   LLM_TASKS,
@@ -18,22 +19,16 @@ import {
   TASK_LABELS,
 } from "../core/settings.ts";
 import { ttsEnabled } from "../core/tts.ts";
-import { createUser, deleteUser, listUsers, updateUser } from "../core/users.ts";
+import { createUser, deleteUser, listUsers, updateUser, userToIdentity } from "../core/users.ts";
 
 /** 批量删除一次最多几本;剧本号是数字或 up-xxx,不含冒号(否则会串到别的命名空间) */
 const BULK_DELETE_MAX = 200;
 const SCRIPT_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
 /** 审计里的账号变更摘要:只写改了哪几项,不写密码 */
-function describeUserPatch(patch: {
-  dailyLimit?: number | null;
-  analysisLimit?: number | null;
-  uploadLimit?: number | null;
-  enabled?: boolean;
-  password?: string;
-  isAdmin?: boolean;
-}): string {
+function describeUserPatch(patch: Parameters<typeof updateUser>[2]): string {
   const parts: string[] = [];
+  if (patch.name !== undefined) parts.push("修改用户名");
   if (patch.enabled !== undefined) parts.push(patch.enabled ? "启用" : "停用");
   if (patch.isAdmin !== undefined) parts.push(patch.isAdmin ? "设为管理员" : "取消管理员");
   if (patch.password !== undefined) parts.push("重置密码");
@@ -55,9 +50,23 @@ function userLimitPatch(body: Record<string, unknown>) {
   return patch;
 }
 
+/** 每个用户并行读最多四类配额，六个工作协程共用 24 路 I/O 上限，保持输入顺序。 */
+async function mapUsage<T, R>(users: T[], read: (user: T) => Promise<R>): Promise<R[]> {
+  const rows = Array.from<R>({ length: users.length });
+  let cursor = 0;
+  async function worker() {
+    while (cursor < users.length) {
+      const index = cursor++;
+      rows[index] = await read(users[index]);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(users.length, 6) }, worker));
+  return rows;
+}
+
 /** 管理后台接口:由 app.ts 中间件统一校验管理员账号会话 */
-export function adminRoutes(deps: AppDeps): Hono {
-  const app = new Hono();
+export function adminRoutes(deps: AppDeps, studio?: StudioRunner): Hono<AppEnv> {
+  const app = new Hono<AppEnv>();
   const { store, config } = deps;
 
   app.get("/audit", async (c) => {
@@ -68,6 +77,7 @@ export function adminRoutes(deps: AppDeps): Hono {
   app.get("/security", async (c) => c.json(await securitySummary(store)));
 
   app.get("/overview", async (c) => {
+    const day = todayStr();
     const [scripts, annotationCount, analysisCount, users, settings] = await Promise.all([
       store.list("script:"),
       countAnnotatedScripts(store),
@@ -75,50 +85,26 @@ export function adminRoutes(deps: AppDeps): Hono {
       listUsers(store),
       getSettings(store),
     ]);
-    const annotateLimit = settings.defaultDailyLimit ?? config.dailyAnnotateLimit;
-    const uploadLimit = settings.uploadLimit ?? config.dailyUploadLimit;
-    const analysisLimit = settings.analysisLimit ?? config.dailyAnalysisLimit;
     const ttsConfig = resolveTtsConfig(config, settings);
-    const ttsLimit = ttsConfig.dailyTtsLimit;
-    const usageOf = async (
-      slug: string,
-      limits: { annotate: number; analyze: number; upload: number; tts: number },
-    ) => {
-      const [annotate, analyze, upload, tts] = await Promise.all([
-        getUsedToday(store, slug, "annotate"),
-        getUsedToday(store, slug, "analyze"),
-        getUsedToday(store, slug, "upload"),
-        getUsedToday(store, slug, "tts"),
-      ]);
-      return {
-        annotate: { used: annotate, limit: limits.annotate },
-        analyze: { used: analyze, limit: limits.analyze },
-        upload: { used: upload, limit: limits.upload },
-        tts: { used: tts, limit: limits.tts },
-      };
+    const global = {
+      annotate: settings.defaultDailyLimit ?? config.dailyAnnotateLimit,
+      analyze: settings.analysisLimit ?? config.dailyAnalysisLimit,
+      upload: settings.uploadLimit ?? config.dailyUploadLimit,
+      tts: ttsConfig.dailyTtsLimit,
     };
-    const [userUsage, sharedU] = await Promise.all([
-      Promise.all(users.map(async (u) => ({
-        name: u.name,
-        enabled: u.enabled,
-        ...(await usageOf(u.slug, {
-          annotate: u.dailyLimit ?? annotateLimit,
-          analyze: u.analysisLimit ?? analysisLimit,
-          upload: u.uploadLimit ?? uploadLimit,
-          tts: ttsLimit,
-        })),
-      }))),
-      usageOf("__shared__", {
-        annotate: annotateLimit,
-        analyze: analysisLimit,
-        upload: uploadLimit,
-        tts: ttsLimit,
-      }),
-    ]);
-    const todayUsage = [...userUsage];
-    if (sharedU.annotate.used || sharedU.analyze.used || sharedU.upload.used || sharedU.tts.used) {
-      todayUsage.push({ name: "共享口令", enabled: true, ...sharedU });
-    }
+    const todayUsage = await mapUsage([...users, null], async (user) => {
+      const slug = user?.slug ?? "__shared__";
+      const limits = user ? resolveEffectiveQuota(user, global) : global;
+      const read = async (kind: keyof typeof global) => ({
+        used: await getUsedToday(store, slug, kind, day), limit: limits[kind],
+      });
+      const [annotate, analyze, upload, tts] = await Promise.all([
+        read("annotate"), read("analyze"), read("upload"), read("tts"),
+      ]);
+      return { name: user?.name ?? "共享口令", enabled: user?.enabled ?? true, annotate, analyze, upload, tts };
+    });
+    const shared = todayUsage[users.length];
+    if (!shared.annotate.used && !shared.analyze.used && !shared.upload.used && !shared.tts.used) todayUsage.pop();
     // 每个任务当前生效的模型(仪表盘列全部,而非只标注)
     const models = LLM_TASKS.map((task) => {
       const p = resolvePreset(settings, task);
@@ -129,7 +115,7 @@ export function adminRoutes(deps: AppDeps): Hono {
         model: p?.model ?? config.model,
         provider: p?.provider ?? config.provider,
         openaiFormat: p?.provider === "openai" ? p.openaiFormat : config.openaiCompatFormat,
-        configured: p ? Boolean(p.apiKey) : Boolean(activeLlmKey(config)),
+        configured: !!(p ? p.apiKey : activeLlmKey(config)),
       };
     });
     return c.json({
@@ -177,9 +163,8 @@ export function adminRoutes(deps: AppDeps): Hono {
   /** 彻底删除一本:本体、标注、分析、朗读音频、所有书架索引、制作台文件,并记操作日志。 */
   async function purgeScript(c: Parameters<typeof recordAction>[1], id: string): Promise<void> {
     const doc = await loadScript(store, id);
-    await deleteScript(store, id);
-    // 制作台的音频文件(KV 里的工程记录 deleteScript 已经删了)
-    if (deps.blobs) await deleteStudioProject(store, deps.blobs, id);
+    if (studio) await studio.remove(id, () => deleteScript(store, id));
+    else await deleteScript(store, id);
     await recordAction(
       store,
       c,
@@ -189,13 +174,14 @@ export function adminRoutes(deps: AppDeps): Hono {
   }
 
   app.delete("/scripts/:id", async (c) => {
+    if (!SCRIPT_ID_RE.test(c.req.param("id"))) return c.json({ error: "剧本编号无效" }, 400);
     await purgeScript(c, c.req.param("id"));
     return c.json({ ok: true });
   });
 
   // 批量彻底删除(清理用):逐本删,某本失败不影响其余,回报哪些删掉了、哪些失败。
   app.post("/scripts/delete", async (c) => {
-    const body = await c.req.json().catch(() => null) as { ids?: unknown } | null;
+    const body = await adminJson(c);
     const ids = Array.isArray(body?.ids) ? [...new Set(body.ids)] : [];
     if (!ids.length || ids.length > BULK_DELETE_MAX || !ids.every((id) => typeof id === "string" && SCRIPT_ID_RE.test(id))) {
       return c.json({ error: `请选择 1–${BULK_DELETE_MAX} 本要删除的剧本` }, 400);
@@ -215,6 +201,7 @@ export function adminRoutes(deps: AppDeps): Hono {
 
   // 一次性迁移:把现有缓存剧本复制进每个用户书架(列表隔离上线后让老用户保留旧剧本)。
   app.post("/migrate-library", async (c) => {
+    await adminJson(c, true);
     const result = await copyAllScriptsToAllUsers(store);
     await recordAction(store, c, "change-settings", `维护工具:复制现有剧本给所有用户(新增 ${result.added} 条)`);
     return c.json({ ok: true, ...result });
@@ -222,53 +209,44 @@ export function adminRoutes(deps: AppDeps): Hono {
 
   // 列表绝不返回密码哈希与盐
   app.get("/users", async (c) => {
-    const settings = await getSettings(store);
-    const users = await listUsers(store);
-    const annotateLimit = settings.defaultDailyLimit ?? config.dailyAnnotateLimit;
-    const analysisLimit = settings.analysisLimit ?? config.dailyAnalysisLimit;
-    const uploadLimit = settings.uploadLimit ?? config.dailyUploadLimit;
-    const result = await Promise.all(users.map(async (u) => {
+    const day = todayStr();
+    const [settings, users] = await Promise.all([getSettings(store), listUsers(store)]);
+    const global = {
+      annotate: settings.defaultDailyLimit ?? config.dailyAnnotateLimit,
+      analyze: settings.analysisLimit ?? config.dailyAnalysisLimit,
+      upload: settings.uploadLimit ?? config.dailyUploadLimit,
+      tts: settings.ttsDailyLimit ?? config.dailyTtsLimit,
+    };
+    const result = await mapUsage(users, async (u) => {
       const [usedToday, usedAnalysisToday, usedUploadToday] = await Promise.all([
-        getUsedToday(store, u.slug, "annotate"),
-        getUsedToday(store, u.slug, "analyze"),
-        getUsedToday(store, u.slug, "upload"),
+        getUsedToday(store, u.slug, "annotate", day),
+        getUsedToday(store, u.slug, "analyze", day),
+        getUsedToday(store, u.slug, "upload", day),
       ]);
+      const { slug, name, dailyLimit, analysisLimit, uploadLimit, isAdmin } = userToIdentity(u);
+      const effective = resolveEffectiveQuota(u, global);
       return {
-        slug: u.slug,
-        name: u.name,
-        dailyLimit: u.dailyLimit ?? null,
-        analysisLimit: u.analysisLimit ?? null,
-        uploadLimit: u.uploadLimit ?? null,
-        enabled: u.enabled,
-        isAdmin: u.isAdmin,
-        createdAt: u.createdAt,
-        usedToday,
-        usedAnalysisToday,
-        usedUploadToday,
-        effectiveLimit: u.dailyLimit ?? annotateLimit,
-        effectiveAnalysisLimit: u.analysisLimit ?? analysisLimit,
-        effectiveUploadLimit: u.uploadLimit ?? uploadLimit,
+        slug, name, dailyLimit, analysisLimit, uploadLimit, isAdmin,
+        enabled: u.enabled, createdAt: u.createdAt,
+        usedToday, usedAnalysisToday, usedUploadToday,
+        effectiveLimit: effective.annotate,
+        effectiveAnalysisLimit: effective.analyze,
+        effectiveUploadLimit: effective.upload,
       };
-    }));
+    });
     return c.json(result);
   });
 
   app.post("/users", async (c) => {
-    const body = await c.req.json().catch(() => ({}));
-    let limits;
-    try {
-      limits = userLimitPatch(body);
-    } catch (error) {
-      if (error instanceof AdminSettingsInputError) return c.json({ error: error.message }, 400);
-      throw error;
-    }
+    const body = await adminJson(c);
+    const limits = userLimitPatch(body);
     const result = await createUser(store, {
-      name: String(body.name ?? ""),
-      password: String(body.password ?? ""),
+      name: adminText(body.name),
+      password: adminText(body.password),
       dailyLimit: limits.dailyLimit ?? null,
       analysisLimit: limits.analysisLimit ?? null,
       uploadLimit: limits.uploadLimit ?? null,
-      isAdmin: Boolean(body.isAdmin),
+      isAdmin: "isAdmin" in body && parseAdminBoolean(body.isAdmin, "isAdmin"),
     });
     if ("error" in result) return c.json(result, 400);
     await recordAction(store, c, "manage-user", `新建 ${result.name}${result.isAdmin ? "(管理员)" : ""}`);
@@ -276,24 +254,15 @@ export function adminRoutes(deps: AppDeps): Hono {
   });
 
   app.put("/users/:slug", async (c) => {
-    const body = await c.req.json().catch(() => ({}));
-    const patch: {
-      dailyLimit?: number | null;
-      analysisLimit?: number | null;
-      uploadLimit?: number | null;
-      enabled?: boolean;
-      password?: string;
-      isAdmin?: boolean;
-    } = {};
-    try {
-      Object.assign(patch, userLimitPatch(body));
-    } catch (error) {
-      if (error instanceof AdminSettingsInputError) return c.json({ error: error.message }, 400);
-      throw error;
-    }
-    if ("enabled" in body) patch.enabled = Boolean(body.enabled);
-    if ("isAdmin" in body) patch.isAdmin = Boolean(body.isAdmin);
+    const body = await adminJson(c);
+    const patch: Parameters<typeof updateUser>[2] = userLimitPatch(body);
+    if (typeof body.name === "string") patch.name = body.name;
+    if ("enabled" in body) patch.enabled = parseAdminBoolean(body.enabled, "enabled");
+    if ("isAdmin" in body) patch.isAdmin = parseAdminBoolean(body.isAdmin, "isAdmin");
     if (typeof body.password === "string" && body.password) patch.password = body.password;
+    if (c.req.param("slug") === c.get("identity").slug && (patch.enabled === false || patch.isAdmin === false)) {
+      return c.json({ error: "不能停用当前账号或取消自己的管理员权限" }, 400);
+    }
     const user = await updateUser(store, c.req.param("slug"), patch);
     if (user === null) return c.json({ error: "用户不存在" }, 404);
     if ("error" in user) return c.json(user, 400);
@@ -302,6 +271,7 @@ export function adminRoutes(deps: AppDeps): Hono {
   });
 
   app.delete("/users/:slug", async (c) => {
+    if (c.req.param("slug") === c.get("identity").slug) return c.json({ error: "不能删除当前管理员账号" }, 400);
     const result = await deleteUser(store, c.req.param("slug"));
     if (result === null) return c.json({ error: "用户不存在" }, 404);
     if ("error" in result) return c.json(result, 400);

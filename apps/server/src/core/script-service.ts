@@ -6,13 +6,15 @@ import { articleUrl } from "./fetcher.ts";
 import { loadTags, tagKey, tagSummary } from "./tags.ts";
 import { coverKey, loadCover } from "./covers.ts";
 import { clutterKey } from "./clutter.ts";
-import { notifyScriptSaved } from "./script-events.ts";
-import { annMetaKey, hasCurrentAnnotationCacheForMeta } from "./annotation-cache.ts";
+import { invalidateLibraryReads, libraryReads, notifyScriptDeleted, notifyScriptSaved } from "./script-events.ts";
+import { annMetaKey, evictAnnotationMemo, hasCurrentAnnotationCacheForMeta } from "./annotation-cache.ts";
 import { listLibrary, removeIdFromAllLibraries } from "./library.ts";
 import { extractPageParts, PARSER_VERSION, parseArticle } from "./parser.ts";
+import { REVIEW_NAMESPACE, EVAL_REVIEW_NAMESPACE } from "./script-review.ts";
 import { loadScript, reparseStoredArticle } from "./script-loader.ts";
 import {
   buildScriptMeta,
+  evictScriptMeta,
   loadScriptMeta,
   scriptMetaKey,
   scriptMetaToBase,
@@ -22,7 +24,10 @@ import {
 import {
   assertScriptGenerationCurrent,
   captureScriptGeneration,
+  evictScriptDoc,
+  withScriptWrite,
   readCachedScriptDoc,
+  rememberScriptEpoch,
   ScriptUnavailableError,
   type ScriptGenerationToken,
   withCurrentScriptGeneration,
@@ -65,7 +70,7 @@ interface PreparedIngest {
 
 /** 先完成正文提取与解析；纯计算失败时不留下半份 article。 */
 async function prepareIngest(input: IngestInput): Promise<PreparedIngest> {
-  const parts = extractPageParts(input.fullHtml);
+  const parts = extractPageParts(input.fullHtml, input.id);
   if (!parts) throw new ArticleNotFoundError();
   const mergedRoles = [...new Set([...(parts.knownRoles ?? []), ...(input.knownRoles ?? [])])];
   const knownRoles = mergedRoles.length ? mergedRoles : undefined;
@@ -87,25 +92,45 @@ async function prepareIngest(input: IngestInput): Promise<PreparedIngest> {
     parts.articleHtml,
     knownRoles,
   );
+  if (!hasScriptBody(doc)) throw new ArticleNotFoundError();
   return { record, doc };
 }
 
-/** 只在最终落库时持有生命周期锁，使 article/script 与硬删除不会交错。 */
-function commitPreparedAtGeneration(
-  store: KVStore,
-  token: ScriptGenerationToken,
-  prepared: PreparedIngest,
-  signal?: AbortSignal,
-): Promise<ScriptDoc> {
-  return withCurrentScriptGeneration(store, token, async () => {
-    signal?.throwIfAborted();
-    await store.delete(scriptMetaKey(token.id)).catch(() => {});
-    await putJson(store, articleKey(token.id), prepared.record);
-    await putJson(store, scriptKey(token.id), prepared.doc);
-    await syncScriptMeta(store, prepared.doc);
-    notifyScriptSaved(store, token.id);
-    return prepared.doc;
-  });
+export function hasScriptBody(doc: ScriptDoc): boolean {
+  return doc.paragraphs.some(p => p.type !== "boundary" && p.type !== "image" && /[^\s\u200B-\u200D\uFEFF]/u.test(p.text));
+}
+
+/** 已持有写锁。刷新解析层失败时恢复原始层，二次失败则移除旧快照，让下次加载重建。 */
+async function persistPrepared(store: KVStore, { record, doc }: PreparedIngest, upload = false): Promise<void> {
+  const id = doc.id;
+  const previous = await store.get(articleKey(id));
+  const replacing = await store.get(scriptKey(id)) !== null;
+  await store.delete(scriptMetaKey(id));
+  evictScriptMeta(store, id);
+  await putJson(store, articleKey(id), record);
+  try {
+    await putJson(store, scriptKey(id), doc);
+  } catch (error) {
+    if (replacing) {
+      try {
+        if (previous === null) await store.delete(articleKey(id));
+        else await store.put(articleKey(id), previous);
+      } catch (rollbackError) {
+        console.error("[script] 原始层回滚失败，移除旧解析层", id, rollbackError);
+        await store.delete(scriptKey(id));
+        if (upload) throw new UploadCanonicalPersistedError(error);
+      }
+    } else if (upload) {
+      throw new UploadCanonicalPersistedError(error);
+    }
+    throw error;
+  } finally {
+    evictScriptDoc(store, id);
+    invalidateLibraryReads(store);
+  }
+  rememberScriptEpoch(store, doc);
+  await syncScriptMeta(store, doc);
+  notifyScriptSaved(store, id);
 }
 
 export async function ingestPage(store: KVStore, input: IngestInput): Promise<ScriptDoc> {
@@ -113,7 +138,14 @@ export async function ingestPage(store: KVStore, input: IngestInput): Promise<Sc
   return withExternalContentRefreshLock(store, token, undefined, async () => {
     await assertScriptGenerationCurrent(store, token);
     const prepared = await prepareIngest(input);
-    return commitPreparedAtGeneration(store, token, prepared);
+    if (input.source === "public-fetch") {
+      const result = await commitPreparedUnlessKept(store, token, prepared, existing => keepOverPublicFetch(existing, prepared.doc));
+      return result.doc;
+    }
+    return withScriptWrite(store, token.id, async () => {
+      await persistPrepared(store, prepared);
+      return prepared.doc;
+    }, token);
   });
 }
 
@@ -147,7 +179,7 @@ export function bookmarkletExtendsTruncated(existing: ScriptDoc, next: ScriptDoc
 
 /** 锁内读取当前共享版本;不调用 loadScript(它自己会拿同一把生命周期锁)。 */
 async function currentDocInLock(store: KVStore, id: string): Promise<ScriptDoc | null> {
-  const doc = await getJson<ScriptDoc>(store, scriptKey(id));
+  const doc = await readCachedScriptDoc(store, id);
   if (doc?.id === id && doc.parserVersion === PARSER_VERSION) return doc;
   const record = await getJson<ArticleRecord>(store, articleKey(id));
   if (!record) return doc?.id === id ? doc : null;
@@ -162,17 +194,13 @@ function commitPreparedUnlessKept(
   keep: (existing: ScriptDoc) => boolean,
   signal?: AbortSignal,
 ): Promise<GuardedIngestResult> {
-  return withCurrentScriptGeneration(store, token, async () => {
+  return withScriptWrite(store, token.id, async () => {
     signal?.throwIfAborted();
     const existing = await currentDocInLock(store, token.id);
-    if (existing && keep(existing)) return { doc: existing, written: false };
-    await store.delete(scriptMetaKey(token.id)).catch(() => {});
-    await putJson(store, articleKey(token.id), prepared.record);
-    await putJson(store, scriptKey(token.id), prepared.doc);
-    await syncScriptMeta(store, prepared.doc);
-    notifyScriptSaved(store, token.id);
+    if (existing && hasScriptBody(existing) && keep(existing)) return { doc: existing, written: false };
+    await persistPrepared(store, prepared);
     return { doc: prepared.doc, written: true };
-  });
+  }, token);
 }
 
 /**
@@ -210,23 +238,13 @@ export async function ingestUploadAtGeneration(
   input: IngestInput,
 ): Promise<UploadIngestResult> {
   if (input.id !== token.id) throw new ScriptUnavailableError();
-  return withCurrentScriptGeneration(store, token, async () => {
-    const existing = await getJson<ScriptDoc>(store, scriptKey(input.id));
-    if (existing?.id === input.id && existing.parserVersion === PARSER_VERSION) {
-      return { doc: existing, created: false };
-    }
-    const prepared = await prepareIngest(input);
-    await store.delete(scriptMetaKey(input.id)).catch(() => {});
-    await putJson(store, articleKey(input.id), prepared.record);
-    try {
-      await putJson(store, scriptKey(input.id), prepared.doc);
-    } catch (error) {
-      throw new UploadCanonicalPersistedError(error);
-    }
-    await syncScriptMeta(store, prepared.doc);
-    notifyScriptSaved(store, input.id);
+  const prepared = await prepareIngest(input);
+  return withScriptWrite(store, token.id, async () => {
+    const existing = await currentDocInLock(store, token.id);
+    if (existing && hasScriptBody(existing)) return { doc: existing, created: false };
+    await persistPrepared(store, prepared, true);
     return { doc: prepared.doc, created: true };
-  });
+  }, token);
 }
 
 /**
@@ -234,8 +252,14 @@ export async function ingestUploadAtGeneration(
  * 公开预览可能被截断,覆盖会改 contentHash、让全站已有标注与分析失配。
  * 只有管理员显式 overwrite 才能用公开版本替换它们。
  */
-const keepOverPublicFetch = (existing: ScriptDoc, overwrite?: boolean) =>
-  existing.source !== "public-fetch" && !overwrite;
+function keepOverPublicFetch(existing: ScriptDoc, next: ScriptDoc): boolean {
+  if (existing.source !== "public-fetch") return true;
+  if (!existing.maybeTruncated && next.maybeTruncated) return true;
+  const before = plainText(existing.paragraphs).length;
+  const after = plainText(next.paragraphs).length;
+  // 短篇也可能两版都命中预览启发式。保护缩短的预览和正文减少超过两成的版本。
+  return after < before && (next.maybeTruncated || after < before * 0.8);
+}
 
 /**
  * 公开版本入库(详情由玩家浏览器从爱Pia戏取回,见 fetcher.ts 的 articleDetailFromBrowser)。
@@ -245,14 +269,16 @@ export async function ingestPublicArticle(
   store: KVStore,
   id: string,
   load: () => Promise<{ html: string; upstreamTags: string[]; knownRoles?: string[] }>,
-  options: { signal?: AbortSignal; overwrite?: boolean } = {},
+  options: { signal?: AbortSignal; overwrite?: boolean; firstAdd?: boolean } = {},
 ): Promise<GuardedIngestResult> {
   const { signal } = options;
   const token = await captureScriptGeneration(store, id);
   return withExternalContentRefreshLock(store, token, signal, async () => {
     // 排队时可能已被管理员删除；在取详情前先拒绝旧代。已有受保护版本时不必再取。
     const current = await withCurrentScriptGeneration(store, token, () => currentDocInLock(store, id));
-    if (current && keepOverPublicFetch(current, options.overwrite)) return { doc: current, written: false };
+    if (current && hasScriptBody(current) && !options.overwrite && (options.firstAdd || current.source !== "public-fetch")) {
+      return { doc: current, written: false };
+    }
     const { html: fullHtml, upstreamTags, knownRoles } = await load();
 
     // DOM 提取与解析可能较慢，不应阻塞删除或其他短提交。
@@ -264,7 +290,7 @@ export async function ingestPublicArticle(
       store,
       token,
       prepared,
-      (existing) => keepOverPublicFetch(existing, options.overwrite),
+      (existing) => !options.overwrite && (options.firstAdd || keepOverPublicFetch(existing, prepared.doc)),
       signal,
     );
   });
@@ -307,12 +333,12 @@ async function loadScriptSummaryMeta(
 }
 
 /** 把一组剧本 id 汇总成列表项(轻量元数据索引 + 预扫命名空间键);跳过本体已不存在的 id,保持输入顺序。 */
-async function summarize(store: KVStore, ids: string[]): Promise<ScriptSummary[]> {
+async function summarize(store: KVStore, ids: string[], knownKeys?: string[]): Promise<ScriptSummary[]> {
   if (!ids.length) return [];
   // 并发预列 ann/script/tags/cover 目录索引:未打标/无标签/无封面的剧本零额外读取
   const [annKeys, scriptKeys, tagKeys, coverKeys] = await Promise.all([
     store.list("ann:"),
-    store.list("script:"),
+    knownKeys ?? store.list("script:"),
     store.list("tags:"),
     store.list("cover:"),
   ]);
@@ -357,8 +383,9 @@ async function summarize(store: KVStore, ids: string[]): Promise<ScriptSummary[]
 
 /** 全部缓存剧本(管理员后台审阅用),按抓取时间降序。 */
 export async function listAllScripts(store: KVStore): Promise<ScriptSummary[]> {
-  const ids = (await store.list("script:")).map((k) => k.slice("script:".length));
-  const list = await summarize(store, ids);
+  const keys = await store.list("script:");
+  const ids = keys.map((k) => k.slice("script:".length));
+  const list = await summarize(store, ids, keys);
   list.sort((a, b) => (a.fetchedAt < b.fetchedAt ? 1 : -1));
   return list;
 }
@@ -368,6 +395,20 @@ export async function listLibraryScripts(
   store: KVStore,
   slug: string,
 ): Promise<ScriptSummary[]> {
+  let reads = libraryReads.get(store);
+  if (!reads) libraryReads.set(store, reads = new Map());
+  let flight = reads.get(slug);
+  if (!flight) {
+    flight = readLibraryScripts(store, slug).finally(() => {
+      if (reads.get(slug) === flight) reads.delete(slug);
+    });
+    reads.set(slug, flight);
+  }
+  // 调用方可独立排序、修改嵌套进度和标签，不影响其他读者或摘要缓存。
+  return structuredClone(await flight);
+}
+
+async function readLibraryScripts(store: KVStore, slug: string): Promise<ScriptSummary[]> {
   const entries = await listLibrary(store, slug);
   const byId = new Map(entries.map((e) => [e.id, e]));
   const summaries = await summarize(store, entries.map((e) => e.id));
@@ -386,15 +427,21 @@ export async function listLibraryScripts(
 /** 彻底删除剧本本体:script + article + 标注 + 分析缓存,并清掉所有用户书架里的索引。 */
 export async function deleteScript(store: KVStore, id: string): Promise<void> {
   await withInvalidatedScriptLifecycle(store, id, async () => {
+    notifyScriptDeleted(store, id);
+    evictAnnotationMemo(store, id);
     // 先断开可重建源:若后续删除失败,最多暂留现有 script,不会被 article 复活。
     await store.delete(articleKey(id));
     await store.delete(scriptKey(id));
+    evictScriptDoc(store, id);
+    evictScriptMeta(store, id);
+    invalidateLibraryReads(store);
     await store.delete(scriptMetaKey(id));
     await store.delete(annMetaKey(id));
     for (const ns of [
       "ann",
       "an",
-      "an-review",
+      REVIEW_NAMESPACE,
+      EVAL_REVIEW_NAMESPACE,
       "analysis",
       "an-score",
       "an-aiprob",

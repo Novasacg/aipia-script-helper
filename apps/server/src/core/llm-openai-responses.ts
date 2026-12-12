@@ -1,5 +1,7 @@
+import { tokenCount } from "./llm-usage.ts";
 import type { AppConfig } from "../config.ts";
 import {
+  credentialScope,
   DEFAULT_FIRST_CHUNK_REPLY,
   formatFallbackKey,
   isResponsesFormatCompatibilityError,
@@ -13,7 +15,7 @@ import {
 } from "./llm-compat.ts";
 import { startWithFormatFallback } from "./llm-format-fallback.ts";
 import { createSseParser, LlmStreamInterruptedError, readUtf8Stream } from "./llm-stream.ts";
-import { createLlmDeadlineSignal, startLlmStream } from "./llm-transport.ts";
+import { createLlmDeadlineSignal, redactSecrets, startLlmStream } from "./llm-transport.ts";
 import { createTimingTracker } from "./llm-timing.ts";
 import type { LlmClient, LlmRequest, LlmResult, LlmUsage } from "./llm-types.ts";
 
@@ -30,7 +32,7 @@ export function createOpenAIResponsesClient(config: AppConfig): LlmClient {
       const timing = createTimingTracker(onDelta);
       const deadlineSignal = createLlmDeadlineSignal(req.signal);
       const res = await startResponsesWithFormatFallback(url, config, req, deadlineSignal);
-      return timing.finish(await readOpenAIResponsesStream(res, timing.onDelta, deadlineSignal));
+      return timing.finish(await readOpenAIResponsesStream(res, delta => timing.onDelta(delta), deadlineSignal, config.openaiCompatApiKey));
     },
   };
 }
@@ -81,19 +83,22 @@ async function startResponsesWithFormatFallback(
   req: LlmRequest,
   signal: AbortSignal,
 ): Promise<Response> {
+  const scope = await credentialScope(config.openaiCompatApiKey);
   const modes = ["json_schema", "json_object", "prompt"] as const;
-  const cacheKeyRejection = promptCacheKeyRejectionKey("responses", config.openaiCompatBaseUrl, config.model);
+  const cacheKeyRejection = promptCacheKeyRejectionKey("responses", config.openaiCompatBaseUrl, config.model, scope);
   const effortKey = reasoningEffortRejectionKey(
     "responses",
     config.openaiCompatBaseUrl,
     config.model,
     config.openaiReasoningEffort,
+    scope,
   );
-  const formatKey = formatFallbackKey("responses", config.openaiCompatBaseUrl, config.model, req.schema);
+  const formatKey = formatFallbackKey("responses", config.openaiCompatBaseUrl, config.model, req.schema, scope);
   return startWithPromptCacheKeyFallback(cacheKeyRejection, Boolean(req.cacheKey), (sendCacheKey) =>
     startWithReasoningEffortFallback(effortKey, (sendEffort) => startWithFormatFallback(modes, (mode) =>
       startLlmStream({
         url,
+        responseByteLimit: config.llmResponseByteLimit,
         body: JSON.stringify(buildOpenAIResponsesBody(config, req, mode, sendEffort, sendCacheKey)),
         headers: {
           authorization: `Bearer ${config.openaiCompatApiKey}`,
@@ -114,16 +119,16 @@ function readResponseUsage(usageJson: unknown): LlmUsage {
     input_tokens_details?: { cached_tokens?: number; cache_write_tokens?: number };
   };
   return {
-    inputTokens: usage?.input_tokens ?? 0,
-    outputTokens: usage?.output_tokens ?? 0,
-    cacheReadTokens: usage?.input_tokens_details?.cached_tokens ?? 0,
-    cacheWriteTokens: usage?.input_tokens_details?.cache_write_tokens ?? usage?.cache_creation_input_tokens ?? 0,
+    inputTokens: tokenCount(usage?.input_tokens),
+    outputTokens: tokenCount(usage?.output_tokens),
+    cacheReadTokens: tokenCount(usage?.input_tokens_details?.cached_tokens),
+    cacheWriteTokens: tokenCount(usage?.input_tokens_details?.cache_write_tokens ?? usage?.cache_creation_input_tokens),
   };
 }
 
 function extractOpenAIResponsesText(responseJson: unknown): string {
   const response = responseJson as { output_text?: unknown; output?: unknown };
-  if (typeof response?.output_text === "string") return response.output_text;
+  if (typeof response?.output_text === "string" && response.output_text.trim()) return response.output_text;
   const output = Array.isArray(response?.output) ? response.output : [];
   const parts: string[] = [];
   for (const item of output) {
@@ -161,28 +166,27 @@ function hasOpenAIResponsesRefusal(responseJson: unknown): boolean {
   return false;
 }
 
-function extractOpenAIResponsesError(json: unknown): string | null {
-  const value = json as {
-    type?: unknown;
-    error?: unknown;
-    message?: unknown;
-    response?: { error?: unknown; status?: unknown };
-  };
-  if (value?.type === "error") return "上游返回错误";
-  const error = value?.response?.status === "failed" ? value.response.error : null;
-  if (!error) return null;
-  if (typeof error === "string") return error;
-  const message = (error as { message?: unknown })?.message;
-  return typeof message === "string" && message.trim() ? message.trim() : JSON.stringify(error).slice(0, 300);
+// 未验证的状态、拒答原文和网关诊断不进入异常正文，避免旁路日志泄露凭据。
+function responseFailure(json: unknown, key: string): Error {
+  const value = json as { error?: unknown; message?: unknown; response?: { error?: unknown } };
+  const error = value?.response?.error ?? value?.error ?? value?.message;
+  const message = typeof error === "string" ? error : (error as { message?: unknown })?.message;
+  const detail = typeof message === "string" ? redactSecrets(message, key).slice(0, 300) : "";
+  return new Error("大模型 Responses 请求失败", { cause: detail });
 }
 
 async function readOpenAIResponsesStream(
   res: Response,
   onDelta?: (text: string) => void,
   signal?: AbortSignal,
+  apiKey = "",
 ): Promise<LlmResult> {
+  let raw = "";
+  let jsonBody: boolean | undefined;
   let fullText = "";
-  let refusalText = "";
+  // output_index / content_index 允许不同输出块交错到达。没有索引的中转按 done 分段。
+  let implicitIndex = 0;
+  const blocks = new Map<string, { output: number; content: number; delta: string; done?: string }>();
   let sawRefusal = false;
   let sawSse = false;
   let terminalType = "";
@@ -198,25 +202,34 @@ async function readOpenAIResponsesStream(
     } catch {
       throw new Error("大模型 Responses 返回了损坏的流式帧");
     }
-    const responseError = extractOpenAIResponsesError(json);
-    if (responseError) throw new Error(`LLM Responses 错误:${responseError}`);
-
-    const type = String((json as { type?: unknown }).type ?? event.event);
-    if (type === "response.output_text.delta") {
-      const delta = (json as { delta?: unknown }).delta;
-      if (typeof delta === "string" && delta) {
-        fullText += delta;
-        onDelta?.(delta);
+    raw = "";
+    const frame = json as {
+      type?: string; delta?: unknown; text?: unknown; output_index?: number; content_index?: number;
+      response?: { status?: string }; error?: unknown;
+    };
+    const type = frame?.type ?? event.event;
+    if (type === "error" || type === "response.failed" || frame?.error || frame?.response?.status === "failed") {
+      throw responseFailure(frame, apiKey);
+    }
+    if (type === "response.output_text.delta" || type === "response.output_text.done") {
+      const output = Number.isSafeInteger(frame.output_index) ? frame.output_index! : 0;
+      const implicit = frame.output_index == null && frame.content_index == null;
+      const content = implicit ? implicitIndex : Number.isSafeInteger(frame.content_index) ? frame.content_index! : 0;
+      const key = output + ":" + content;
+      const block = blocks.get(key) ?? { output, content, delta: "" };
+      blocks.set(key, block);
+      if (type === "response.output_text.delta") {
+        if (typeof frame.delta === "string" && frame.delta) {
+          block.delta += frame.delta;
+          onDelta?.(frame.delta);
+        }
+      } else {
+        if (typeof frame.text === "string" && frame.text.trim()) block.done = frame.text;
+        if (implicit) implicitIndex++;
       }
     } else if (type === "response.refusal.delta" || type === "response.refusal.done") {
       sawRefusal = true;
-      const value = json as { delta?: unknown; refusal?: unknown };
-      const delta = type === "response.refusal.delta" ? value.delta : value.refusal;
-      if (typeof delta === "string" && delta) refusalText += delta;
-    } else if (type === "response.output_text.done") {
-      const text = (json as { text?: unknown }).text;
-      if (!fullText && typeof text === "string") fullText = text;
-    } else if (type === "response.completed" || type === "response.incomplete" || type === "response.failed") {
+    } else if (type === "response.completed" || type === "response.incomplete") {
       if (terminalType && terminalType !== type) {
         throw new Error(`大模型 Responses 返回了冲突终态:${terminalType}/${type}`);
       }
@@ -224,14 +237,15 @@ async function readOpenAIResponsesStream(
       finalResponse = (json as { response?: unknown }).response;
       const responseUsage = (finalResponse as { usage?: unknown } | undefined)?.usage;
       if (responseUsage) usage = readResponseUsage(responseUsage);
-      if (!fullText) fullText = extractOpenAIResponsesText(finalResponse);
+      const text = extractOpenAIResponsesText(finalResponse);
+      if (text.trim()) fullText = text;
     }
   });
 
-  let raw = "";
   await readUtf8Stream(res.body!, (text) => {
-    raw += text;
-    parser.push(text);
+    if (jsonBody === undefined && text.trimStart()) jsonBody = text.trimStart().startsWith("{");
+    if (!sawSse) raw += text;
+    if (!jsonBody) parser.push(text);
   }, signal);
   parser.finish();
 
@@ -247,26 +261,30 @@ async function readOpenAIResponsesStream(
       const responseUsage = (finalResponse as { usage?: unknown } | undefined)?.usage;
       if (responseUsage) usage = readResponseUsage(responseUsage);
     } catch {
-      // 非 SSE 且非 JSON 的响应会在下游 JSON.parse 处暴露,这里不吞正文。
-      fullText = raw;
+      throw new LlmStreamInterruptedError("大模型 Responses 未返回有效响应");
     }
   }
 
-  if (sawRefusal || refusalText || hasOpenAIResponsesRefusal(finalResponse)) {
+  if (sawSse && !fullText) {
+    fullText = [...blocks.values()]
+      .sort((a, b) => a.output - b.output || a.content - b.content)
+      .map(block => block.done ?? block.delta).join("");
+  }
+  if (sawRefusal || hasOpenAIResponsesRefusal(finalResponse)) {
     throw new Error("大模型 Responses 拒绝响应");
   }
   if (!terminalType) throw new LlmStreamInterruptedError("大模型 Responses 流意外中断:未收到终态事件");
-  if (terminalType === "response.failed") throw new Error("大模型 Responses 请求失败");
+  if (terminalType === "response.failed") throw responseFailure(finalResponse, apiKey);
   const status = openAIResponsesStatus(finalResponse);
   const serviceTier = reportedServiceTier((finalResponse as { service_tier?: unknown } | null)?.service_tier);
   if (terminalType === "response.completed") {
-    if (status && status !== "completed") throw new Error(`大模型 Responses 终态不一致:${status}`);
+    if (status && status !== "completed") throw new Error("大模型 Responses 终态不一致");
     return { text: fullText, truncated: false, usage, serviceTier };
   }
-  if (status && status !== "incomplete") throw new Error(`大模型 Responses 终态不一致:${status}`);
+  if (status && status !== "incomplete") throw new Error("大模型 Responses 终态不一致");
   const incompleteReason = openAIResponsesIncompleteReason(finalResponse);
   if (incompleteReason !== "max_output_tokens" && incompleteReason !== "max_tokens") {
-    throw new Error(`大模型 Responses 非正常不完整:${incompleteReason || "unknown"}`);
+    throw new Error("大模型 Responses 非正常不完整");
   }
   const truncated = true;
   return { text: truncated ? null : fullText, truncated, usage, serviceTier };

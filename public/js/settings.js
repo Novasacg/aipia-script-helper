@@ -1,4 +1,4 @@
-import { getReaderToken, setReaderToken } from "./session.js?v=3";
+import { getReaderToken, setReaderToken } from "./session.js?v=4";
 
 const memStore = new Map();
 
@@ -54,11 +54,20 @@ function readPersonal(key, fallback) {
   return get(readingPrefix + key, null) ?? (ownsLegacyReading ? get("pia." + key, fallback) : fallback);
 }
 
-export const getMyRoles = (scriptId) => readPersonal(`myRoles.${scriptId}`, []);
+export function getMyRoles(scriptId) {
+  const roles = readPersonal(`myRoles.${scriptId}`, []);
+  return Array.isArray(roles) ? roles.filter(role => typeof role === "string" && role) : [];
+}
 export const setMyRoles = (scriptId, roles) => set(readingPrefix + `myRoles.${scriptId}`, roles);
 
-export const getAnnPrefs = () =>
-  get("pia.annPrefs", { performance: true, scene: true, subtext: true, collapsed: false });
+export function getAnnPrefs() {
+  const prefs = get("pia.annPrefs", null);
+  const defaults = { performance: true, scene: true, subtext: true, collapsed: false };
+  for (const key of Object.keys(defaults)) {
+    if (typeof prefs?.[key] === "boolean") defaults[key] = prefs[key];
+  }
+  return defaults;
+}
 export const setAnnPrefs = (prefs) => set("pia.annPrefs", prefs);
 
 /** 宽屏右侧分析栏是否展开(窄屏是按需弹出的面板,不记忆) */
