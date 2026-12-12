@@ -2,7 +2,10 @@ import { tokenSignature } from "./session.js?v=4";
 import { api } from "./api.js?v=44";
 import { getToken } from "./settings.js?v=10";
 import { appendStatusBadges, bookFace, clearFailedCovers, updateCover } from "./book-cover.js?v=6";
-import * as shelfFilter from "./library-filter.js?v=6";
+import * as shelfFilter from "./library-filter.js?v=7";
+import { createProgressSync, parseTimeMs, validReadPos } from "./progress-sync.js?v=1";
+
+export { validReadPos };
 
 const SHELF_CACHE_KEY = "pia.shelfCache.v1";
 const SHELF_CACHE_META_KEY = "pia.shelfCacheMeta";
@@ -64,23 +67,57 @@ export function scriptRef(input) {
   return null;
 }
 
-export function validReadPos(pos) {
-  return pos && Number.isInteger(pos.i) && pos.i >= 0 && Number.isInteger(pos.p) && pos.p >= 0 && pos.p <= 100
-    ? { i: pos.i, p: pos.p }
-    : null;
+function sameStringArray(a, b) {
+  if (a === b) return true;
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function sameTags(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.era === b.era && a.subEra === b.subEra && sameStringArray(a.genres, b.genres);
+}
+
+function sameLibraryItem(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.id === b.id &&
+    a.title === b.title &&
+    a.source === b.source &&
+    a.dialogueCount === b.dialogueCount &&
+    Boolean(a.hasAnnotations) === Boolean(b.hasAnnotations) &&
+    Boolean(a.maybeTruncated) === Boolean(b.maybeTruncated) &&
+    a.cover === b.cover &&
+    a.addedAt === b.addedAt &&
+    a.lastReadAt === b.lastReadAt &&
+    (a.readPos?.i ?? null) === (b.readPos?.i ?? null) &&
+    (a.readPos?.p ?? null) === (b.readPos?.p ?? null) &&
+    sameStringArray(a.roleNames, b.roleNames) &&
+    sameTags(a.tags, b.tags);
+}
+
+function sameLibraryList(a, b) {
+  if (a === b) return true;
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (!sameLibraryItem(a[i], b[i])) return false;
+  }
+  return true;
 }
 
 export function createShelf({
-  $, on, appState, currentScriptId, currentView, clearCurrent, setView, showStatus, isAbortError, fetchScript, openFromLibrary, openOnboarding, syncChipFade,
+  $, on, appState, currentScriptId, flushCurrentProgress, currentView, clearCurrent, setView, showStatus, isAbortError, fetchScript, openFromLibrary, openOnboarding, syncChipFade,
 }) {
   const loadingRows = Array.from($("script-list").children);
   let listRequestSeq = 0;
   let coversDuringListRequest = null;
-  let progressDuringListRequest = null;
   let sortedItems = null;
   let sortedSource = null;
   let listedItems = [];
   const renderedRows = new Map();
+  const searchTextCache = new WeakMap();
   let libraryItems = null; // 最近一次拉到的书架;null = 还没加载
   let libraryStatus = "loading"; // loading | error | ready
   let libraryError = "";
@@ -243,246 +280,43 @@ export function createShelf({
   let shelfManaging = false;
   const shelfPicked = new Set();
 
-  /* ── 云端阅读状态(最近阅读时间 + 阅读位置):完全存于服务端书架,内存仅做乐观更新与同页防乱序 ── */
-  const cloudReading = new Map(); // id -> { lastReadAt: string | null, readPos: { i, p } | null }
-  const pendingProgress = new Map();
-  const unsyncedProgress = new Map(); // id -> { readPos, lastReadAt, seq }
-  const confirmedProgressSeq = new Map(); // id -> highest server-confirmed seq in this page session
-  const progressClientSession = (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function")
-    ? crypto.randomUUID().slice(0, 16)
-    : `p-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-  const progressSeqs = new Map(); // id -> monotonic seq in this page session
+  /* ── 云端阅读状态(最近阅读时间 + 阅读位置):由 progress-sync 独立维护 ── */
   let lastListSyncAt = 0;
-
-  const parseTimeMs = (iso) => (typeof iso === "string" && iso ? Date.parse(iso) || 0 : 0);
-
-  function readPosOf(id) {
-    const rec = cloudReading.get(String(id));
-    if (rec) return rec.readPos;
-    const item = libraryItems?.find((entry) => String(entry.id) === String(id));
-    return validReadPos(item?.readPos);
-  }
-
-  function lastReadMsOf(item) {
-    const rec = cloudReading.get(String(item.id));
-    return parseTimeMs(rec?.lastReadAt ?? item.lastReadAt);
-  }
+  const progressSync = createProgressSync({
+    api,
+    appState,
+    getToken,
+    getLibraryItems: () => libraryItems,
+    currentScriptId,
+    onItemReadingApplied(key, nextRec, { lastReadChanged }) {
+      if (lastReadChanged) sortedItems = null;
+      const item = libraryItems?.find((entry) => String(entry.id) === key);
+      if (item) {
+        if (nextRec.lastReadAt) item.lastReadAt = nextRec.lastReadAt;
+        else delete item.lastReadAt;
+        if (nextRec.readPos) item.readPos = nextRec.readPos;
+        else delete item.readPos;
+        invalidateShelfEtag();
+      }
+    },
+  });
+  const {
+    readPosOf,
+    lastReadMsOf,
+    applyReadingToLibraryItem,
+    syncFromList: syncCloudReadingFromList,
+    clearFor: clearCloudReadingFor,
+    snapshotOf,
+    hasLocalProgress,
+    hasUnsyncedProgress,
+    hasUnconfirmedProgress,
+    retryUnconfirmedProgress,
+    retryPendingProgress,
+    saveCloudProgress,
+  } = progressSync;
 
   function activityMsOf(item) {
     return Math.max(lastReadMsOf(item), parseTimeMs(item.addedAt));
-  }
-
-  function applyReadingToLibraryItem(id, { lastReadAt, readPos }) {
-    const key = String(id);
-    const prev = cloudReading.get(key);
-    const nextRec = {
-      lastReadAt: lastReadAt !== undefined ? (typeof lastReadAt === "string" && lastReadAt ? lastReadAt : null) : (prev?.lastReadAt ?? null),
-      readPos: readPos !== undefined ? validReadPos(readPos) : (prev?.readPos ?? null),
-    };
-    if (prev?.lastReadAt !== nextRec.lastReadAt) sortedItems = null;
-    cloudReading.set(key, nextRec);
-    progressDuringListRequest?.set(key, nextRec);
-    const item = libraryItems?.find((entry) => String(entry.id) === key);
-    if (item) {
-      if (nextRec.lastReadAt) item.lastReadAt = nextRec.lastReadAt;
-      else delete item.lastReadAt;
-      if (nextRec.readPos) item.readPos = nextRec.readPos;
-      else delete item.readPos;
-      invalidateShelfEtag();
-    }
-    return nextRec;
-  }
-
-  function syncCloudReadingFromList(list) {
-    const keepIds = new Set();
-    const activeId = currentScriptId() ? String(currentScriptId()) : "";
-    let patched = false;
-    for (const item of list) {
-      const key = String(item.id);
-      keepIds.add(key);
-      const pending = progressDuringListRequest?.get(key) ?? pendingProgress.get(key) ?? unsyncedProgress.get(key);
-      if (pending) {
-        // 刚保存的进度还在发往云端:保留本页较新值,避免较早出发的列表响应把界面闪回旧进度
-        if (pending.lastReadAt) item.lastReadAt = pending.lastReadAt;
-        else delete item.lastReadAt;
-        if (pending.readPos) item.readPos = pending.readPos;
-        else delete item.readPos;
-        cloudReading.set(key, { lastReadAt: pending.lastReadAt, readPos: pending.readPos });
-        patched = true;
-        continue;
-      }
-      const existing = cloudReading.get(key);
-      const serverReadAt = typeof item.lastReadAt === "string" && item.lastReadAt ? item.lastReadAt : null;
-      const serverPos = validReadPos(item.readPos);
-      if (activeId && key === activeId && existing && parseTimeMs(existing.lastReadAt) > parseTimeMs(serverReadAt)) {
-        // 启动并行预取时 GET /api/scripts/:id 可能先于旧的 GET /api/scripts 返回:保留更新的打开时间
-        item.lastReadAt = existing.lastReadAt;
-        if (existing.readPos) item.readPos = existing.readPos;
-        patched = true;
-        continue;
-      }
-      cloudReading.set(key, { lastReadAt: serverReadAt, readPos: serverPos });
-    }
-    for (const key of Array.from(cloudReading.keys())) {
-      if (!keepIds.has(key) && !pendingProgress.has(key) && key !== activeId) {
-        cloudReading.delete(key);
-      }
-    }
-    return patched;
-  }
-
-  function clearCloudReadingFor(ids) {
-    for (const rawId of ids) {
-      const key = String(rawId);
-      cloudReading.delete(key);
-      progressDuringListRequest?.delete(key);
-      pendingProgress.delete(key);
-      unsyncedProgress.delete(key);
-      confirmedProgressSeq.delete(key);
-    }
-  }
-
-  function snapshotOf(full) {
-    const key = String(full.id);
-    const rec = cloudReading.get(key);
-    const readPos = rec?.readPos ?? validReadPos(full.readPos);
-    const lastReadAt = rec?.lastReadAt ?? (typeof full.lastReadAt === "string" && full.lastReadAt ? full.lastReadAt : undefined);
-    return {
-      id: full.id,
-      ...(typeof full.addedAt === "string" && full.addedAt ? { addedAt: full.addedAt } : {}),
-      ...(lastReadAt ? { lastReadAt } : {}),
-      ...(readPos ? { readPos } : {}),
-    };
-  }
-
-  function maybeClearPending(key, state) {
-    const cur = pendingProgress.get(key);
-    if (cur === state && !cur.inFlight && cur.keepaliveInFlight === 0 && !cur.queued && cur.settledSeq >= cur.seq) {
-      pendingProgress.delete(key);
-    }
-  }
-
-  function markProgressConfirmed(key, seq) {
-    confirmedProgressSeq.set(key, Math.max(confirmedProgressSeq.get(key) ?? 0, seq));
-    const unsynced = unsyncedProgress.get(key);
-    if (unsynced && seq >= unsynced.seq) unsyncedProgress.delete(key);
-  }
-
-  function markProgressFailed(key, seq, pos, lastReadAt) {
-    // 已有更新序号落盘或已发出更新进度时,丢弃过期失败记录,避免联网重试把进度倒退
-    if (seq <= (confirmedProgressSeq.get(key) ?? 0)) return;
-    if (seq < (progressSeqs.get(key) ?? 0)) return;
-    const prev = unsyncedProgress.get(key);
-    if (!prev || seq >= prev.seq) unsyncedProgress.set(key, { readPos: pos, lastReadAt, seq });
-  }
-
-  function hasUnsyncedProgress(id) {
-    return unsyncedProgress.has(String(id));
-  }
-
-  function hasUnconfirmedProgress(id) {
-    const key = String(id);
-    if (unsyncedProgress.has(key)) return true;
-    const pending = pendingProgress.get(key);
-    if (!pending) return false;
-    // 最新序号已通过 keepalive 发出时不再重复触发(例如 goLibrary -> clearCurrent 连续调用)
-    if (pending.keepaliveSeq >= pending.seq) return false;
-    return Boolean(pending.inFlight || pending.queued || pending.seq > (confirmedProgressSeq.get(key) ?? 0));
-  }
-
-  function retryPendingProgress() {
-    if (!appState.readerUnlocked || !getToken() || !unsyncedProgress.size) return;
-    for (const [key, entry] of Array.from(unsyncedProgress.entries())) {
-      if (entry.seq !== progressSeqs.get(key) || entry.seq <= (confirmedProgressSeq.get(key) ?? 0)) {
-        unsyncedProgress.delete(key);
-        continue;
-      }
-      if (pendingProgress.has(key)) continue;
-      saveCloudProgress(key, entry.readPos);
-    }
-  }
-
-  function saveCloudProgress(id, pos, { keepalive = false } = {}) {
-    const clean = validReadPos(pos);
-    if (!clean || !appState.readerUnlocked || !getToken()) return;
-    const key = String(id);
-    let state = pendingProgress.get(key);
-    // 一次位置变更只分配一个序号。离线重发、离页 keepalive 均沿用它。
-    const last = state ?? unsyncedProgress.get(key);
-    const retry = last && last.seq === progressSeqs.get(key) &&
-      last.readPos.i === clean.i && last.readPos.p === clean.p;
-    if (retry && state && (!keepalive || state.keepaliveSeq === state.seq)) return;
-    const seq = retry ? last.seq : (progressSeqs.get(key) ?? 0) + 1;
-    progressSeqs.set(key, seq);
-    unsyncedProgress.delete(key);
-    const nowIso = retry ? last.lastReadAt : new Date().toISOString();
-    applyReadingToLibraryItem(key, { lastReadAt: nowIso, readPos: clean });
-
-    if (!state) {
-      state = { seq: 0, settledSeq: 0, keepaliveSeq: 0, inFlight: false, keepaliveInFlight: 0, queued: null, readPos: clean, lastReadAt: nowIso };
-      pendingProgress.set(key, state);
-    }
-    state.seq = seq;
-    state.readPos = clean;
-    state.lastReadAt = nowIso;
-    const payload = (targetPos, targetSeq) => ({
-      ...targetPos,
-      clientSession: progressClientSession,
-      clientSeq: targetSeq,
-    });
-
-    if (keepalive) {
-      // 返回书架 / 切后台 / 关闭页面时用 keepalive 直发,不等前序请求排队,确保云端落盘
-      state.queued = null;
-      state.keepaliveSeq = seq;
-      state.keepaliveInFlight += 1;
-      void api.saveReadProgress(key, payload(clean, seq), { keepalive: true }).then((res) => {
-        if (res?.ok) markProgressConfirmed(key, seq);
-        const cur = pendingProgress.get(key);
-        if (cur === state && cur.seq === seq && res?.ok) {
-          applyReadingToLibraryItem(key, { lastReadAt: res.lastReadAt ?? nowIso, readPos: res.readPos ?? clean });
-        }
-      }).catch(() => {
-        if (pendingProgress.get(key) === state) markProgressFailed(key, seq, clean, nowIso);
-      }).finally(() => {
-        state.keepaliveInFlight = Math.max(0, state.keepaliveInFlight - 1);
-        state.settledSeq = Math.max(state.settledSeq, seq);
-        maybeClearPending(key, state);
-      });
-      return;
-    }
-
-    if (state.inFlight) {
-      state.queued = clean;
-      return;
-    }
-    state.inFlight = true;
-    const pump = async (targetPos, targetSeq) => {
-      try {
-        const res = await api.saveReadProgress(key, payload(targetPos, targetSeq));
-        if (res?.ok) markProgressConfirmed(key, targetSeq);
-        const cur = pendingProgress.get(key);
-        if (cur === state && cur.seq === targetSeq && res?.ok) {
-          applyReadingToLibraryItem(key, { lastReadAt: res.lastReadAt ?? cur.lastReadAt, readPos: res.readPos ?? targetPos });
-        }
-      } catch {
-        if (pendingProgress.get(key) === state) markProgressFailed(key, targetSeq, targetPos, state.lastReadAt);
-        /* 离线或偶发网络波动不打断阅读;网络恢复或离页时自动重发 */
-      }
-      const cur = pendingProgress.get(key);
-      state.settledSeq = Math.max(state.settledSeq, targetSeq);
-      if (cur !== state) return;
-      if (cur.queued) {
-        const nextPos = cur.queued;
-        const nextSeq = cur.seq;
-        cur.queued = null;
-        await pump(nextPos, nextSeq);
-        return;
-      }
-      cur.inFlight = false;
-      maybeClearPending(key, state);
-    };
-    void pump(clean, seq);
   }
 
   /** 最近打开或刚加入书架的排最前(与服务端 listLibrary 排序规则一致) */
@@ -502,18 +336,23 @@ export function createShelf({
     return sortedItems;
   }
 
+  function searchHaystackOf(item, vocab) {
+    const cached = searchTextCache.get(item);
+    if (cached && cached.vocab === vocab && cached.tags === item.tags) return cached.text;
+    const roles = Array.isArray(item.roleNames) ? item.roleNames.join(" ") : "";
+    const text = `${item.title}\0${item.id}\0${roles}\0${shelfFilter.tagText(item.tags)}`.toLowerCase();
+    searchTextCache.set(item, { vocab, tags: item.tags, text });
+    return text;
+  }
+
   /** 只按搜索框过滤(不含分类筛选):支持剧名、本号、角色名和标签 */
   function librarySearchMatches(query, ref) {
     const items = sortedLibrary();
     if (!query) return items;
     if (ref) return items.filter((item) => String(item.id) === ref.id);
     const q = query.toLowerCase();
-    return items.filter((item) =>
-      item.title.toLowerCase().includes(q) ||
-      String(item.id).includes(q) ||
-      (Array.isArray(item.roleNames) && item.roleNames.some((r) => String(r).toLowerCase().includes(q))) ||
-      shelfFilter.tagText(item.tags).toLowerCase().includes(q),
-    );
+    const vocab = shelfFilter.vocabulary();
+    return items.filter((item) => searchHaystackOf(item, vocab).includes(q));
   }
 
   /** 搜索 + 分类筛选;本号/链接精确查找不受筛选影响 */
@@ -690,22 +529,34 @@ export function createShelf({
       if (!query) return empty(`没有「${shelfFilter.filterLabel()}」的剧本`, [clear]);
       return empty("没有匹配的剧本", [clear, ["清空搜索", () => { $("script-url").value = ""; renderLibrary(); $("script-url").focus(); }]]);
     }
-    const syncLimit = focusedIndex >= 0
+    const FOCUS_SYNC_CAP = 120;
+    const focusedId = focusedRow?.dataset.id ?? null;
+    const syncLimit = focusedIndex >= 0 && focusedIndex < FOCUS_SYNC_CAP
       ? Math.min(items.length, Math.max(INITIAL_RENDER_BATCH, focusedIndex + 12))
       : Math.min(items.length, INITIAL_RENDER_BATCH);
     const frag = document.createDocumentFragment();
     for (let i = 0; i < syncLimit; i++) frag.append(libraryRow(items[i], i));
     ul.append(frag);
     syncCovers(items, ul);
-    if (focusedRow) {
-      const rows = [...ul.children];
-      const row = rows.find((li) => li.dataset.id === focusedRow.dataset.id)
-        ?? rows[Math.min(focusedIndex, rows.length - 1)];
-      if (row) {
-        (row.querySelector(focusPart) ?? row.querySelector(".grow"))?.focus({ preventScroll: true });
-      } else {
-        $("script-url")?.focus({ preventScroll: true });
+    let pendingFocusRestore = false;
+    const tryRestoreRowFocus = (isFinal) => {
+      if (!focusedId) return true;
+      const byId = renderedRows.get(focusedId);
+      const targetRow = byId ?? (isFinal || ul.children.length > focusedIndex
+        ? ul.children[Math.min(focusedIndex, ul.children.length - 1)]
+        : null);
+      if (targetRow) {
+        (targetRow.querySelector(focusPart) ?? targetRow.querySelector(".grow"))?.focus({ preventScroll: true });
+        return true;
       }
+      if (isFinal) {
+        $("script-url")?.focus({ preventScroll: true });
+        return true;
+      }
+      return false;
+    };
+    if (focusedRow) {
+      pendingFocusRestore = !tryRestoreRowFocus(syncLimit >= items.length);
     }
     const wantScrollY = typeof restoreScrollY === "number" && restoreScrollY > 0 ? restoreScrollY : null;
     let restorePending = wantScrollY !== null;
@@ -750,8 +601,16 @@ export function createShelf({
         ul.append(batchFrag);
         coverSync?.observeRows(added);
         offset = end;
-        applyRestoreScroll(offset >= items.length);
-        if (offset < items.length) renderFrame = requestAnimationFrame(appendNextChunk);
+        const isFinal = offset >= items.length;
+        if (pendingFocusRestore) {
+          if (document.activeElement && document.activeElement !== document.body && !ul.contains(document.activeElement)) {
+            pendingFocusRestore = false;
+          } else if (tryRestoreRowFocus(isFinal)) {
+            pendingFocusRestore = false;
+          }
+        }
+        applyRestoreScroll(isFinal);
+        if (!isFinal) renderFrame = requestAnimationFrame(appendNextChunk);
       };
       renderFrame = requestAnimationFrame(appendNextChunk);
     }
@@ -992,7 +851,8 @@ export function createShelf({
         const ids = chunk.map((entry) => entry.id);
         const res = await api.restoreScripts(ids, chunk);
         if (Array.isArray(res?.restored)) restoredIds.push(...res.restored);
-        else if (res?.ok !== false) restoredIds.push(...ids);
+        else if (res?.ok === true) restoredIds.push(...ids);
+        else throw new Error("服务器返回数据不完整");
       }
       if (restoredIds.length === 0) {
         showStatus(singleTitle ? `《${singleTitle}》已被彻底删除，无法放回书架` : "所选剧本已被彻底删除，无法放回书架", true);
@@ -1030,7 +890,8 @@ export function createShelf({
         for (const id of chunk) attempted.add(id);
         const result = await api.removeScripts(chunk);
         if (Array.isArray(result?.removed)) removedIds.push(...result.removed);
-        else if (result?.ok !== false) removedIds.push(...chunk);
+        else if (result?.ok === true) removedIds.push(...chunk);
+        else removeErr = new Error("请稍后重试");
         if (result?.ok === false || result?.failed?.length || (result?.removed && result.removed.length !== chunk.length)) removeErr = new Error("请稍后重试");
       }
     } catch (err) {
@@ -1058,7 +919,11 @@ export function createShelf({
       return;
     }
     const openId = currentScriptId();
-    if (openId && removedIds.includes(openId)) clearCurrent({ clearHash: true });
+    if (openId && removedIds.includes(openId)) {
+      clearCurrent({ clearHash: true, skipProgressFlush: true });
+      appState.enteredFromLibrary = false;
+      setView("library");
+    }
     clearCloudReadingFor(removedIds);
     const gone = new Set(removedIds);
     const removedItems = items.filter((item) => gone.has(item.id));
@@ -1088,6 +953,15 @@ export function createShelf({
   let listAbort = null;
   let pendingList = null;
   const findItem = (id) => libraryItems?.find((item) => String(item.id) === String(id));
+
+  function updateItemTags(id, tags) {
+    const item = findItem(id);
+    if (!item) return;
+    item.tags = tags;
+    searchTextCache.delete(item);
+    shelfFilter.invalidateCounts?.(libraryItems);
+    invalidateShelfEtag();
+  }
 
   // 直链和添加后的首次打开常与列表并发。后台等已有请求完成，仅在旧快照缺本时再补取。
   async function ensureListed(id) {
@@ -1123,8 +997,7 @@ export function createShelf({
     const ctrl = new AbortController();
     listAbort = ctrl;
     const requestSeq = ++listRequestSeq;
-    const recentProgress = new Map();
-    progressDuringListRequest = recentProgress;
+    const recentProgress = progressSync.beginListRequestTracking();
     const recentCovers = new Map();
     coversDuringListRequest = recentCovers;
     const isCurrentRequest = () => appState.readerUnlocked && requestSeq === listRequestSeq;
@@ -1173,7 +1046,7 @@ export function createShelf({
       if (syncCloudReadingFromList(next)) locallyPatched = true;
       const persistEtag = locallyPatched ? "" : nextEtag;
       const hadItems = Boolean(libraryItems);
-      const changed = !hadItems || JSON.stringify(next) !== JSON.stringify(libraryItems);
+      const changed = !hadItems || !sameLibraryList(next, libraryItems);
       cachedListEtag = persistEtag;
       if (!changed) {
         scheduleShelfCacheSave(libraryItems, persistEtag, 0);
@@ -1199,13 +1072,14 @@ export function createShelf({
       }
       if (!quiet) showStatus(`加载书架失败:${err.message}`);
     } finally {
-      if (progressDuringListRequest === recentProgress) progressDuringListRequest = null;
+      progressSync.endListRequestTracking(recentProgress);
       if (coversDuringListRequest === recentCovers) coversDuringListRequest = null;
     }
   }
 
   /** 移出书架不再弹确认框:立刻生效,提示里给「撤销」(保留移出前的阅读进度与排序) */
   async function removeFromShelf(item) {
+    if (currentScriptId() === item.id) flushCurrentProgress?.();
     const snapshot = snapshotOf(libraryItems?.find(entry => entry.id === item.id) ?? item);
     try {
       await api.deleteScript(item.id);
@@ -1214,7 +1088,7 @@ export function createShelf({
       return;
     }
     if (currentScriptId() === item.id) {
-      clearCurrent({ clearHash: true });
+      clearCurrent({ clearHash: true, skipProgressFlush: true });
       appState.enteredFromLibrary = false;
       setView("library");
     }
@@ -1283,11 +1157,7 @@ export function createShelf({
     libraryStatus = "loading";
     libraryError = "";
     shelfRemoving = false;
-    cloudReading.clear();
-    pendingProgress.clear();
-    unsyncedProgress.clear();
-    confirmedProgressSeq.clear();
-    progressSeqs.clear();
+    progressSync.clearAll();
     lastListSyncAt = 0;
     setShelfManaging(false);
     $("script-list").replaceChildren();
@@ -1346,7 +1216,8 @@ export function createShelf({
       $("script-url").focus();
     });
     let omniInputFrame = 0;
-    on("script-url", "oninput", () => {
+    let omniComposing = false;
+    const scheduleOmniRender = () => {
       shelfActivitySeq++;
       if ((libraryItems?.length ?? 0) <= 80) {
         renderLibrary();
@@ -1357,6 +1228,16 @@ export function createShelf({
         omniInputFrame = 0;
         renderLibrary();
       });
+    };
+    const omniInput = $("script-url");
+    omniInput?.addEventListener("compositionstart", () => { omniComposing = true; });
+    omniInput?.addEventListener("compositionend", () => {
+      omniComposing = false;
+      scheduleOmniRender();
+    });
+    on("script-url", "oninput", (event) => {
+      if (omniComposing || event?.isComposing) return;
+      scheduleOmniRender();
     });
     on("btn-refresh-list", "onclick", async () => {
       const button = $("btn-refresh-list");
@@ -1423,12 +1304,12 @@ export function createShelf({
       coverSync?.pause();
     },
     bindControls, clearSession, hydrateCache, renderLibrary, refreshList, libraryMatches, syncOmni,
-    hasLocalProgress: id => pendingProgress.has(String(id)) || unsyncedProgress.has(String(id)),
-    readPosOf, saveCloudProgress, hasUnsyncedProgress, hasUnconfirmedProgress, applyReadingToLibraryItem, removeFromShelf, loadTagVocabulary,
+    hasLocalProgress,
+    readPosOf, saveCloudProgress, hasUnsyncedProgress, hasUnconfirmedProgress, retryUnconfirmedProgress, applyReadingToLibraryItem, removeFromShelf, loadTagVocabulary,
     readFilterFromUrl: shelfFilter.readFilterFromUrl,
     cachedEtag: () => cachedListEtag,
     hasHydratedItems: () => hydratedFromCache && Array.isArray(libraryItems),
-    findItem, ensureListed,
+    findItem, updateItemTags, ensureListed,
     get lastSyncAt() { return lastListSyncAt; },
     get activitySeq() { return shelfActivitySeq; },
     get managing() { return shelfManaging; },

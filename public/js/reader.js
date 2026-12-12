@@ -33,9 +33,15 @@ export function renderScript(container, doc) {
   const mainRoles = doc.roles.filter((r) => !r.voiceEffect);
   const roleCh = Math.min(4, Math.max(2, ...(mainRoles.length ? mainRoles : doc.roles).map((r) => nameLen(r.name))));
   container.style.setProperty("--role-w", `${roleCh}em`);
-  // 制作信息(编剧/CV 名单、版权、招募群等)只在显示层收进一行可展开的折叠;段落和编号不变
+  // 制作信息(编剧/CV 名单、版权、招募群等)只在显示层收进一行可展开的折叠;段落和编号不变。
+  // ranges 已按起始段号升序且互不重叠，用游标推进将查找复杂度从 O(P × R) 降为 O(P + R)。
   const clutterRanges = Array.isArray(doc.clutter?.ranges) ? doc.clutter.ranges : [];
-  const rangeOf = (index) => clutterRanges.find((r) => index >= r.start && index <= r.end) ?? null;
+  let clutterCursor = 0;
+  const rangeOf = (index) => {
+    while (clutterCursor < clutterRanges.length && clutterRanges[clutterCursor].end < index) clutterCursor++;
+    const cur = clutterRanges[clutterCursor];
+    return cur && index >= cur.start && index <= cur.end ? cur : null;
+  };
   const cues = document.createElement("ol");
   cues.className = "script-cues";
   cues.setAttribute("role", "list");
@@ -254,13 +260,16 @@ function cuePill(className, label, text) {
 }
 
 /** 应用"我的角色"高亮,返回命中的台词元素数组供「我的下一句」O(log N) 二分检索 */
-export function applyMyRoles(container, myRoles) {
+export function applyMyRoles(container, myRoles, lineEls = null) {
   const mineSet = new Set(myRoles);
   const mineLines = [];
-  for (const el of container.querySelectorAll(".dialogue")) {
+  const list = lineEls ? lineEls.values() : container.querySelectorAll(".dialogue");
+  for (const el of list) {
     const mine = mineSet.has(el.dataset.role);
-    el.classList.toggle("mine", mine);
-    el.parentElement?.classList.toggle("is-mine", mine);
+    if (el.classList.contains("mine") !== mine) {
+      el.classList.toggle("mine", mine);
+      el.parentElement?.classList.toggle("is-mine", mine);
+    }
     if (mine) mineLines.push(el);
   }
   document.body.classList.toggle("has-mine", mineLines.length > 0);

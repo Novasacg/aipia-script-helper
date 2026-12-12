@@ -146,20 +146,33 @@ export function studioRoutes(env: StudioEnv, runner: StudioRunner): Hono<AppEnv>
   const exportSummary = ({ timeline: _timeline, ...rest }: StudioExport) => rest;
 
   app.get("/", async (c) => {
-    const projects = [];
-    for (const key of await store.list("studio:")) {
-      const project = await getJson<StudioProject>(store, key);
-      if (project?.v !== 1) continue;
-      const job = await loadJob(store, project.scriptId);
-      projects.push({
-        scriptId: project.scriptId,
-        title: project.title,
-        createdBy: project.createdBy,
-        updatedAt: project.updatedAt,
-        stats: project.stats,
-        job: job ? { state: job.state, done: job.done, total: job.total } : null,
-      });
-    }
+    const keys = await store.list("studio:");
+    const projects: Array<{
+      scriptId: string;
+      title: string;
+      createdBy: string;
+      updatedAt: string;
+      stats: StudioProject["stats"];
+      job: { state: string; done: number; total: number } | null;
+    }> = [];
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < keys.length) {
+        const key = keys[cursor++]!;
+        const project = await getJson<StudioProject>(store, key);
+        if (project?.v !== 1) continue;
+        const job = await loadJob(store, project.scriptId);
+        projects.push({
+          scriptId: project.scriptId,
+          title: project.title,
+          createdBy: project.createdBy,
+          updatedAt: project.updatedAt,
+          stats: project.stats,
+          job: job ? { state: job.state, done: job.done, total: job.total } : null,
+        });
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(24, keys.length) }, worker));
     projects.sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1));
     return c.json({ projects });
   });
@@ -199,13 +212,18 @@ export function studioRoutes(env: StudioEnv, runner: StudioRunner): Hono<AppEnv>
   app.get("/:id", async (c) => {
     const ctx = await open(c.req.param("id"));
     if (!ctx) return notFound(c);
-    const job = await loadJob(store, ctx.doc.id);
+    // 在并行读取逐句状态前捕获 changeSeq，确保读取期间落盘的新变更仍会被下一次增量轮询捕获。
+    const { changeSeq } = studioChanges(store, ctx.doc.id);
+    const [job, dirSnap, lines, exportsList] = await Promise.all([
+      loadJob(store, ctx.doc.id),
+      ctx.directed ? env.director.cachedSnapshot(ctx.doc, ctx.directConfig) : Promise.resolve(null),
+      loadLines(store, ctx.doc.id),
+      listExports(env, ctx.doc.id),
+    ]);
     const status = runner.status(ctx.doc.id);
     const inflight = new Set(runner.inflight(ctx.doc.id));
-    const { changeSeq } = studioChanges(store, ctx.doc.id);
-    const direction = ctx.directed ? await env.director.progress(ctx.doc, ctx.directConfig) : null;
-    const lines = await loadLines(store, ctx.doc.id);
-    const resolved = await resolveAll(env, ctx, lines);
+    const direction = dirSnap?.progress ?? null;
+    const resolved = await resolveAll(env, ctx, lines, dirSnap?.directions);
     const known = new Set(ctx.lines.map((sl) => sl.pid));
     const library = ctx.ttsConfig.ttsVoiceLibrary;
     return c.json({
@@ -228,7 +246,7 @@ export function studioRoutes(env: StudioEnv, runner: StudioRunner): Hono<AppEnv>
       lines: resolved.map(row => lineView(row, inflight)),
       orphans: [...lines.values()].filter((l) => !known.has(l.pid)).map((l) => ({ pid: l.pid, takes: l.takes.length })),
       job: job ? { ...job, ...status } : null,
-      exports: (await listExports(env, ctx.doc.id)).map(exportSummary),
+      exports: exportsList.map(exportSummary),
     });
   });
 
@@ -331,6 +349,10 @@ export function studioRoutes(env: StudioEnv, runner: StudioRunner): Hono<AppEnv>
     const skipped: string[] = [];
     for (const pid of pids) {
       changed.push(await updateLine(store, ctx.doc.id, pid, (line) => {
+        const prevLocked = line.locked;
+        const prevOverrides = JSON.stringify(line.overrides);
+        const prevError = line.error;
+        const prevErrorKey = line.errorKey;
         if (input.locked === false) line.locked = false;
         if (!line.locked) {
           if (input.clear === true) line.overrides = {};
@@ -338,6 +360,14 @@ export function studioRoutes(env: StudioEnv, runner: StudioRunner): Hono<AppEnv>
           if (input.clear === true || patch !== undefined) { delete line.error; delete line.errorKey; }
         } else if (input.clear === true || patch !== undefined) skipped.push(pid);
         if (input.locked === true) line.locked = true;
+        if (
+          line.locked === prevLocked &&
+          JSON.stringify(line.overrides) === prevOverrides &&
+          line.error === prevError &&
+          line.errorKey === prevErrorKey
+        ) {
+          return false;
+        }
       }, ctx.generation));
     }
     return c.json({ lines: changed, skipped });

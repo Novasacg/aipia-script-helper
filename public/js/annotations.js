@@ -13,9 +13,19 @@ function getAnnotationBar(lineEl) {
   return bar?.classList.contains("ann-bar") ? bar : null;
 }
 
-function isFoldedByMode(lineEl) {
-  return document.body.classList.contains("ann-collapsed") ||
-    (document.body.classList.contains("has-mine") && !lineEl.classList.contains("mine"));
+function readBodyFoldFlags() {
+  const body = document.body.classList;
+  return {
+    collapsed: body.contains("ann-collapsed"),
+    hasMine: body.contains("has-mine"),
+    showPerf: !body.contains("hide-performance"),
+    showScene: !body.contains("hide-scene"),
+    showSub: !body.contains("hide-subtext"),
+  };
+}
+
+function isFoldedByMode(lineEl, flags = readBodyFoldFlags()) {
+  return flags.collapsed || (flags.hasMine && !lineEl.classList.contains("mine"));
 }
 
 const INTERACTIVE = "a[href], button, input, select, textarea, summary, label, [contenteditable='true']";
@@ -68,47 +78,59 @@ function ensureDelegatedToggle(lineEl) {
 
 const FOLD_ATTRS = ["role", "tabindex", "aria-expanded", "aria-controls", "aria-description", "title"];
 
-/** 清掉折叠开关留在台词行上的属性(展开态、重新标注前用) */
+/** 清掉折叠开关留在台词行上的属性(展开态、重新标注前用)；未设置过时直接跳过以减少 DOM 写入 */
 export function clearLineToggle(lineEl) {
+  if (lineEl.dataset.annFold !== "true" && !lineEl.classList.contains("ann-foldable")) return;
   for (const name of FOLD_ATTRS) lineEl.removeAttribute(name);
   delete lineEl.dataset.annFold;
   lineEl.classList.remove("ann-foldable", "ann-open");
 }
 
-function hasVisibleAnnotation(bar) {
-  const body = document.body.classList;
-  return (bar.classList.contains("has-perf") && !body.contains("hide-performance")) ||
-    (bar.classList.contains("has-scene") && !body.contains("hide-scene")) ||
-    (bar.classList.contains("has-sub") && !body.contains("hide-subtext"));
+function hasVisibleAnnotation(bar, flags) {
+  return (flags.showPerf && bar.classList.contains("has-perf")) ||
+    (flags.showScene && bar.classList.contains("has-scene")) ||
+    (flags.showSub && bar.classList.contains("has-sub"));
 }
 
-function syncAnnotationToggle(lineEl) {
+function syncAnnotationToggle(lineEl, flags = readBodyFoldFlags()) {
+  if (!lineEl.classList.contains("has-ann")) {
+    clearLineToggle(lineEl);
+    return;
+  }
   const bar = getAnnotationBar(lineEl);
-  const available = lineEl.classList.contains("has-ann") && Boolean(bar) && hasVisibleAnnotation(bar);
-  if (!available || !isFoldedByMode(lineEl)) {
+  if (!bar || !hasVisibleAnnotation(bar, flags) || !isFoldedByMode(lineEl, flags)) {
     clearLineToggle(lineEl);
     return;
   }
   const expanded = bar.classList.contains("pinned");
-  lineEl.dataset.annFold = "true";
-  lineEl.classList.add("ann-foldable");
-  lineEl.classList.toggle("ann-open", expanded);
-  lineEl.setAttribute("role", "button");
-  lineEl.tabIndex = 0;
-  lineEl.setAttribute("aria-expanded", String(expanded));
-  lineEl.setAttribute("aria-controls", ensureBarId(bar));
-  const hint = expanded ? "点击收起这句的标注" : "点击展开这句的标注";
-  lineEl.setAttribute("aria-description", hint);
-  lineEl.removeAttribute("title"); // 操作说明由 aria-description 提供。
+  const expandedStr = String(expanded);
+  const wasFoldable = lineEl.dataset.annFold === "true";
+  if (!wasFoldable) {
+    lineEl.dataset.annFold = "true";
+    lineEl.classList.add("ann-foldable");
+    lineEl.setAttribute("role", "button");
+    lineEl.tabIndex = 0;
+    lineEl.setAttribute("aria-controls", ensureBarId(bar));
+    if (lineEl.hasAttribute("title")) lineEl.removeAttribute("title");
+  }
+  if (!wasFoldable || lineEl.getAttribute("aria-expanded") !== expandedStr) {
+    lineEl.classList.toggle("ann-open", expanded);
+    lineEl.setAttribute("aria-expanded", expandedStr);
+    lineEl.setAttribute("aria-description", expanded ? "点击收起这句的标注" : "点击展开这句的标注");
+  }
 }
 
-/** 按全局折叠、我的角色和单行 pinned 状态同步台词行的折叠开关。 */
+/** 按全局折叠、我的角色和单行 pinned 状态差量同步台词行的折叠开关。 */
 export function syncAnnotationToggles(root = document) {
+  const flags = readBodyFoldFlags();
   if (root instanceof Element && root.classList.contains("dialogue")) {
-    syncAnnotationToggle(root);
+    syncAnnotationToggle(root, flags);
     return;
   }
-  for (const lineEl of root.querySelectorAll(".dialogue")) syncAnnotationToggle(lineEl);
+  const lines = root && typeof root[Symbol.iterator] === "function"
+    ? root
+    : (root instanceof Document ? (document.getElementById("reader") ?? root) : root).querySelectorAll(".dialogue.has-ann, .dialogue.ann-foldable");
+  for (const lineEl of lines) syncAnnotationToggle(lineEl, flags);
 }
 
 const QUOTE_SPAN_RE = /“[^”]+”|「[^」]+」/gu;
@@ -184,11 +206,13 @@ function performanceCues(item, lineEl) {
   const cues = [];
   if (item.entry === "cut") cues.push({ text: "抢话", cls: "ann-cue ann-cue-cut", title: "紧接上一句抢话，不留空" });
   else if (item.entry === "beat") cues.push({ text: "停一拍", cls: "ann-cue ann-cue-beat", title: "留一拍空当再开口" });
-  const stage = stageCueText(lineEl);
-  if (item.distance === "whisper" && !WHISPER_STAGE_RE.test(stage)) {
-    cues.push({ text: "耳语", cls: "ann-cue ann-cue-dist", title: "压成耳语音量" });
-  } else if (item.distance === "far" && !FAR_STAGE_RE.test(stage)) {
-    cues.push({ text: "远喊", cls: "ann-cue ann-cue-dist", title: "隔着距离放声喊" });
+  if (item.distance === "whisper" || item.distance === "far") {
+    const stage = stageCueText(lineEl);
+    if (item.distance === "whisper" && !WHISPER_STAGE_RE.test(stage)) {
+      cues.push({ text: "耳语", cls: "ann-cue ann-cue-dist", title: "压成耳语音量" });
+    } else if (item.distance === "far" && !FAR_STAGE_RE.test(stage)) {
+      cues.push({ text: "远喊", cls: "ann-cue ann-cue-dist", title: "隔着距离放声喊" });
+    }
   }
   return cues;
 }
@@ -245,7 +269,8 @@ export function applyAnnotations(lineEls, items) {
     touched.push(lineEl);
   }
   // 流式上屏每条标注都会调一次本函数;只同步受影响的行,全量扫是 O(n²)
-  for (const lineEl of touched) syncAnnotationToggle(lineEl);
+  const flags = readBodyFoldFlags();
+  for (const lineEl of touched) syncAnnotationToggle(lineEl, flags);
 }
 
 /**

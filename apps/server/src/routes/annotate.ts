@@ -30,7 +30,7 @@ import { consumeQuota, refundQuota } from "../core/quota.ts";
 import { loadScript } from "../core/script-service.ts";
 import { isCurrentScriptGeneration, scriptSnapshotEpoch, ScriptUnavailableError, type ScriptGenerationToken } from "../core/script-lifecycle.ts";
 import { effectiveConfig } from "../core/settings.ts";
-import { annotationView } from "../http/views.ts";
+import { annotationView, annotationViewJson } from "../http/views.ts";
 import type { KVStore } from "../storage/types.ts";
 import type { AnnotationDoc, AnnotationItem, ScriptDoc } from "../types.ts";
 import type { Identity } from "../core/users.ts";
@@ -392,6 +392,9 @@ export function annotateRoutes(deps: AppDeps, jobs: AnnotationJobRegistry): Hono
     const running = job ? runningView(job, c.get("identity")) : undefined;
     if (!ann && !running) return c.json({ error: "尚未生成标注" }, 404);
     // 后台任务进行中:附带进度与内存中已生成的新条目,前端据此直接展示新内容并接回流
+    if (!running && ann) {
+      return c.body(annotationViewJson(ann), 200, { "content-type": "application/json; charset=utf-8" });
+    }
     const view = ann ? annotationView(ann) : { items: {}, skipped: [], complete: false };
     return c.json(running ? { ...view, running } : view);
   });

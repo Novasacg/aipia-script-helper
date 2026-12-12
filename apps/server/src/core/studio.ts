@@ -551,12 +551,21 @@ export async function loadLine(store: KVStore, id: string, pid: string): Promise
   return line;
 }
 
+const STUDIO_LINE_READ_CONCURRENCY = 24;
+
 export async function loadLines(store: KVStore, id: string): Promise<Map<string, StudioLine>> {
+  const keys = await store.list(linePrefix(id));
   const lines = new Map<string, StudioLine>();
-  for (const key of await store.list(linePrefix(id))) {
-    const line = await getJson<StudioLine>(store, key);
-    if (line?.pid) { normalizeSelection(line); lines.set(line.pid, line); }
-  }
+  if (!keys.length) return lines;
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < keys.length) {
+      const key = keys[cursor++]!;
+      const line = await getJson<StudioLine>(store, key);
+      if (line?.pid) { normalizeSelection(line); lines.set(line.pid, line); }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(STUDIO_LINE_READ_CONCURRENCY, keys.length) }, worker));
   return lines;
 }
 
@@ -973,8 +982,13 @@ export interface ResolvedLine {
 }
 
 /** 整本每句的生效请求、状态和句前停顿;导演说戏只读已排好的,不发请求 */
-export async function resolveAll(env: Pick<StudioEnv, "director">, ctx: StudioContext, lines: Map<string, StudioLine>): Promise<ResolvedLine[]> {
-  const directions = ctx.directed ? await env.director.cachedDirections(ctx.doc, ctx.directConfig) : new Map<number, LineDirection>();
+export async function resolveAll(
+  env: Pick<StudioEnv, "director">,
+  ctx: StudioContext,
+  lines: Map<string, StudioLine>,
+  prefetchedDirections?: Map<number, LineDirection>,
+): Promise<ResolvedLine[]> {
+  const directions = prefetchedDirections ?? (ctx.directed ? await env.director.cachedDirections(ctx.doc, ctx.directConfig) : new Map<number, LineDirection>());
   const out: ResolvedLine[] = [];
   let prev: SpeakableLine | null = null;
   for (const sl of ctx.lines) {

@@ -3,8 +3,8 @@ import { HttpError, readJsonResponse } from "./http.js?v=2";
 import { initThemeToggle } from "./theme.js?v=7";
 import { askConfirm, closeModal, trapFocus } from "./dialog.js?v=6";
 import { changedFields, createAdminUi, escapeHtml, formatLimit, formatLimitValue, parseLimitText, validateLimitInput } from "./admin-ui.js?v=6";
-import { createAdminScripts } from "./admin-scripts.js?v=7";
-import { createAdminTts } from "./admin-tts.js?v=7";
+import { createAdminScripts } from "./admin-scripts.js?v=8";
+import { createAdminTts } from "./admin-tts.js?v=8";
 import { createAdminUsers } from "./admin-users.js?v=6";
 
 const $ = (id) => document.getElementById(id);

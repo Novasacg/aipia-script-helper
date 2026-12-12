@@ -1,4 +1,4 @@
-import type { KVStore } from "./types.ts";
+import { notifyStoreKeyMutated, type KVStore } from "./types.ts";
 import { containsKey, keysWithPrefix } from "./sorted-keys.ts";
 
 export interface CachedStoreOptions {
@@ -32,6 +32,7 @@ const DEFAULT_MAX_ENTRIES = 12_000;
 const DEFAULT_MAX_ENTRY_BYTES = 2 * 1024 * 1024;
 const DEFAULT_SMALL_MAX_BYTES = 16 * 1024 * 1024;
 const DEFAULT_SMALL_ENTRY_BYTES = 8 * 1024;
+const NEGATIVE_SCRIPT_TTL_MS = 5_000;
 
 function namespaceOf(keyOrPrefix: string): string {
   const idx = keyOrPrefix.indexOf(":");
@@ -82,9 +83,31 @@ export class CachedStore implements KVStore {
     this.namespaceTtlMs = options.namespaceTtlMs ?? {};
   }
 
-  private expiryFor(ns: string): number {
+  private expiryFor(ns: string, value?: string | null): number {
     const ttl = this.namespaceTtlMs[ns];
-    return ttl && ttl > 0 ? Date.now() + ttl : Infinity;
+    const configured = ttl && ttl > 0 ? Date.now() + ttl : Infinity;
+    if (value === null && (ns === "script" || ns === "article")) {
+      return Math.min(configured, Date.now() + NEGATIVE_SCRIPT_TTL_MS);
+    }
+    return configured;
+  }
+
+  /** 返回某命名空间当前已缓存条目中最早的过期时间，供上层派生响应缓存收紧 TTL、避免叠加陈旧窗口。 */
+  earliestNamespaceExpiry(ns: string): number {
+    const prefix = `${ns}:`;
+    const now = Date.now();
+    let earliest = Infinity;
+    for (const [key, entry] of this.smallValues) {
+      if (key.startsWith(prefix) && entry.expiresAt > now && entry.expiresAt < earliest) {
+        earliest = entry.expiresAt;
+      }
+    }
+    for (const [key, entry] of this.largeValues) {
+      if (key.startsWith(prefix) && entry.expiresAt > now && entry.expiresAt < earliest) {
+        earliest = entry.expiresAt;
+      }
+    }
+    return earliest;
   }
 
   private invalidateList(ns: string, putKey?: string): void {
@@ -114,7 +137,7 @@ export class CachedStore implements KVStore {
     const bytes = approxBytes(value);
     if (bytes > this.maxEntryBytes) return;
     const ns = namespaceOf(key);
-    const entry: ValueEntry = { value, bytes, expiresAt: this.expiryFor(ns) };
+    const entry: ValueEntry = { value, bytes, expiresAt: this.expiryFor(ns, value) };
     if (bytes <= this.smallEntryBytes && bytes <= this.smallMaxBytes) {
       this.smallValues.set(key, entry);
       this.smallBytes += bytes;
@@ -211,6 +234,7 @@ export class CachedStore implements KVStore {
       const current = this.writes.get(key);
       this.writes.delete(key);
       if (ok && current === marker) this.setCachedValue(key, value);
+      if (ok) notifyStoreKeyMutated(this, key);
     }
   }
 

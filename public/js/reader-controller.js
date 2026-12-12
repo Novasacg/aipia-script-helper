@@ -1,14 +1,15 @@
 import { cleanDescription } from "./http.js?v=2";
 import { HttpError, annotateSSE, api, watchAnnotationSSE } from "./api.js?v=44";
 import { getMyRoles, getRoleSpeeds, getRoleVoices, getToken, setMyRoles } from "./settings.js?v=10";
-import { validReadPos } from "./shelf.js?v=21";
+import { validReadPos } from "./progress-sync.js?v=1";
+import { createReadingPosition } from "./reading-position.js?v=1";
 import {
   applyAnnPrefsState, applyAnnotations, clearLineToggle, initAnnotationControls, setLinePlayer, syncAnnotationToggles,
-} from "./annotations.js?v=24";
-import { applyMyRoles, renderScript } from "./reader.js?v=20";
+} from "./annotations.js?v=25";
+import { applyMyRoles, renderScript } from "./reader.js?v=21";
 import { renderRoleChips, roleColor } from "./roles.js?v=4";
 import { initReaderBold, initReaderFontSize } from "./reader-font.js?v=6";
-import { createAnalysisPanel } from "./analysis-panel.js?v=20";
+import { createAnalysisPanel } from "./analysis-panel.js?v=21";
 import { annotationsChanged, handleTtsKey, isSpeakable, playFrom, refreshLinePlayer, stopLineAudio, toggleLine } from "./tts.js?v=41";
 import { createBgmPlayer } from "./bgm.js?v=6";
 
@@ -53,7 +54,7 @@ class AnnotationServerError extends Error {}
 export function createReaderController({
   $, on, appState, readerScope, shelf, currentView, setView, showStatus,
   closePopover, bindPopover, menuAction, refreshMe, isAbortError, isMissingError,
-  settle, prefersReducedMotion, syncChipFade,
+  settle, prefersReducedMotion, syncChipFade, ensureReaderFonts,
 }) {
   const readerState = {
     current: null,
@@ -63,16 +64,45 @@ export function createReaderController({
     annotationProgressHideTimer: null,
     annStatus: "none",
     annotationItems: {},
+    bulkReveal: null,
+    bgmTimer: 0,
     titleObserver: null,
     posSaveTimer: null,
     mineScrollTimer: null,
-    nextMineFrame: 0,
-    readMeterFrame: 0,
+    scrollUiFrame: 0,
+    scrollUiNeedsMeter: false,
+    scrollUiNeedsMine: false,
     backgroundHintShown: false,
+  };
+
+  const scrollUiCache = {
+    meterHidden: null,
+    meterScale: "",
+    navHidden: null,
+    prevHidden: null,
+    nextHidden: null,
+    hasNextMine: null,
+    nextDot: "",
+    nextCount: null,
   };
 
   const isReaderCurrent = (readerToken) =>
     readerScope.isCurrent(readerToken) && readerState.current?.readerToken === readerToken;
+
+  const readingPos = createReadingPosition({
+    $,
+    appState,
+    readerState,
+    isReaderCurrent,
+    currentView,
+    getToken,
+    shelf,
+    showStatus,
+    prefersReducedMotion,
+  });
+  const readingLineY = readingPos.readingLineY;
+  const topBlock = readingPos.topBlock;
+  const flushReadingPos = readingPos.flush;
 
   const analysis = createAnalysisPanel({
     $, on, readerState, readerScope, isReaderCurrent, isAbortError, isMissingError,
@@ -99,23 +129,116 @@ export function createReaderController({
     reader.append(empty);
   }
 
-  function updateReadMeter() {
-    readerState.readMeterFrame = 0;
-    const meter = $("read-meter");
-    if (!readerState.current || currentView() !== "reader" || scrollY <= 4) {
-      meter.hidden = true;
-      return;
+  function flushScrollUi() {
+    if (readerState.scrollUiFrame) {
+      cancelAnimationFrame(readerState.scrollUiFrame);
+      readerState.scrollUiFrame = 0;
     }
-    const max = document.documentElement.scrollHeight - innerHeight;
-    meter.hidden = max <= 20;
-    if (!meter.hidden && !cssScrollTimeline) {
-      meter.firstElementChild.style.transform = `scaleX(${Math.min(1, Math.max(0, scrollY / max))})`;
+    const doMeter = readerState.scrollUiNeedsMeter;
+    const doMine = readerState.scrollUiNeedsMine;
+    readerState.scrollUiNeedsMeter = false;
+    readerState.scrollUiNeedsMine = false;
+    const inReader = Boolean(readerState.current) && currentView() === "reader";
+
+    // 先批量读取布局，再做差量 DOM 写入，避免滚动帧内读写交替触发回流。
+    let meterHidden = true;
+    let meterScale = "";
+    if (doMeter) {
+      if (inReader && scrollY > 4) {
+        const max = document.documentElement.scrollHeight - innerHeight;
+        meterHidden = max <= 20;
+        if (!meterHidden && !cssScrollTimeline) {
+          meterScale = `scaleX(${Math.min(1, Math.max(0, scrollY / max))})`;
+        }
+      }
+    }
+
+    let mineAny = false;
+    let mineNext = null;
+    let minePrev = null;
+    let mineTotal = 0;
+    if (doMine) {
+      const active = inReader && document.body.classList.contains("has-mine");
+      const lines = active ? getMineLines() : [];
+      mineTotal = lines.length;
+      if (mineTotal) {
+        const y = readingLineY();
+        mineNext = findMine(1, lines, y);
+        minePrev = findMine(-1, lines, y);
+        mineAny = Boolean(mineNext || minePrev);
+      }
+    }
+
+    if (doMeter) {
+      const meter = $("read-meter");
+      if (meter) {
+        if (scrollUiCache.meterHidden !== meterHidden) {
+          meter.hidden = meterHidden;
+          scrollUiCache.meterHidden = meterHidden;
+        }
+        if (!meterHidden && !cssScrollTimeline && scrollUiCache.meterScale !== meterScale) {
+          meter.firstElementChild.style.transform = meterScale;
+          scrollUiCache.meterScale = meterScale;
+        }
+      }
+    }
+
+    if (doMine) {
+      const nav = $("mine-nav");
+      const prevBtn = $("prev-mine");
+      const btn = $("next-mine");
+      const countEl = $("next-mine-count");
+      const navHidden = !mineAny;
+      const prevHidden = !minePrev;
+      const nextHidden = !mineNext;
+      if (nav && scrollUiCache.navHidden !== navHidden) {
+        nav.hidden = navHidden;
+        scrollUiCache.navHidden = navHidden;
+      }
+      if (prevBtn && scrollUiCache.prevHidden !== prevHidden) {
+        prevBtn.hidden = prevHidden;
+        scrollUiCache.prevHidden = prevHidden;
+      }
+      if (btn && scrollUiCache.nextHidden !== nextHidden) {
+        btn.hidden = nextHidden;
+        scrollUiCache.nextHidden = nextHidden;
+      }
+      if (scrollUiCache.hasNextMine !== mineAny) {
+        document.body.classList.toggle("has-next-mine", mineAny);
+        scrollUiCache.hasNextMine = mineAny;
+      }
+      if (mineNext) {
+        const dot = mineNext.line.style.color || "var(--accent)";
+        if (btn && scrollUiCache.nextDot !== dot) {
+          btn.style.setProperty("--dot", dot);
+          scrollUiCache.nextDot = dot;
+        }
+        const countText = mineNext.index >= 0 && mineTotal > 1 ? `${mineNext.index + 1}/${mineTotal}` : "";
+        if (countEl && scrollUiCache.nextCount !== countText) {
+          countEl.textContent = countText;
+          scrollUiCache.nextCount = countText;
+        }
+      } else if (countEl && scrollUiCache.nextCount !== "") {
+        countEl.textContent = "";
+        scrollUiCache.nextCount = "";
+      }
     }
   }
 
+  function scheduleScrollUi({ meter = false, mine = false } = {}) {
+    if (meter) readerState.scrollUiNeedsMeter = true;
+    if (mine) readerState.scrollUiNeedsMine = true;
+    if (readerState.scrollUiFrame) return;
+    readerState.scrollUiFrame = requestAnimationFrame(flushScrollUi);
+  }
+
+  function updateReadMeter() {
+    readerState.scrollUiNeedsMeter = true;
+    flushScrollUi();
+  }
+
   function scheduleReadMeter() {
-    if (readerState.readMeterFrame) return;
-    readerState.readMeterFrame = requestAnimationFrame(updateReadMeter);
+    scheduleScrollUi({ meter: true });
   }
 
   let descriptionFrame = 0;
@@ -142,17 +265,25 @@ export function createReaderController({
     if (text) measureDescription();
   }
 
-  function clearCurrent({ clearHash = false } = {}) {
-    flushReadingPos({ keepalive: true });
+  function clearCurrent({ clearHash = false, skipProgressFlush = false } = {}) {
+    if (!skipProgressFlush) flushReadingPos({ keepalive: true });
+    readingPos.disposeDocument();
     stopLineAudio();
     for (const dialog of document.querySelectorAll("dialog[open]#outline-dialog, dialog[open].voice-dialog, dialog[open].tag-dialog")) {
       dialog.close();
     }
     clearTimeout(readerState.mineScrollTimer);
-    if (readerState.readMeterFrame) {
-      cancelAnimationFrame(readerState.readMeterFrame);
-      readerState.readMeterFrame = 0;
+    if (readerState.bgmTimer) {
+      clearTimeout(readerState.bgmTimer);
+      readerState.bgmTimer = 0;
     }
+    if (readerState.scrollUiFrame) {
+      cancelAnimationFrame(readerState.scrollUiFrame);
+      readerState.scrollUiFrame = 0;
+    }
+    readerState.scrollUiNeedsMeter = false;
+    readerState.scrollUiNeedsMine = false;
+    cancelBulkAnnotationReveal();
     const readerToken = readerScope.advance();
     dismissBgmStatus?.();
     dismissBgmStatus = null;
@@ -195,7 +326,73 @@ export function createReaderController({
     return readerToken;
   }
 
-  async function applyLoadedAnnotations(doc, readerToken, annP, { restorePos = false, initialPos = null } = {}) {
+  function cancelBulkAnnotationReveal() {
+    const bulk = readerState.bulkReveal;
+    if (!bulk) return;
+    if (bulk.frame) cancelAnimationFrame(bulk.frame);
+    bulk.frame = 0;
+    readerState.bulkReveal = null;
+  }
+
+  function flushBulkAnnotationReveal() {
+    const bulk = readerState.bulkReveal;
+    if (!bulk) return;
+    cancelBulkAnnotationReveal();
+    if (!isReaderCurrent(bulk.readerToken) || readerState.current?.lineEls !== bulk.lineEls) return;
+    if (bulk.cursor >= bulk.entries.length) return;
+    const rest = {};
+    for (let i = bulk.cursor; i < bulk.entries.length; i++) {
+      const [id, item] = bulk.entries[i];
+      rest[id] = item;
+    }
+    readingPos.preserveAnchor(() => applyAnnotations(bulk.lineEls, rest), { settle: true });
+    refreshLinePlayer();
+    updateNextMine();
+  }
+
+  function queueBulkAnnotations(lineEls, items, readerToken) {
+    cancelBulkAnnotationReveal();
+    const entries = [];
+    for (const [id, item] of Object.entries(items ?? {})) {
+      if (lineEls.has(id) && item) entries.push([id, item]);
+    }
+    if (!entries.length) return;
+    if (entries.length <= 40) {
+      readingPos.preserveAnchor(() => applyAnnotations(lineEls, Object.fromEntries(entries)), { settle: true });
+      refreshLinePlayer();
+      updateNextMine();
+      return;
+    }
+    const state = { readerToken, lineEls, entries, cursor: 0, frame: 0 };
+    readerState.bulkReveal = state;
+    const step = () => {
+      state.frame = 0;
+      if (readerState.bulkReveal !== state || !isReaderCurrent(readerToken) || readerState.current?.lineEls !== lineEls) {
+        if (readerState.bulkReveal === state) readerState.bulkReveal = null;
+        return;
+      }
+      const batch = {};
+      let taken = 0;
+      const CHUNK = 48;
+      while (state.cursor < state.entries.length && taken < CHUNK) {
+        const [id, item] = state.entries[state.cursor++];
+        batch[id] = item;
+        taken += 1;
+      }
+      const isLast = state.cursor >= state.entries.length;
+      readingPos.preserveAnchor(() => applyAnnotations(lineEls, batch), { settle: true });
+      if (isLast) {
+        if (readerState.bulkReveal === state) readerState.bulkReveal = null;
+        refreshLinePlayer();
+        updateNextMine();
+      } else {
+        state.frame = requestAnimationFrame(step);
+      }
+    };
+    state.frame = requestAnimationFrame(step);
+  }
+
+  async function applyLoadedAnnotations(doc, readerToken, annP) {
     const { value: ann, error } = await annP;
     if (!isReaderCurrent(readerToken)) return;
     let watchRunning = null;
@@ -217,7 +414,7 @@ export function createReaderController({
         // 重新标注进行中(含首组未出 done===0):不展示旧标注,仅显示已生成的新条目;旧标注留作取消/失败回滚。
         const displayItems = running.force ? liveItems : { ...persistedItems, ...liveItems };
         readerState.annotationItems = { ...displayItems };
-        if (Object.keys(displayItems).length) applyAnnotations(readerState.current.lineEls, displayItems);
+        if (Object.keys(displayItems).length) queueBulkAnnotations(readerState.current.lineEls, displayItems, readerToken);
         readerState.annStatus = persistedStatus;
         watchRunning = {
           ...running,
@@ -228,7 +425,7 @@ export function createReaderController({
         };
       } else if (Object.keys(persistedItems).length) {
         readerState.annotationItems = { ...persistedItems };
-        applyAnnotations(readerState.current.lineEls, persistedItems);
+        queueBulkAnnotations(readerState.current.lineEls, persistedItems, readerToken);
         readerState.annStatus = persistedStatus;
       } else {
         // An empty partial has nothing the user can resume from.
@@ -237,8 +434,6 @@ export function createReaderController({
       }
     }
     renderAnnButtons();
-    // 标注插进正文会撑高版面,等它们上屏后再回到上次读到的位置
-    if (restorePos) restoreReadingPos(doc.id, readerToken, initialPos);
     updateNextMine();
     // 后台还在标(刷新前发起的,或别人正在标同一本):自动接回进度
     if (watchRunning) void annotate(false, undefined, { mode: "watch", running: watchRunning });
@@ -254,34 +449,46 @@ export function createReaderController({
   }
 
   async function finishOpenScript({ id, readerToken, scriptP, annP, anaP }) {
+    let doc;
     try {
-      const doc = await scriptP;
-      if (!readerScope.isCurrent(readerToken)) return;
-      const hasServerPos = !shelf.hasLocalProgress(id) && Object.prototype.hasOwnProperty.call(doc, "readPos");
-      const initialPos = hasServerPos ? validReadPos(doc.readPos) : shelf.readPosOf(doc.id);
-      shelf.applyReadingToLibraryItem(doc.id, {
-        lastReadAt: doc.lastReadAt || new Date().toISOString(),
-        ...(hasServerPos ? { readPos: initialPos } : {}),
-      });
-      showDoc(doc, readerToken, initialPos);
-      // 打开成功后把地址栏同步到 #本号(便于复制分享、刷新保持、浏览器后退);
-      // 后退/前进触发的打开(此时 location.hash 已等于目标)不再入栈,天然防循环。
-      const hash = "#" + encodeURIComponent(id);
-      if (location.hash !== hash) history.pushState(null, "", hash);
-      // 发布前打开的旧书架可能还没加载阅读器，兼容其原始接口。
-      if (shelf.ensureListed) void shelf.ensureListed(doc.id);
-      else if (!shelf.findItem(doc.id)) void shelf.refreshList();
-
-      await Promise.all([
-        applyLoadedAnnotations(doc, readerToken, annP, { restorePos: true, initialPos }),
-        analysis.applyLoadedAnalysis(readerToken, anaP),
-      ]);
+      doc = await scriptP;
     } catch (err) {
       if (!readerScope.isCurrent(readerToken) || isAbortError(err)) return;
       readerScope.cancel(readerToken);
       setReaderEmpty("打开失败,请返回书架重试");
       showStatus(`打开失败:${err.message}`, true);
+      return;
     }
+    if (!readerScope.isCurrent(readerToken)) return;
+    const hasServerPos = !shelf.hasLocalProgress(id) && Object.prototype.hasOwnProperty.call(doc, "readPos");
+    const initialPos = hasServerPos ? validReadPos(doc.readPos) : shelf.readPosOf(doc.id);
+    shelf.applyReadingToLibraryItem(doc.id, {
+      lastReadAt: doc.lastReadAt || new Date().toISOString(),
+      ...(hasServerPos ? { readPos: initialPos } : {}),
+    });
+    showDoc(doc, readerToken, initialPos);
+    // 正文一上屏就立刻续读，不再被迟到的标注或分析请求拖慢。
+    readingPos.restore(doc.id, readerToken, initialPos);
+    // 打开成功后把地址栏同步到 #本号(便于复制分享、刷新保持、浏览器后退);
+    // 后退/前进触发的打开(此时 location.hash 已等于目标)不再入栈,天然防循环。
+    const hash = "#" + encodeURIComponent(id);
+    if (location.hash !== hash) history.pushState(null, "", hash);
+    // 发布前打开的旧书架可能还没加载阅读器，兼容其原始接口。
+    if (shelf.ensureListed) void shelf.ensureListed(doc.id);
+    else if (!shelf.findItem(doc.id)) void shelf.refreshList();
+
+    await Promise.all([
+      applyLoadedAnnotations(doc, readerToken, annP).catch((err) => {
+        if (!isReaderCurrent(readerToken) || isAbortError(err)) return;
+        readerState.annStatus = "error";
+        renderAnnButtons();
+        showStatus(`加载标注失败:${err?.message || "请重试"}`, true);
+      }),
+      analysis.applyLoadedAnalysis(readerToken, anaP).catch((err) => {
+        if (!isReaderCurrent(readerToken) || isAbortError(err)) return;
+        showStatus(`加载分析失败:${err?.message || "请重试"}`, true);
+      }),
+    ]);
   }
 
   const currentRoles = () => [...readerState.current.roles];
@@ -296,8 +503,8 @@ export function createReaderController({
       cur.roles = new Set(roles);
       cur.mineCursor = null;
       showDocChips(cur.doc);
-      cur.mineLines = applyMyRoles($("reader"), roles);
-      syncAnnotationToggles($("reader"));
+      cur.mineLines = applyMyRoles($("reader"), roles, cur.lineEls);
+      syncAnnotationToggles(cur.lineEls.values());
       updateNextMine();
     }
     refreshLinePlayer();
@@ -306,6 +513,11 @@ export function createReaderController({
   function showDoc(doc, readerToken, initialPos = null, demo = false) {
     if (!readerScope.isCurrent(readerToken)) return;
     stopLineAudio();
+    cancelBulkAnnotationReveal();
+    if (readerState.bgmTimer) {
+      clearTimeout(readerState.bgmTimer);
+      readerState.bgmTimer = 0;
+    }
     const rendered = renderScript($("reader"), demo ? { ...doc, paragraphs: doc.paragraphs.filter((p) => p.type !== "image") } : doc);
     if (!readerScope.isCurrent(readerToken)) return;
     readerState.current = {
@@ -315,7 +527,13 @@ export function createReaderController({
       ttsLines: [], ttsIndexByPid: new Map(),
     };
     indexPlayableLines(readerState.current);
-    if (!demo) bgmPlayer.setScript(doc);
+    if (!demo) {
+      // 延迟 120ms 再拉 BGM 列表，避免和正文渲染及首屏交互争抢网络/主线程。
+      readerState.bgmTimer = setTimeout(() => {
+        readerState.bgmTimer = 0;
+        if (isReaderCurrent(readerToken)) bgmPlayer.setScript(doc);
+      }, 120);
+    }
 
     $("reader-header").hidden = false;
     readerState.annStatus = "loading";
@@ -328,13 +546,15 @@ export function createReaderController({
     badge.textContent = doc.maybeTruncated ? "可能不完整 · 建议用书签导入全文" : "";
 
     showDocChips(doc);
-    readerState.current.mineLines = applyMyRoles($("reader"), currentRoles());
-    syncAnnotationToggles($("reader"));
+    readerState.current.mineLines = applyMyRoles($("reader"), currentRoles(), readerState.current.lineEls);
+    syncAnnotationToggles(readerState.current.lineEls.values());
     document.title = `${doc.title} - 走本记`;
     renderAnnButtons();
     observeTitle();
     updateNextMine();
     updateReadMeter();
+    // 正文上屏后再激活字体样式表，避免 woff2 下载与正文/脚本抢带宽。
+    ensureReaderFonts?.();
   }
 
   function showDocChips(doc) {
@@ -346,9 +566,9 @@ export function createReaderController({
       readerState.current.mineCursor = null;
       readerState.current.roles = new Set(next);
       if (!readerState.current.demo) setMyRoles(doc.id, next);
-      readerState.current.mineLines = applyMyRoles($("reader"), next);
+      readerState.current.mineLines = applyMyRoles($("reader"), next, readerState.current.lineEls);
       refreshLinePlayer();
-      syncAnnotationToggles($("reader"));
+      syncAnnotationToggles(readerState.current.lineEls.values());
       // 保留原来的节点，让键盘焦点继续停在刚切换的角色上。
       realRoles.forEach((role, index) => {
         const chip = container.children[index];
@@ -379,132 +599,6 @@ export function createReaderController({
       $("reader-bar").classList.toggle("show-title", !entry.isIntersecting);
     }, { rootMargin: `-${barHeight}px 0px 0px 0px` });
     readerState.titleObserver.observe($("reader-title"));
-  }
-
-  /* ── 阅读位置:记住读到哪,下次打开接着读 ── */
-  // 阅读线比跳转落点(scroll-margin-top = 顶栏 + 14px)略低:跳过去的那段算「正在读」,反复打开不会往前漂
-  const readingLineY = () => $("reader-bar").getBoundingClientRect().bottom + 18;
-
-  /** 视口顶部(顶栏下沿)正在读的段落 */
-  function topBlock() {
-    const { blocks, folded } = readerState.current;
-    const y = readingLineY();
-    const below = el => el.getBoundingClientRect().bottom > y;
-    const block = blocks[lowerBound(blocks, below)]?.firstElementChild;
-    const group = folded.get(block);
-    if (!group) return block;
-    return block.open ? group[lowerBound(group, below)] ?? group.at(-1) : group[0];
-  }
-
-  function scheduleSavePos() {
-    if (!readerState.current) return;
-    clearTimeout(readerState.posSaveTimer);
-    readerState.posSaveTimer = setTimeout(() => flushReadingPos(), 500);
-  }
-
-  function flushReadingPos({ keepalive = false } = {}) {
-    clearTimeout(readerState.posSaveTimer);
-    readerState.posSaveTimer = null;
-    if (!appState.readerUnlocked || !getToken() || !readerState.current || currentView() !== "reader") return;
-    if (readerState.current.demo) return;
-    if (readerState.current.resettingToTop) {
-      if (scrollY <= 4) {
-        readerState.current.resettingToTop = false;
-        readerState.current.lastY = scrollY;
-      }
-      return;
-    }
-    const needsFlush = keepalive
-      ? shelf.hasUnconfirmedProgress(readerState.current.doc.id)
-      : shelf.hasUnsyncedProgress(readerState.current.doc.id);
-    if (scrollY === (readerState.current.lastY ?? 0) && !needsFlush) return;
-    const block = topBlock();
-    const index = block?.dataset.paragraphIndex ?? readerState.current.doc.paragraphs.at(-1)?.index;
-    const max = document.documentElement.scrollHeight - innerHeight;
-    const percent = max > 0 ? Math.round(Math.min(1, Math.max(0, scrollY / max)) * 100) : 0;
-    const nextPos = { i: Math.max(0, Math.floor(Number(index ?? 0) || 0)), p: percent };
-    readerState.current.lastY = scrollY;
-    const previous = readerState.current.savedPos;
-    // 字体、离屏布局落地可能只改变取整后的百分比，避免把续读校正当成一次新阅读。
-    if (!needsFlush && previous?.i === nextPos.i && (previous.p === percent ||
-      (readerState.current.restoredPos === previous && Math.abs(previous.p - percent) <= 1))) return;
-    readerState.current.savedPos = nextPos;
-    shelf.saveCloudProgress(readerState.current.doc.id, nextPos, { keepalive });
-  }
-
-  function restoreReadingPos(id, readerToken, initialPos = null) {
-    const pos = initialPos ?? shelf.readPosOf(id);
-    // 用户已经自己往下翻了就不打扰
-    if (!pos || pos.p < 3 || pos.p >= 97 || scrollY > 40) return;
-    const { paragraphs, folded } = readerState.current;
-    let target = paragraphs.get(pos.i);
-    if (!target) return;
-    const fold = target.closest("details");
-    if (fold && !fold.open) {
-      if (folded.get(fold)?.[0] === target) target = fold;
-      else fold.open = true;
-    }
-    // 旧版把 ol 当成单个段落。只有保存的比例明显越过首段才修复，保留超长首段的真实位置。
-    const maxScroll = () => Math.max(0, document.documentElement.scrollHeight - innerHeight);
-    const repair = pos.i === 0 && pos.p >= 15 &&
-      target.getBoundingClientRect().bottom + scrollY + innerHeight / 2 < maxScroll() * pos.p / 100;
-    const align = () => {
-      if (repair) scrollTo(0, maxScroll() * pos.p / 100);
-      else target.scrollIntoView({ block: "start" });
-    };
-    // content-visibility 会分几帧测量离屏段落。先粗定位，等页面高度稳定再校正一次。
-    const intent = new AbortController();
-    const interrupt = () => intent.abort();
-    for (const event of ["wheel", "touchstart", "pointerdown", "keydown"]) {
-      window.addEventListener(event, interrupt, { once: true, passive: true, signal: intent.signal });
-    }
-    align();
-    readerState.current.lastY = scrollY;
-    let lastHeight = maxScroll();
-    let stableFrames = 0;
-    const deadline = performance.now() + 350;
-    function settleLayout() {
-      if (intent.signal.aborted || !isReaderCurrent(readerToken)) {
-        intent.abort();
-        return;
-      }
-      const height = maxScroll();
-      stableFrames = height === lastHeight && document.fonts?.status !== "loading" ? stableFrames + 1 : 0;
-      lastHeight = height;
-      if (stableFrames < 3 && performance.now() < deadline) {
-        requestAnimationFrame(settleLayout);
-        return;
-      }
-      intent.abort();
-      align();
-      if (repair) {
-        readerState.current.lastY = -1;
-        flushReadingPos();
-      } else {
-        readerState.current.lastY = scrollY;
-        readerState.current.restoredPos = readerState.current.savedPos;
-      }
-      showStatus(`接着上次读到的位置(${pos.p}%)`, {
-        action: {
-          label: "从头读",
-          run: () => {
-            if (!isReaderCurrent(readerToken)) return;
-            const cur = readerState.current;
-            cur.resettingToTop = true;
-            clearTimeout(readerState.posSaveTimer);
-            readerState.posSaveTimer = null;
-            cur.savedPos = { i: 0, p: 0 };
-            cur.lastY = 0;
-            shelf.saveCloudProgress(id, { i: 0, p: 0 });
-            scrollTo({ top: 0, behavior: prefersReducedMotion() ? "auto" : "smooth" });
-            setTimeout(() => {
-              if (readerState.current === cur) cur.resettingToTop = false;
-            }, 1200);
-          },
-        },
-      });
-    }
-    requestAnimationFrame(settleLayout);
   }
 
   /* ── 我的下一句:选了角色后,一键跳到自己下一句台词(快捷键 N / Shift+N 上一句) ── */
@@ -538,33 +632,7 @@ export function createReaderController({
   }
 
   function updateNextMine() {
-    if (readerState.nextMineFrame) return;
-    readerState.nextMineFrame = requestAnimationFrame(() => {
-      readerState.nextMineFrame = 0;
-      const nav = $("mine-nav");
-      const prevBtn = $("prev-mine");
-      const btn = $("next-mine");
-      const countEl = $("next-mine-count");
-      const active = Boolean(readerState.current) && currentView() === "reader" && document.body.classList.contains("has-mine");
-      const lines = active ? getMineLines() : [];
-      const y = lines.length ? readingLineY() : 0;
-      const next = lines.length ? findMine(1, lines, y) : null;
-      const prev = lines.length ? findMine(-1, lines, y) : null;
-      const any = Boolean(next || prev);
-      if (nav) nav.hidden = !any;
-      if (prevBtn) prevBtn.hidden = !prev;
-      btn.hidden = !next;
-      document.body.classList.toggle("has-next-mine", any);
-      if (next) {
-        btn.style.setProperty("--dot", next.line.style.color || "var(--accent)");
-        if (countEl) {
-          const idx = next.index;
-          countEl.textContent = idx >= 0 && lines.length > 1 ? `${idx + 1}/${lines.length}` : "";
-        }
-      } else if (countEl) {
-        countEl.textContent = "";
-      }
-    });
+    scheduleScrollUi({ mine: true });
   }
 
   function jumpToMine(direction = 1) {
@@ -585,8 +653,9 @@ export function createReaderController({
     const far = Math.abs(target.getBoundingClientRect().top - readingLineY()) > innerHeight * 2;
     target.scrollIntoView({ block: "start", behavior: far || prefersReducedMotion() ? "auto" : "smooth" });
     target.classList.remove("jump-flash");
-    const _width = target.offsetWidth; // 强制完成移除动画类后的布局，使连续跳转也能重新播放。
-    target.classList.add("jump-flash");
+    requestAnimationFrame(() => {
+      if (target.isConnected) target.classList.add("jump-flash");
+    });
     setTimeout(() => target.classList.remove("jump-flash"), 1600);
     if (activeNavBtn) {
       requestAnimationFrame(() => {
@@ -764,12 +833,15 @@ export function createReaderController({
   /** 清空屏幕上的旧标注(重新标注前用) */
   function clearAnnotations(lineEls = readerState.current?.lineEls) {
     if (!lineEls) return;
-    for (const lineEl of lineEls.values()) {
-      lineEl.classList.remove("has-ann");
-      clearLineToggle(lineEl);
-      const bar = lineEl.nextElementSibling;
-      if (bar && bar.classList.contains("ann-bar")) bar.remove();
-    }
+    cancelBulkAnnotationReveal();
+    readingPos.preserveAnchor(() => {
+      for (const lineEl of lineEls.values()) {
+        lineEl.classList.remove("has-ann");
+        clearLineToggle(lineEl);
+        const bar = lineEl.nextElementSibling;
+        if (bar && bar.classList.contains("ann-bar")) bar.remove();
+      }
+    });
   }
 
   function clearAnnotationsForForce(lineEls) {
@@ -794,7 +866,7 @@ export function createReaderController({
     if (run) {
       for (const [id, item] of Object.entries(changed)) run.revealQueue.set(id, item);
       scheduleAnnotationReveal(run);
-    } else applyAnnotations(lineEls, changed);
+    } else readingPos.preserveAnchor(() => applyAnnotations(lineEls, changed));
     syncAnnPresence(true);
     annotationsChanged();
     return count;
@@ -806,23 +878,32 @@ export function createReaderController({
     // 数据可能已领先 DOM 一帧。终态以服务端集合为准，尚未绘制的行也要补齐。
     const run = readerState.annotationRun;
     const queued = run?.revealQueue;
-    for (const [id, lineEl] of lineEls.entries()) {
-      if (Object.hasOwn(target, id)) continue;
-      if (!lineEl.classList.contains("has-ann") && !lineEl.nextElementSibling?.classList.contains("ann-bar")) continue;
-      lineEl.classList.remove("has-ann");
-      clearLineToggle(lineEl);
-      const bar = lineEl.nextElementSibling;
-      if (bar && bar.classList.contains("ann-bar")) bar.remove();
+    const bulkPending = new Set();
+    if (readerState.bulkReveal && readerState.bulkReveal.lineEls === lineEls) {
+      for (let i = readerState.bulkReveal.cursor; i < readerState.bulkReveal.entries.length; i++) {
+        bulkPending.add(readerState.bulkReveal.entries[i][0]);
+      }
     }
+    cancelBulkAnnotationReveal();
     const changed = {};
     for (const [id, item] of Object.entries(target)) {
       if (!lineEls.has(id)) continue;
-      if (!queued?.has(id) && sameAnnotationItem(readerState.annotationItems[id], item)) continue;
+      if (!queued?.has(id) && !bulkPending.has(id) && sameAnnotationItem(readerState.annotationItems[id], item)) continue;
       changed[id] = item;
     }
     cancelAnnotationReveal(run);
     readerState.annotationItems = { ...target };
-    if (Object.keys(changed).length) applyAnnotations(lineEls, changed);
+    readingPos.preserveAnchor(() => {
+      for (const [id, lineEl] of lineEls.entries()) {
+        if (Object.hasOwn(target, id)) continue;
+        if (!lineEl.classList.contains("has-ann") && !lineEl.nextElementSibling?.classList.contains("ann-bar")) continue;
+        lineEl.classList.remove("has-ann");
+        clearLineToggle(lineEl);
+        const bar = lineEl.nextElementSibling;
+        if (bar && bar.classList.contains("ann-bar")) bar.remove();
+      }
+      if (Object.keys(changed).length) applyAnnotations(lineEls, changed);
+    }, { settle: true });
     syncAnnPresence();
     refreshLinePlayer();
   }
@@ -837,24 +918,36 @@ export function createReaderController({
   async function pauseAnnotate() {
     const target = activeAnnotationTask();
     if (!target || target.awaitingIdentity || !target.canCancel || target.cancelRequested) return;
+    const { readerToken, scriptId, jobId } = target;
     target.cancelRequested = true;
     renderAnnButtons();
+    const resolveCurrentTask = () => {
+      const current = readerState.annotationRun && isAnnotationRunCurrent(readerState.annotationRun)
+        ? readerState.annotationRun
+        : readerState.annotationReattach && isAnnotationReattachCurrent(readerState.annotationReattach)
+          ? readerState.annotationReattach
+          : null;
+      if (!current || current.readerToken !== readerToken || current.scriptId !== scriptId) return null;
+      if (jobId && current.jobId && current.jobId !== jobId) return null;
+      return current;
+    };
     try {
-      const jobId = target.jobId;
-      await api.cancelAnnotation(target.scriptId, jobId);
-      if (target.jobId !== jobId) return;
-      if (readerState.annotationReattach === target && isAnnotationReattachCurrent(target)) {
-        if (target.timer) clearTimeout(target.timer);
-        target.timer = 0;
-        void syncAnnotationStatus(target, { trySse: false });
+      await api.cancelAnnotation(scriptId, jobId);
+      const current = resolveCurrentTask();
+      if (!current) return;
+      if (readerState.annotationReattach === current) {
+        if (current.timer) clearTimeout(current.timer);
+        current.timer = 0;
+        void syncAnnotationStatus(current, { trySse: false });
       }
     } catch (err) {
-      if (activeAnnotationTask() !== target || !target.cancelRequested) return;
-      target.cancelRequested = false;
+      const current = resolveCurrentTask();
+      if (!current || !current.cancelRequested) return;
+      current.cancelRequested = false;
       renderAnnButtons();
       // 404:任务刚好已经结束,流里或下一次同步会拿到最终结果
       if (err instanceof HttpError && [404, 409].includes(err.status)) {
-        if (readerState.annotationReattach === target) void syncAnnotationStatus(target, { trySse: false });
+        if (readerState.annotationReattach === current) void syncAnnotationStatus(current, { trySse: false });
         else resumeAnnotationWatch({ force: true });
       } else {
         showStatus(`暂停失败:${err.message}`, true);
@@ -885,18 +978,20 @@ export function createReaderController({
       }
       const deadline = now + 6;
       const entries = run.revealQueue.entries();
-      while (run.revealQueue.size) {
-        const batch = {};
-        const batchSize = paced ? 1 : 12;
-        for (let i = 0; i < batchSize && run.revealQueue.size; i++) {
-          const [id, item] = entries.next().value;
-          run.revealQueue.delete(id);
-          batch[id] = item;
+      readingPos.preserveAnchor(() => {
+        while (run.revealQueue.size) {
+          const batch = {};
+          const batchSize = paced ? 1 : 12;
+          for (let i = 0; i < batchSize && run.revealQueue.size; i++) {
+            const [id, item] = entries.next().value;
+            run.revealQueue.delete(id);
+            batch[id] = item;
+          }
+          applyAnnotations(run.lineEls, batch);
+          run.lastRevealAt = now;
+          if (paced || performance.now() >= deadline) break;
         }
-        applyAnnotations(run.lineEls, batch);
-        run.lastRevealAt = now;
-        if (paced || performance.now() >= deadline) break;
-      }
+      }, { settle: true });
       refreshLinePlayer();
       if (run.revealQueue.size) scheduleAnnotationReveal(run);
     });
@@ -946,7 +1041,7 @@ export function createReaderController({
       sawLiveEvent: false,
       progressedCount: 0,
       wakeReconnect: false,
-      cancelRequested: false,
+      cancelRequested: Boolean(running?.cancelRequested),
       terminal: "pending",
       progressTimer: null,
       revealQueue: new Map(),
@@ -1143,7 +1238,7 @@ export function createReaderController({
       clearInterval(run.progressTimer);
       // 异常断流或业务失败没有完整终态，保留已经收到的增量。
       if (isAnnotationRunCurrent(run) && run.revealQueue.size) {
-        applyAnnotations(run.lineEls, Object.fromEntries(run.revealQueue));
+        readingPos.preserveAnchor(() => applyAnnotations(run.lineEls, Object.fromEntries(run.revealQueue)));
         refreshLinePlayer();
       }
       cancelAnnotationReveal(run);
@@ -1249,6 +1344,7 @@ export function createReaderController({
           originalItems: state.previousItems,
           clearedForForce: state.clearedForForce,
           receivedItem: state.receivedItem,
+          cancelRequested: Boolean(state.cancelRequested),
         };
         const nextAttempt = state.attempt;
         clearAnnotationReattach();
@@ -1328,7 +1424,7 @@ export function createReaderController({
       networkErrors: 0,
       polling: false,
       pausedOffline: false,
-      cancelRequested: false,
+      cancelRequested: Boolean(run.cancelRequested && !run.identityChanged),
       timer: 0,
       progressTimer: null,
       syncController: null,
@@ -1352,8 +1448,8 @@ export function createReaderController({
     // 连续断连/首帧超时(如代理缓冲 SSE):立即走普通 JSON 接口同步最新进度与已标条目,再决定继续轮询或重连 SSE
     renderReconnectingProgress(state, "连接中断,正在同步后台标注进度");
     state.timer = setTimeout(() => {
-      if (isAnnotationReattachCurrent(state)) void syncAnnotationStatus(state);
-    }, Math.min(delayMs, 2000));
+      if (isAnnotationReattachCurrent(state)) void syncAnnotationStatus(state, { trySse: !state.cancelRequested });
+    }, state.cancelRequested ? Math.min(delayMs, 350) : Math.min(delayMs, 2000));
   }
 
   function resumeAnnotationWatch({ force = false } = {}) {
@@ -1540,8 +1636,11 @@ export function createReaderController({
           const res = await api.setScriptTags(id, tags, { signal });
           if (!isReaderCurrent(readerToken)) return;
           doc.tags = res.tags;
-          const shelfItem = shelf.findItem(id);
-          if (shelfItem) shelfItem.tags = res.tags;
+          if (shelf.updateItemTags) shelf.updateItemTags(id, res.tags);
+          else {
+            const shelfItem = shelf.findItem(id);
+            if (shelfItem) shelfItem.tags = res.tags;
+          }
           showStatus("标签已保存");
           return res;
         }
@@ -1690,7 +1789,8 @@ export function createReaderController({
       if (hint !== null && isReaderCurrent(readerToken)) await annotate(true, hint);
     });
     menuAction("btn-print", async () => {
-      // 点击瞬间同步拍下数据与 DOM 快照,避免懒加载 print-export.js 期间切本导致目标漂移
+      // 点击瞬间先同步落完仍在分帧上屏的标注，再拍下数据与 DOM 快照，避免导出的正文缺漏标注。
+      flushBulkAnnotationReveal();
       const session = getToken();
       const snap = {
         doc: readerState.current?.doc,
@@ -1766,20 +1866,24 @@ export function createReaderController({
     window.addEventListener("resize", measureDescription);
     if (typeof ResizeObserver === "function") new ResizeObserver(measureDescription).observe($("reader-desc"));
     document.fonts?.ready.then(measureDescription).catch(() => {});
-    document.fonts?.addEventListener("loadingdone", measureDescription);
+    document.fonts?.addEventListener("loadingdone", () => {
+      measureDescription();
+      const ctrl = readerState.current?.posCtrl;
+      if (ctrl && ctrl.state === "reading" && !ctrl.userScrolled && ctrl.anchorEl?.isConnected) {
+        readingPos.preserveAnchor(() => {}, { settle: true });
+      }
+    });
     window.addEventListener("storage", event => {
       if (!event.key || /(?:myRoles|voices|voiceSpeeds)\./.test(event.key)) refreshPreferences();
     });
     window.addEventListener("scroll", () => {
       if (currentView() !== "reader") return;
-      scheduleReadMeter();
-      scheduleSavePos();
-      if (document.body.classList.contains("has-mine")) {
-        updateNextMine();
-        if (readerState.current?.mineCursor != null) {
-          clearTimeout(readerState.mineScrollTimer);
-          readerState.mineScrollTimer = setTimeout(syncMineAfterScroll, 120);
-        }
+      readingPos.onScroll();
+      const hasMine = document.body.classList.contains("has-mine");
+      scheduleScrollUi({ meter: true, mine: hasMine });
+      if (hasMine && readerState.current?.mineCursor != null) {
+        clearTimeout(readerState.mineScrollTimer);
+        readerState.mineScrollTimer = setTimeout(syncMineAfterScroll, 120);
       }
     }, { passive: true });
   }

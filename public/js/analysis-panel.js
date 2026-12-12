@@ -90,6 +90,8 @@ export function createAnalysisPanel({
   let reviewError = "";
   let reviewRun = null;
   let reviewRunSeq = 0;
+  let analysisBodyDirty = false;
+  let reviewBodyDirty = false;
   const wideAnalysisQuery = matchMedia("(min-width: 1180px)");
   const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 
@@ -117,10 +119,16 @@ export function createAnalysisPanel({
     reviewLoadError = "";
     reviewError = "";
     analysisTab = "analysis";
+    analysisBodyDirty = true;
+    reviewBodyDirty = true;
     $("analysis-panel").hidden = !loading && !readerState.current;
     syncAnalysisTabs();
-    renderAnalysisPanel();
-    renderReviewPanel();
+    // reset 时只统一同步一次面板外壳；内容按面板可见性惰性构建，避免刚打开剧本就在后台构建隐藏 DOM。
+    const body = $("analysis-body");
+    if (body) body.textContent = "";
+    const reviewBody = $("review-body");
+    if (reviewBody) reviewBody.textContent = "";
+    syncAnalysisPanel();
   }
 
   async function applyLoadedAnalysis(readerToken, anaP) {
@@ -158,6 +166,12 @@ export function createAnalysisPanel({
     return !isDemo() && wideAnalysisQuery.matches ? getAnalysisOpen() : analysisSheetOpen;
   }
 
+  function flushVisibleTabBody() {
+    if (!isAnalysisVisible() || currentView() !== "reader") return;
+    if (analysisTab === "analysis" && analysisBodyDirty) renderAnalysisBody();
+    else if (analysisTab === "review" && reviewBodyDirty) renderReviewBody();
+  }
+
   function syncAnalysisPanel() {
     const panel = $("analysis-panel");
     const wide = wideAnalysisQuery.matches;
@@ -165,7 +179,7 @@ export function createAnalysisPanel({
     const sheet = visible && !wide;
     panel.inert = !visible;
     if (!sheet) resetDrag();
-    panel.classList.toggle("at-scroll-top", panel.scrollTop <= 0);
+    if (visible) panel.classList.toggle("at-scroll-top", panel.scrollTop <= 0);
     document.body.classList.toggle("analysis-open", visible);
     document.body.classList.toggle("analysis-sheet", sheet);
     $("btn-analysis").setAttribute("aria-expanded", String(visible));
@@ -185,6 +199,7 @@ export function createAnalysisPanel({
     }
     $("analysis-close").title = wide ? "收起分析栏" : "关闭";
     analysisRun?.preview.sync();
+    if (visible) flushVisibleTabBody();
   }
 
   function openAnalysis() {
@@ -340,7 +355,12 @@ export function createAnalysisPanel({
   }
 
   function renderAnalysisPanel() {
+    analysisBodyDirty = true;
     syncAnalysisPanel();
+  }
+
+  function renderAnalysisBody() {
+    analysisBodyDirty = false;
     const body = $("analysis-body");
     body.setAttribute("aria-busy", String(analysisLoading || Boolean(analysisRun)));
     body.textContent = "";
@@ -542,6 +562,7 @@ export function createAnalysisPanel({
   function setAnalysisTab(tab) {
     analysisTab = tab === "review" ? "review" : "analysis";
     syncAnalysisTabs();
+    flushVisibleTabBody();
     if (analysisTab === "review") void ensureReviewLoaded();
   }
 
@@ -716,7 +737,12 @@ export function createAnalysisPanel({
   }
 
   function renderReviewPanel() {
+    reviewBodyDirty = true;
     syncAnalysisPanel();
+  }
+
+  function renderReviewBody() {
+    reviewBodyDirty = false;
     const body = $("review-body");
     if (!body) return;
     body.textContent = "";
@@ -848,6 +874,7 @@ export function createAnalysisPanel({
 
     run.timer = setInterval(() => {
       if (!isReviewRunCurrent(run)) return;
+      if (document.hidden || !isAnalysisVisible() || analysisTab !== "review" || currentView() !== "reader") return;
       const secs = Math.max(0, Math.round((Date.now() - startedAt) / 1000));
       const message = document.querySelector('p[data-gen="review"]');
       if (message) message.textContent = `评估中… ${secs}s`;

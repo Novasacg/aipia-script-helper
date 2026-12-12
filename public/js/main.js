@@ -3,17 +3,17 @@ import { HttpError, api, fetchAipiaxiDetail, setUnauthorizedHandler, uploadFileS
 import { createRequestScope } from "./request-scope.js?v=3";
 import { getAnnPrefs, getToken, setReadingAccount, setToken } from "./settings.js?v=10";
 import { initThemeSegments } from "./theme.js?v=7";
-import { createShelf, scriptRef } from "./shelf.js?v=21";
+import { createShelf, scriptRef } from "./shelf.js?v=22";
 
 // 非首屏模块(阅读器控制器、引导、书签与确认弹窗)按需懒加载,保持书架首屏轻量
-const loadReaderController = () => import("./reader-controller.js?v=9");
+const loadReaderController = () => import("./reader-controller.js?v=10");
 const loadOnboarding = () => import("./onboarding.js?v=5");
 const loadBookmarklet = () => import("./bookmarklet.js?v=8");
 const loadDialog = () => import("./dialog.js?v=6");
 
 const READER_CSS_HREF = document.getElementById("reader-css")?.href
   ?? document.getElementById("reader-assets")?.content?.getElementById("reader-css")?.getAttribute("href")
-  ?? "/css/reader.css?v=3";
+  ?? "/css/reader.css?v=4";
 const SITE_FONTS_HREF = "/css/font-assets.css?v=2";
 
 const $ = (id) => document.getElementById(id);
@@ -118,7 +118,6 @@ function ensureReaderStyles() {
 }
 
 function ensureReader() {
-  ensureReaderFonts();
   const stylesP = ensureReaderStyles();
   if (readerCtrl) return stylesP.then(() => readerCtrl);
   // 从书架进入时复用直链的模块清单，入口还在下载就能并行取依赖。直链启动时模板已经移空。
@@ -131,7 +130,7 @@ function ensureReader() {
       const ctrl = createReaderController({
         $, on, appState, readerScope, shelf, currentView, setView, showStatus,
         closePopover, bindPopover, menuAction, refreshMe, isAbortError, isMissingError,
-        settle, prefersReducedMotion, syncChipFade,
+        settle, prefersReducedMotion, syncChipFade, ensureReaderFonts,
       });
       ctrl.bindControls();
       ctrl.syncAuthState();
@@ -268,8 +267,8 @@ function syncViewInert() {
   readerCtrl?.syncViewInert();
 }
 
-function clearCurrent({ clearHash = false } = {}) {
-  if (readerCtrl) return readerCtrl.clearCurrent({ clearHash });
+function clearCurrent({ clearHash = false, skipProgressFlush = false } = {}) {
+  if (readerCtrl) return readerCtrl.clearCurrent({ clearHash, skipProgressFlush });
   const readerToken = readerScope.advance();
   closePopover({ restoreFocus: false });
   document.title = "走本记";
@@ -309,7 +308,7 @@ async function openScript(id) {
   const ctrlP = ensureReader();
   ctrlP.catch(() => {});
   const scriptP = pre?.scriptP ?? readerScope.run(readerToken, (signal) => api.getScript(id, { signal, priority: "high" }));
-  const annP = pre?.annP ?? settle(readerScope.run(readerToken, (signal) => api.getAnnotations(id, { signal })));
+  const annP = pre?.annP ?? settle(readerScope.run(readerToken, (signal) => api.getAnnotations(id, { signal, priority: "low" })));
   const anaP = pre?.anaP ?? settle(readerScope.run(readerToken, (signal) => api.getAnalysis(id, { signal, priority: "low" })));
   // 防止在 stylesP/ctrlP 先失败时触发 unhandledrejection
   scriptP.catch(() => {});
@@ -1111,12 +1110,20 @@ function init() {
   on("file-input", "onchange", uploadFile);
   shelf.bindControls();
 
-  // 仅当用户点按有效的剧本链接或续读卡时才按意图预热阅读器(排除书架管理勾选与移出按钮)
+  // 桌面鼠标悬停在有效剧本卡片上时提前预热阅读器样式，真实点按时再拉取阅读器控制器，
+  // 既提前消除 CSS 等待，又避免在手机滑动书架时误触发模块加载。
+  const warmCssOnHover = (event) => {
+    if (shelf.managing || event.pointerType !== "mouse" || readerCssReady || readerCssPromise) return;
+    if (event.currentTarget === $("script-list") && !event.target.closest?.("a.grow")) return;
+    void ensureReaderStyles().catch(() => {});
+  };
   const warmOnOpenIntent = (event) => {
     if (shelf.managing) return;
     if (event.currentTarget === $("script-list") && !event.target.closest?.("a.grow")) return;
     if (!readerCtrl && !readerCtrlPromise) void ensureReader().catch(() => {});
   };
+  $("script-list")?.addEventListener("pointerover", warmCssOnHover, { passive: true });
+  $("continue-card")?.addEventListener("pointerover", warmCssOnHover, { passive: true });
   $("script-list")?.addEventListener("pointerdown", warmOnOpenIntent, { passive: true });
   $("continue-card")?.addEventListener("pointerdown", warmOnOpenIntent, { passive: true });
 
@@ -1217,6 +1224,7 @@ function bootApp() {
   shelf = createShelf({
     $, on, appState,
     currentScriptId: () => readerCtrl?.getCurrentScriptId() ?? null,
+    flushCurrentProgress: () => readerCtrl?.flushReadingPos(),
     currentView,
     clearCurrent, setView, showStatus, isAbortError, fetchScript, openFromLibrary, openOnboarding, syncChipFade,
   });

@@ -7,7 +7,15 @@ import { articleUrl } from "./fetcher.ts";
 import { loadTags, tagKey, tagSummary } from "./tags.ts";
 import { coverKey, loadCover } from "./covers.ts";
 import { clutterKey } from "./clutter.ts";
-import { invalidateLibraryReads, libraryReads, notifyScriptDeleted, notifyScriptSaved } from "./script-events.ts";
+import {
+  getLibraryResponseCache,
+  invalidateLibraryReads,
+  libraryReads,
+  libraryRevisionOf,
+  notifyScriptDeleted,
+  notifyScriptSaved,
+} from "./script-events.ts";
+import { weakEtag } from "../http/etag.ts";
 import { annMetaKey, evictAnnotationMemo, hasCurrentAnnotationCacheForMeta } from "./annotation-cache.ts";
 import { listLibrary, removeIdFromAllLibraries } from "./library.ts";
 import { extractPageParts, PARSER_VERSION, parseArticle } from "./parser.ts";
@@ -403,8 +411,62 @@ export async function listLibraryScripts(store: KVStore, slug: string): Promise<
 
 /** HTTP 书架只读快照，直接序列化，不再深拷贝全部标签、角色和进度。 */
 export async function libraryScriptsJson(store: KVStore, slug: string): Promise<string> {
+  return (await libraryScriptsResponse(store, slug)).body;
+}
+
+const LIBRARY_RESPONSE_TTL_MS = 60_000;
+const LIBRARY_RESPONSE_MAX_BYTES = 16 * 1024 * 1024;
+const LIBRARY_RESPONSE_MAX_USERS = 200;
+const LIBRARY_RESPONSE_MAX_ENTRY_BYTES = 2 * 1024 * 1024;
+
+/**
+ * 带 ETag 的有界 HTTP 书架快照缓存：
+ * - 命中时 304 和 200 均零 store 读取、零排序、零序列化、零 SHA-256。
+ * - 任意书架/封面/标签/标注/剧本变更立即递增版本号并失效；同时遵循 60 秒 TTL 与外部 cron 同步。
+ * - 异步构造期间若发生写入，丢弃过期结果不回填，保证读写一致。
+ */
+export async function libraryScriptsResponse(
+  store: KVStore,
+  slug: string,
+): Promise<{ body: string; etag: string }> {
+  const cache = getLibraryResponseCache(store);
+  const now = Date.now();
+  const hit = cache.entries.get(slug);
+  if (hit && hit.expiresAt > now) {
+    cache.entries.delete(slug);
+    cache.entries.set(slug, hit);
+    return { body: hit.body, etag: hit.etag };
+  }
+  if (hit) {
+    cache.entries.delete(slug);
+    cache.bytes = Math.max(0, cache.bytes - hit.bytes);
+  }
+  const rev = libraryRevisionOf(cache, slug);
   const list = await sharedLibraryScripts(store, slug);
-  return JSON.stringify(list.map(({ paragraphCount: _count, fetchedAt: _date, ...item }) => item));
+  const body = JSON.stringify(list.map(({ paragraphCount: _count, fetchedAt: _date, ...item }) => item));
+  const etag = await weakEtag(body);
+  const bytes = body.length * 2 + etag.length * 2 + 128;
+  if (libraryRevisionOf(cache, slug) === rev && bytes <= LIBRARY_RESPONSE_MAX_ENTRY_BYTES) {
+    const prev = cache.entries.get(slug);
+    if (prev) {
+      cache.entries.delete(slug);
+      cache.bytes = Math.max(0, cache.bytes - prev.bytes);
+    }
+    while (cache.entries.size >= LIBRARY_RESPONSE_MAX_USERS || cache.bytes + bytes > LIBRARY_RESPONSE_MAX_BYTES) {
+      const oldest = cache.entries.keys().next().value;
+      if (oldest === undefined) break;
+      const evicted = cache.entries.get(oldest);
+      cache.entries.delete(oldest);
+      if (evicted) cache.bytes = Math.max(0, cache.bytes - evicted.bytes);
+    }
+    const earliestTagExpiry = store.earliestNamespaceExpiry?.("tags") ?? Infinity;
+    const expiresAt = Math.min(Date.now() + LIBRARY_RESPONSE_TTL_MS, earliestTagExpiry);
+    if (expiresAt > Date.now()) {
+      cache.entries.set(slug, { body, etag, bytes, expiresAt });
+      cache.bytes += bytes;
+    }
+  }
+  return { body, etag };
 }
 
 async function readLibraryScripts(store: KVStore, slug: string): Promise<ScriptSummary[]> {

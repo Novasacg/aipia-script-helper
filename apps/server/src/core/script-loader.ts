@@ -41,9 +41,11 @@ export async function reparseStoredArticle(record: ArticleRecord, previous: Scri
 
 /** 读取 ScriptDoc;parserVersion 落后时自动从原始层重解析。 */
 export async function loadScript(store: KVStore, id: string, { migrate = true } = {}): Promise<ScriptDoc | null> {
-  // 常见路径(已是当前解析器版本):无写入且读到一致快照,直接返回不与并发 touchLibraryRead 抢生命周期锁。
+  // 常见路径(已是当前解析器版本):无写入且读到一致快照,直接返回不抢生命周期锁。
   const fast = await readCachedScriptDoc(store, id);
   if (fast && fast.id === id && fast.parserVersion === PARSER_VERSION) return fast;
+  // 剧本与原始层均不存在时直接返回 null，避免为 404 抢文件目录写锁并误逐出热缓存。
+  if (!fast && (await store.get(`article:${id}`)) === null) return null;
   const lock = migrate ? withScriptWrite : withScriptLifecycle;
   return lock(store, id, async () => {
     const doc = await readCachedScriptDoc(store, id);

@@ -30,16 +30,20 @@ export function setReadingAccount(account) {
   readingPrefix = `pia.reader:${encodeURIComponent(account)}:`;
   if (get(LEGACY_OWNER, null) === null) set(LEGACY_OWNER, account);
   ownsLegacyReading = get(LEGACY_OWNER, null) === account;
-  // 阅读进度与最近阅读已迁移至云端书架,顺手清理浏览器遗留的旧本地进度键
+  // 阅读进度与最近阅读已迁移至云端书架,每个账号仅清理一次浏览器遗留的旧本地进度键
   try {
-    const posPrefix = readingPrefix + "pos.";
-    const recentKey = readingPrefix + "recent";
-    for (let i = localStorage.length - 1; i >= 0; i--) {
-      const k = localStorage.key(i);
-      if (!k) continue;
-      if (k === recentKey || k.startsWith(posPrefix) || k === "pia.recent" || k.startsWith("pia.pos.")) {
-        localStorage.removeItem(k);
+    const cleanedKey = `pia.reading.cleaned:${encodeURIComponent(account)}`;
+    if (localStorage.getItem(cleanedKey) !== "1") {
+      const posPrefix = readingPrefix + "pos.";
+      const recentKey = readingPrefix + "recent";
+      for (let i = localStorage.length - 1; i >= 0; i--) {
+        const k = localStorage.key(i);
+        if (!k) continue;
+        if (k === recentKey || k.startsWith(posPrefix) || k === "pia.recent" || k.startsWith("pia.pos.")) {
+          localStorage.removeItem(k);
+        }
       }
+      localStorage.setItem(cleanedKey, "1");
     }
   } catch {
     /* 隐私模式等受限环境忽略 */

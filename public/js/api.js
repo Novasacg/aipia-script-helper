@@ -34,6 +34,9 @@ async function parseResponseJson(res, path, token, opts) {
       if (res.ok) throw new Error("服务返回的数据不完整，请重试");
       data = {};
     }
+  } else if (res.ok && res.status !== 204) {
+    if (path !== "/api/login") checkSession(token);
+    throw new Error("服务返回的数据不完整，请重试");
   }
   if (path !== "/api/login") checkSession(token);
   if (!res.ok) {

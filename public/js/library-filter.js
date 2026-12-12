@@ -135,12 +135,33 @@ function toggle(dim, key) {
   writeFilterToUrl();
 }
 
+const allCountsCache = new WeakMap();
+
+export function invalidateCounts(items) {
+  if (Array.isArray(items)) allCountsCache.delete(items);
+}
+
 function countsByValue(items, dim) {
   const counts = new Map();
   for (const item of items) {
     const vals = valuesOf(item, dim);
     if (!vals.length) counts.set(NONE, (counts.get(NONE) ?? 0) + 1);
     for (const v of vals) counts.set(v, (counts.get(v) ?? 0) + 1);
+  }
+  return counts;
+}
+
+function cachedCountsByValue(items, dim) {
+  if (!Array.isArray(items)) return countsByValue(items, dim);
+  let byDim = allCountsCache.get(items);
+  if (!byDim) {
+    byDim = new Map();
+    allCountsCache.set(items, byDim);
+  }
+  let counts = byDim.get(dim);
+  if (!counts) {
+    counts = countsByValue(items, dim);
+    byDim.set(dim, counts);
   }
   return counts;
 }
@@ -161,9 +182,11 @@ export function renderFilter(container, items, onChange, { allItems = items } = 
   const offsets = [...container.querySelectorAll(".facet-chips")].map(chips => [chips.dataset.dim, chips.scrollLeft]);
   container.textContent = "";
   for (const { key: dim, label } of DIMS) {
-    const present = countsByValue(allItems, dim);
-    const pool = items.filter(item => DIMS.every(d => d.key === dim || passesDim(item, d.key)));
-    const counts = countsByValue(pool, dim);
+    const present = cachedCountsByValue(allItems, dim);
+    const otherActive = DIMS.some(d => d.key !== dim && selected[d.key].size > 0);
+    const counts = !otherActive && items === allItems
+      ? present
+      : countsByValue(otherActive ? items.filter(item => DIMS.every(d => d.key === dim || passesDim(item, d.key))) : items, dim);
     const row = document.createElement("div");
     row.className = "facet-row";
     row.setAttribute("role", "group");

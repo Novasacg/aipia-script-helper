@@ -380,7 +380,17 @@ function normalize(raw: RawSettings | null): AdminSettings {
   return s;
 }
 
+const normalizedSettingsMemo = new WeakMap<KVStore, { raw: string | null; settings: AdminSettings }>();
+
 export async function getSettings(store: KVStore): Promise<AdminSettings> {
+  const rawStr = await store.get(KEY);
+  const hit = normalizedSettingsMemo.get(store);
+  if (hit && hit.raw === rawStr) return hit.settings;
+  if (rawStr === null) {
+    const empty = normalize(null);
+    normalizedSettingsMemo.set(store, { raw: null, settings: empty });
+    return empty;
+  }
   const raw = await readJsonRecord<RawSettings>(store, KEY, (r) =>
     [r.providers, r.presets].every((list) => list == null || (Array.isArray(list) &&
       list.every((entry) => entry && typeof entry === "object" && !Array.isArray(entry)))) &&
@@ -389,7 +399,9 @@ export async function getSettings(store: KVStore): Promise<AdminSettings> {
       (n) => n == null || (Number.isSafeInteger(n) && n >= 0),
     ),
   );
-  return normalize(raw);
+  const settings = normalize(raw);
+  normalizedSettingsMemo.set(store, { raw: rawStr, settings });
+  return settings;
 }
 
 export type SettingsPatch = Partial<Omit<AdminSettings, "updatedAt">>;

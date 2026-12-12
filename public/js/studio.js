@@ -2,7 +2,7 @@ import { askConfirm, closeModal, openModal, wireModalDialog } from "./dialog.js?
 import { initThemeToggle } from "./theme.js?v=7";
 import { openVoicePicker } from "./voice-picker.js?v=11";
 import { element as h, span, action, choices } from "./studio-dom.js?v=2";
-import { createCanvasLayer, setPlayButton } from "./studio-canvas.js?v=3";
+import { createCanvasLayer, setPlayButton } from "./studio-canvas.js?v=4";
 import { getAnyTokens, isSessionStorageKey } from "./session.js?v=4";
 import { HttpError, readJsonResponse } from "./http.js?v=2";
 
@@ -241,7 +241,7 @@ let synthBusy = false;
 let directBusy = false;
 const downloadControllers = new Set();
 
-async function openProject(id) {
+async function openProject(id, { initialView = null } = {}) {
   cleanupStudio({ flushCanvas: false });
   canvasStructDirtyRev = canvasStructSavedRev = 0;
   canvasViewportDirtyRev = canvasViewportSavedRev = 0;
@@ -253,7 +253,7 @@ async function openProject(id) {
   pendingSource = focusedLine = playingLine = null;
   S.id = id;
   $("studio").hidden = false;
-  if (!await refresh()) return;
+  if (!await refresh({ initialView })) return;
   bindStudio();
   // 第一次打开适应屏幕;之后回到上次看的位置
   const v = vp();
@@ -262,29 +262,31 @@ async function openProject(id) {
 }
 
 /** 拉一遍工程;本地无结构改动时合并服务端画布(保留本地视口),避免多端协作时旧缓存覆盖新节点 */
-async function refresh({ terminal = false, discardRevision } = {}) {
+async function refresh({ terminal = false, discardRevision, initialView = null } = {}) {
   if (pageSuspended || !S.id) return false;
   const seq = ++refreshSequence;
-  let view;
-  try {
-    view = await req(`/${encodeURIComponent(S.id)}`);
-  } catch (error) {
-    if (seq !== refreshSequence) return false;
-    if (!(error instanceof HttpError) || error.status !== 404) throw error;
-    cleanupStudio({ flushCanvas: false });
-    lineDrafts.clear();
-    S.savingLines.clear();
-    S.id = "";
-    S.canvas = null;
-    S.focus = null;
-    S.selected.clear();
-    S.anchor = null;
-    for (const dialog of document.querySelectorAll("dialog[open]")) closeModal(dialog);
-    $("studio").hidden = true;
-    history.replaceState(null, "", "/studio.html");
-    showHome((await req("")).projects);
-    fail("没有这个工程");
-    return false;
+  let view = initialView;
+  if (!view) {
+    try {
+      view = await req(`/${encodeURIComponent(S.id)}`);
+    } catch (error) {
+      if (seq !== refreshSequence) return false;
+      if (!(error instanceof HttpError) || error.status !== 404) throw error;
+      cleanupStudio({ flushCanvas: false });
+      lineDrafts.clear();
+      S.savingLines.clear();
+      S.id = "";
+      S.canvas = null;
+      S.focus = null;
+      S.selected.clear();
+      S.anchor = null;
+      for (const dialog of document.querySelectorAll("dialog[open]")) closeModal(dialog);
+      $("studio").hidden = true;
+      history.replaceState(null, "", "/studio.html");
+      showHome((await req("")).projects);
+      fail("没有这个工程");
+      return false;
+    }
   }
   if (seq !== refreshSequence) return false;
   // 旧服务端或并发的完整读取也可能正好跨过任务结束时刻。
@@ -587,18 +589,148 @@ function edgeTargetEl(to) {
   return patchLayer.nodeElement(to.id);
 }
 
-function updateEdgeFocus() {
-  for (const path of $("edges").querySelectorAll(".edge")) {
-    path.classList.toggle("on", S.focus?.kind === "edge" && S.focus.id === path.dataset.id);
-    path.classList.toggle("near", S.focus?.kind === "node" && S.focus.id === path.dataset.from);
+const edgeEntries = new Map(); // edgeId -> { edge, line, hit, maxX, maxY }
+const edgesByNode = new Map(); // nodeId -> Set<edgeId>
+const edgesByScene = new Map(); // sceneId -> Set<edgeId>
+let activeEdgeLine = null;
+const nearEdgeLines = new Set();
+let edgeMaxX = 0;
+let edgeMaxY = 0;
+
+function clearEdgeIndex() {
+  edgeEntries.clear();
+  edgesByNode.clear();
+  edgesByScene.clear();
+  activeEdgeLine = null;
+  nearEdgeLines.clear();
+  edgeMaxX = 0;
+  edgeMaxY = 0;
+}
+
+function addEdgeRef(map, key, edgeId) {
+  if (!key) return;
+  let set = map.get(key);
+  if (!set) {
+    set = new Set();
+    map.set(key, set);
   }
+  set.add(edgeId);
+}
+
+function updateEdgeFocus() {
+  const nextActiveId = S.focus?.kind === "edge" ? S.focus.id : null;
+  const nextActiveLine = nextActiveId ? (edgeEntries.get(nextActiveId)?.line ?? null) : null;
+  if (activeEdgeLine && activeEdgeLine !== nextActiveLine) activeEdgeLine.classList.remove("on");
+  if (nextActiveLine) nextActiveLine.classList.add("on");
+  activeEdgeLine = nextActiveLine;
+
+  const nextNearNode = S.focus?.kind === "node" ? S.focus.id : null;
+  const nextNearSet = new Set();
+  if (nextNearNode) {
+    for (const edgeId of edgesByNode.get(nextNearNode) ?? []) {
+      const entry = edgeEntries.get(edgeId);
+      if (entry && entry.edge.from === nextNearNode) nextNearSet.add(entry.line);
+    }
+  }
+  for (const line of nearEdgeLines) {
+    if (!nextNearSet.has(line)) line.classList.remove("near");
+  }
+  for (const line of nextNearSet) {
+    if (!nearEdgeLines.has(line)) line.classList.add("near");
+  }
+  nearEdgeLines.clear();
+  for (const line of nextNearSet) nearEdgeLines.add(line);
+}
+
+function edgePathGeometry(edge, rect) {
+  const fromEl = patchLayer.nodeElement(edge.from);
+  const toEl = edgeTargetEl(edge.to);
+  if (!fromEl || !toEl) return null;
+  const a = rect(fromEl);
+  const b = rect(toEl);
+  const right = b.x > a.x + a.w / 2;
+  const x1 = right ? a.x + a.w : a.x;
+  const y1 = a.y + Math.min(a.h / 2, 24);
+  const x2 = right ? b.x : b.x + b.w;
+  const y2 = b.y + b.h / 2;
+  const dx = Math.max(40, Math.abs(x2 - x1) / 2) * (right ? 1 : -1);
+  return {
+    d: `M${x1},${y1} C${x1 + dx},${y1} ${x2 - dx},${y2} ${x2},${y2}`,
+    maxX: Math.max(x1, x2),
+    maxY: Math.max(y1, y2),
+  };
 }
 
 let edgeFrame = 0;
-function drawEdges() {
+let pendingDirtyEdgeEl = null;
+let pendingFullEdgeRedraw = false;
+
+function drawEdges({ dirtyEl = null } = {}) {
   if (!S.canvas) return;
-  cancelAnimationFrame(edgeFrame);
+  if (!dirtyEl) {
+    pendingFullEdgeRedraw = true;
+    pendingDirtyEdgeEl = null;
+  } else if (!pendingFullEdgeRedraw) {
+    if (pendingDirtyEdgeEl && pendingDirtyEdgeEl !== dirtyEl) {
+      pendingFullEdgeRedraw = true;
+      pendingDirtyEdgeEl = null;
+    } else {
+      pendingDirtyEdgeEl = dirtyEl;
+    }
+  }
+  if (edgeFrame) return;
   edgeFrame = requestAnimationFrame(() => {
+    edgeFrame = 0;
+    const full = pendingFullEdgeRedraw || !pendingDirtyEdgeEl || edgeEntries.size !== S.canvas.edges.length;
+    const targetEl = pendingDirtyEdgeEl;
+    pendingFullEdgeRedraw = false;
+    pendingDirtyEdgeEl = null;
+    if (!S.canvas) return;
+
+    const svg = $("edges");
+    if (!full && targetEl) {
+      const ids = targetEl.dataset.node
+        ? edgesByNode.get(targetEl.dataset.node)
+        : targetEl.dataset.scene
+          ? edgesByScene.get(targetEl.dataset.scene)
+          : null;
+      if (!ids || !ids.size) return;
+      const world = $("world").getBoundingClientRect();
+      const rects = new Map();
+      const rect = (el) => {
+        if (!rects.has(el)) rects.set(el, worldRect(el, world));
+        return rects.get(el);
+      };
+      const updates = [];
+      let growX = edgeMaxX;
+      let growY = edgeMaxY;
+      for (const id of ids) {
+        const entry = edgeEntries.get(id);
+        if (!entry) continue;
+        const geom = edgePathGeometry(entry.edge, rect);
+        if (!geom) continue;
+        updates.push({ entry, geom });
+        if (geom.maxX > growX) growX = geom.maxX;
+        if (geom.maxY > growY) growY = geom.maxY;
+      }
+      if (growX > edgeMaxX || growY > edgeMaxY) {
+        edgeMaxX = growX;
+        edgeMaxY = growY;
+        const width = String(edgeMaxX + 200), height = String(edgeMaxY + 200);
+        if (svg.getAttribute("width") !== width) svg.setAttribute("width", width);
+        if (svg.getAttribute("height") !== height) svg.setAttribute("height", height);
+      }
+      for (const { entry, geom } of updates) {
+        entry.maxX = geom.maxX;
+        entry.maxY = geom.maxY;
+        if (entry.line.getAttribute("d") !== geom.d) {
+          entry.line.setAttribute("d", geom.d);
+          entry.hit.setAttribute("d", geom.d);
+        }
+      }
+      return;
+    }
+
     const world = $("world").getBoundingClientRect();
     const rects = new Map();
     const rect = (el) => {
@@ -609,29 +741,27 @@ function drawEdges() {
     let maxX = 0;
     let maxY = 0;
     for (const edge of S.canvas.edges) {
-      const fromEl = patchLayer.nodeElement(edge.from);
-      const toEl = edgeTargetEl(edge.to);
-      if (!fromEl || !toEl) continue;
-      const a = rect(fromEl);
-      const b = rect(toEl);
-      const right = b.x > a.x + a.w / 2;
-      const x1 = right ? a.x + a.w : a.x;
-      const y1 = a.y + Math.min(a.h / 2, 24);
-      const x2 = right ? b.x : b.x + b.w;
-      const y2 = b.y + b.h / 2;
-      const dx = Math.max(40, Math.abs(x2 - x1) / 2) * (right ? 1 : -1);
-      const d = `M${x1},${y1} C${x1 + dx},${y1} ${x2 - dx},${y2} ${x2},${y2}`;
-      segments.push({ edge, d });
-      maxX = Math.max(maxX, x1, x2);
-      maxY = Math.max(maxY, y1, y2);
+      const geom = edgePathGeometry(edge, rect);
+      if (!geom) continue;
+      segments.push({ edge, ...geom });
+      if (geom.maxX > maxX) maxX = geom.maxX;
+      if (geom.maxY > maxY) maxY = geom.maxY;
     }
-    const svg = $("edges");
+    edgeMaxX = maxX;
+    edgeMaxY = maxY;
     const width = String(maxX + 200), height = String(maxY + 200);
     if (svg.getAttribute("width") !== width) svg.setAttribute("width", width);
     if (svg.getAttribute("height") !== height) svg.setAttribute("height", height);
     // 所有坐标读完再更新 SVG。轮询只更新状态时沿用原来的路径。
+    if (activeEdgeLine) activeEdgeLine.classList.remove("on");
+    for (const line of nearEdgeLines) line.classList.remove("near");
     while (svg.childElementCount > segments.length * 2) svg.lastElementChild.remove();
-    segments.forEach(({ edge, d }, i) => {
+    edgeEntries.clear();
+    edgesByNode.clear();
+    edgesByScene.clear();
+    activeEdgeLine = null;
+    nearEdgeLines.clear();
+    segments.forEach(({ edge, d, maxX: ex, maxY: ey }, i) => {
       let line = svg.children[i * 2];
       if (!line) {
         line = document.createElementNS(svg.namespaceURI, "path");
@@ -647,6 +777,11 @@ function drawEdges() {
         line.setAttribute("d", d);
         hit.setAttribute("d", d);
       }
+      edgeEntries.set(edge.id, { edge, line, hit, maxX: ex, maxY: ey });
+      addEdgeRef(edgesByNode, edge.from, edge.id);
+      if (edge.to.kind === "node") addEdgeRef(edgesByNode, edge.to.id, edge.id);
+      else if (edge.to.kind === "scene") addEdgeRef(edgesByScene, edge.to.id, edge.id);
+      else if (edge.to.kind === "line") addEdgeRef(edgesByScene, S.lines.get(edge.to.pid)?.sceneId, edge.id);
     });
     updateEdgeFocus();
   });
@@ -1155,6 +1290,9 @@ function cleanupStudio({ flushCanvas = false } = {}) {
   clearTimeout(S.saveTimer);
   S.pollTimer = S.saveTimer = 0;
   cancelAnimationFrame(edgeFrame);
+  edgeFrame = 0;
+  pendingDirtyEdgeEl = null;
+  pendingFullEdgeRedraw = false;
   for (const controller of downloadControllers) controller.abort();
   downloadControllers.clear();
   stopPreview();
@@ -1163,6 +1301,8 @@ function cleanupStudio({ flushCanvas = false } = {}) {
 }
 function enterGate(message = "需要管理员账号才能打开制作台。请先到书架或管理后台登录。") {
   cleanupStudio({ flushCanvas: false });
+  patchLayer.reset();
+  clearEdgeIndex();
   canvasStructDirtyRev = canvasStructSavedRev = 0;
   canvasViewportDirtyRev = canvasViewportSavedRev = 0;
   lineDrafts.clear();
@@ -1548,7 +1688,7 @@ function bindCanvas() {
       drag.dx = Math.round(dx / vp().zoom);
       drag.dy = Math.round(dy / vp().zoom);
       drag.el.style.transform = `translate(${drag.dx}px, ${drag.dy}px)`;
-      drawEdges();
+      drawEdges({ dirtyEl: drag.el });
     }
   });
   const end = (e) => {
@@ -1675,10 +1815,14 @@ function checkBatch(pids) {
 }
 
 function trackLineWrite(pids, write) {
-  const pending = Promise.resolve().then(write).finally(() => {
+  let pending;
+  const releaseSaving = () => {
     for (const pid of pids) {
       if (S.savingLines.get(pid) === pending) S.savingLines.delete(pid);
     }
+  };
+  pending = Promise.resolve().then(() => write(releaseSaving)).finally(() => {
+    releaseSaving();
     if (S.focus?.kind === "line" && pids.includes(S.focus.id) && S.view) {
       const panel = $("inspector").querySelector(".insp");
       const save = panel?.querySelector('[data-act="save-line"]');
@@ -1744,9 +1888,42 @@ async function prepareSynthesis(targets) {
       title: `有 ${drafts.length} 句尚未保存`, body: "合成会使用已保存的台词和设置。取消可继续编辑。",
       confirmLabel: "先保存再合成",
     })) return false;
-    for (const pid of drafts) {
-      if (!await saveLine(pid, { silent: true })) return false;
-    }
+    const savedAll = await trackLineWrite(drafts, async (releaseSaving) => {
+      const savedRevs = new Map();
+      const reconcileSaved = () => {
+        for (const [pid, rev] of savedRevs) {
+          if ((lineDrafts.get(pid)?.rev ?? 0) === rev) lineDrafts.delete(pid);
+          else reconcileLineDraft(pid, S.lines.get(pid));
+        }
+        if (S.focus?.kind === "line" && savedRevs.has(S.focus.id) && !lineDrafts.has(S.focus.id)) renderInspector(true);
+      };
+      for (const pid of drafts) {
+        const rev = lineDrafts.get(pid)?.rev ?? 0;
+        let ok = false;
+        try {
+          ok = await writeLine(pid, { silent: true, deferRefresh: true });
+        } catch (err) {
+          if (savedRevs.size) {
+            await refresh().catch(() => {});
+            releaseSaving();
+            reconcileSaved();
+          }
+          throw err;
+        }
+        if (!ok) {
+          await refresh();
+          releaseSaving();
+          reconcileSaved();
+          return false;
+        }
+        savedRevs.set(pid, rev);
+      }
+      if (!await refresh()) return false;
+      releaseSaving();
+      reconcileSaved();
+      return true;
+    });
+    if (!savedAll) return false;
   }
   if (pendingCanvasSave) await pendingCanvasSave;
   if (canvasStructDirtyRev > canvasStructSavedRev) await saveCanvas();
@@ -1789,10 +1966,10 @@ async function synthesize(pids) {
 }
 
 function saveLine(pid, options) {
-  return S.savingLines.get(pid) ?? trackLineWrite([pid], () => writeLine(pid, options));
+  return S.savingLines.get(pid) ?? trackLineWrite([pid], (releaseSaving) => writeLine(pid, { ...options, releaseSaving }));
 }
 
-async function writeLine(pid, { silent = false } = {}) {
+async function writeLine(pid, { silent = false, deferRefresh = false, releaseSaving = null } = {}) {
   const panel = $("inspector").querySelector(`.insp[data-pid="${CSS.escape(pid)}"]`);
   const line = S.lines.get(pid);
   const draft = lineDrafts.get(pid);
@@ -1852,10 +2029,12 @@ async function writeLine(pid, { silent = false } = {}) {
   const res = await lineReq("/lines", { method: "PATCH", body: { pids: [pid], overrides: patch } });
   if (!confirmedLines(res).has(pid)) {
     toast("这句已锁定或未确认，修改未保存，请检查后重试", 5000, "alert");
-    await refresh();
+    if (!deferRefresh) await refresh();
     return false;
   }
+  if (deferRefresh) return true;
   if (!await refresh()) return false;
+  releaseSaving?.();
   if ((lineDrafts.get(pid)?.rev ?? 0) === savedDraftRev) lineDrafts.delete(pid);
   else reconcileLineDraft(pid, S.lines.get(pid));
   if (S.focus?.kind === "line" && S.focus.id === pid && !lineDrafts.has(pid)) renderInspector(true);
@@ -1865,19 +2044,30 @@ async function writeLine(pid, { silent = false } = {}) {
 }
 
 async function regenerate(pid, count) {
-  const panel = $("inspector").querySelector(`.insp[data-pid="${CSS.escape(pid)}"]`);
-  if (lineDrafts.has(pid) || (panel && inspectorDirty(panel))) {
-    const ok = await saveLine(pid, { silent: true });
-    if (!ok) return;
-  }
+  if (S.busy.has(pid)) return;
   S.busy.add(pid);
   renderInspector();
+  let needsRefresh = false;
   try {
+    await waitForLines([pid]);
+    const panel = $("inspector").querySelector(`.insp[data-pid="${CSS.escape(pid)}"]`);
+    if (lineDrafts.has(pid) || (panel && inspectorDirty(panel))) {
+      const ok = await saveLine(pid, { silent: true });
+      if (!ok) return;
+    }
+    if (pendingCanvasSave) await pendingCanvasSave;
+    if (canvasStructDirtyRev > canvasStructSavedRev) await saveCanvas();
+    if (lineDrafts.has(pid) || S.savingLines.has(pid) ||
+      canvasStructDirtyRev > canvasStructSavedRev || pendingSource || roleProblem) {
+      throw new Error("仍有未保存的修改，已中止重生成，请检查后重试");
+    }
+    needsRefresh = true;
     const result = await lineReq(`/lines/${encodeURIComponent(pid)}/takes`, { method: "POST", body: { count } });
     toast(`新合成了 ${result.added.length} 个版本`);
   } finally {
     S.busy.delete(pid);
-    await refresh();
+    if (needsRefresh) await refresh();
+    else if (S.view) renderInspector();
   }
 }
 
@@ -2301,20 +2491,35 @@ function bindStudio() {
 
 async function boot() {
   const tokens = getAnyTokens();
+  const params = new URLSearchParams(location.search);
+  const script = params.get("script");
+  const id = params.get("id");
   for (const token of tokens) {
     authToken = token;
     try {
-      const { projects } = await req("", { allowAuthError: true });
-      const params = new URLSearchParams(location.search);
-      // 阅读器「⋯ → 做成有声剧」带过来的:没有工程就先建(带上本机选过的角色声音)
-      const script = params.get("script");
+      // 阅读器「⋯ → 做成有声剧」带过来的:直接建/开目标工程，不先全量扫描工程列表
       if (script) {
-        await req("", { method: "POST", body: { scriptId: script, roles: localRoles(script) } });
+        await req("", { method: "POST", body: { scriptId: script, roles: localRoles(script) }, allowAuthError: true });
         history.replaceState(null, "", `/studio.html?id=${encodeURIComponent(script)}`);
         return openProject(script);
       }
-      const id = params.get("id");
-      return id ? openProject(id) : showHome(projects);
+      if (id) {
+        try {
+          const initialView = await req(`/${encodeURIComponent(id)}`, { allowAuthError: true });
+          return openProject(id, { initialView });
+        } catch (err) {
+          if (err instanceof HttpError && err.status === 404) {
+            const { projects } = await req("", { allowAuthError: true });
+            history.replaceState(null, "", "/studio.html");
+            showHome(projects);
+            fail("没有这个工程");
+            return;
+          }
+          throw err;
+        }
+      }
+      const { projects } = await req("", { allowAuthError: true });
+      return showHome(projects);
     } catch (error) {
       if (authToken !== token) return;
       if (!(error instanceof HttpError) || (error.status !== 401 && error.status !== 403)) {

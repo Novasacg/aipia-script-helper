@@ -20,15 +20,29 @@ export function createAdminScripts({ ui, req, mutate, signal, isAdminAuthError }
 
   let scriptsSeq = 0;
   let suggestionsSeq = 0;
-  async function loadScripts() {
+  async function loadScripts({ waitAuxiliary = false } = {}) {
     const seq = ++scriptsSeq;
+    const vocabP = loadTagVocab().then(
+      (value) => ({ value, error: null }),
+      (error) => ({ value: null, error }),
+    );
+    const suggestionsP = loadTagSuggestions().then(
+      (value) => ({ value, error: null }),
+      (error) => ({ value: null, error }),
+    );
     try {
-      const [rows, , suggestionsError] = await Promise.all([req("/api/admin/scripts"), loadTagVocab(), loadTagSuggestions()]);
+      const rows = await req("/api/admin/scripts");
       if (seq !== scriptsSeq || signal.aborted) return;
       if (!Array.isArray(rows)) throw new Error("剧本列表格式异常");
       indexScripts(rows);
       renderScripts();
-      return suggestionsError;
+      if (waitAuxiliary) {
+        const [vocabRes, suggestionsRes] = await Promise.all([vocabP, suggestionsP]);
+        if (vocabRes.error) throw vocabRes.error;
+        if (suggestionsRes.error) throw suggestionsRes.error;
+        return suggestionsRes.value;
+      }
+      return;
     } catch (error) {
       if (seq === scriptsSeq) throw error;
     }
@@ -54,6 +68,10 @@ export function createAdminScripts({ ui, req, mutate, signal, isAdminAuthError }
     };
     fill($("script-era"), tagVocab.eras);
     fill($("script-genre"), tagVocab.genres);
+    if (scriptRows.length) {
+      for (const row of scriptRows) row.tagText = row.tags ? tagLabel(row.tags) : "未分类";
+      renderScripts();
+    }
     if (tagSuggestions.length) renderTagSuggestions();
     return tagVocab;
   }
@@ -158,7 +176,7 @@ export function createAdminScripts({ ui, req, mutate, signal, isAdminAuthError }
     }
     busySuggestions.delete(key);
     try {
-      const error = decision === "accept" ? await loadScripts() : await loadTagSuggestions();
+      const error = decision === "accept" ? await loadScripts({ waitAuxiliary: true }) : await loadTagSuggestions();
       if (error) throw error;
     } catch (error) {
       showStatus(`${applied ? "审核已完成，但列表刷新失败" : "审核和列表刷新均失败"}，${error.message}，请刷新核对`, true);

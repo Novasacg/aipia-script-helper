@@ -10,6 +10,8 @@ export interface KVStore {
   delete(key: string): Promise<void>;
   /** 返回以 prefix 开头的所有 key(已排序) */
   list(prefix: string): Promise<string[]>;
+  /** 可选缓存层钩子：返回某命名空间内已缓存条目最早过期时间戳（毫秒），无 TTL 时返回 Infinity。 */
+  earliestNamespaceExpiry?(ns: string): number;
 }
 
 export async function getJson<T>(store: KVStore, key: string): Promise<T | null> {
@@ -39,8 +41,21 @@ export async function readJsonRecord<T extends object>(
   throw new Error(message);
 }
 
+type KeyMutationHook = (store: KVStore, key: string) => void;
+const keyMutationHooks = new Set<KeyMutationHook>();
+
+export function onStoreKeyMutated(hook: KeyMutationHook): () => void {
+  keyMutationHooks.add(hook);
+  return () => keyMutationHooks.delete(hook);
+}
+
+export function notifyStoreKeyMutated(store: KVStore, key: string): void {
+  for (const hook of keyMutationHooks) hook(store, key);
+}
+
 export async function putJson(store: KVStore, key: string, value: unknown): Promise<void> {
   await store.put(key, JSON.stringify(value));
+  notifyStoreKeyMutated(store, key);
 }
 
 /**

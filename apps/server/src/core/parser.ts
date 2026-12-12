@@ -616,11 +616,20 @@ export async function parseArticle(
     const cues = inlineCues(sourceElements[index], raw);
     // 旧式干音会直接在台词里写动作。只补常用的明确提示，保留注音及普通括注。
     if (raw.type === "dialogue") {
+      // cues 按 start 升序且彼此不重叠，用双指针游标把重叠检测从 O(M²) 降为 O(M)。
+      const extra: InlineCue[] = [];
+      let cursor = 0;
       for (const match of raw.text.matchAll(/[（(](?:气音|抽烟|打量|电话音|混响|轻笑|笑|苦笑|冷笑|点头|摇头|低声|叹气|深呼吸|停顿|顿)[）)]/g)) {
         const start = match.index, end = start + match[0].length;
-        if (!cues.some(cue => start < cue.end && end > cue.start)) cues.push({ start, end, kind: "direction" });
+        while (cursor < cues.length && cues[cursor]!.end <= start) cursor++;
+        if (cursor >= cues.length || cues[cursor]!.start >= end) {
+          extra.push({ start, end, kind: "direction" });
+        }
       }
-      cues.sort((a, b) => a.start - b.start);
+      if (extra.length) {
+        cues.push(...extra);
+        cues.sort((a, b) => a.start - b.start);
+      }
     }
     return { id, index, ...rest, ...(cues.length ? { inlineCues: cues } : {}) };
   });

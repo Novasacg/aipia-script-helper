@@ -608,3 +608,31 @@ test("管理端硬删主动暂停在跑的批次，等旧循环退出且不再�
   assert.equal((await loadLines(f.store, "s4")).size, 0);
   assert.equal(f.blobs.data.size, 0);
 });
+
+test("仅命中锁定句的 PATCH 不写入存储也不递增变更序号", async () => {
+  const f = await studio();
+  const req = await f.admin();
+  await updateLine(f.store, "s4", "p0", l => { l.locked = true; });
+  const beforeSeq = studioChanges(f.store, "s4").changeSeq;
+  const puts = vi.spyOn(f.store, "put");
+  const res = await req("/s4/lines", "PATCH", { pids: ["p0"], overrides: { text: "试图改锁定句" } });
+  assert.equal(res.status, 200);
+  const body = await res.json() as { skipped: string[] };
+  assert.deepEqual(body.skipped, ["p0"]);
+  assert.equal(puts.mock.calls.length, 0);
+  assert.equal(studioChanges(f.store, "s4").changeSeq, beforeSeq);
+});
+
+test("合成途中同号正文被新内容替换时，旧音频不再自动设为选中", async () => {
+  const audio = delayedAudio();
+  const f = await studio(audio.fetch);
+  const pending = fillLine(f.env, f.ctx, f.sl, f.token);
+  await audio.entered;
+  const updatedDoc = { ...f.doc, contentHash: "changed-hash-after-reingest" };
+  await putJson(f.store, "script:s4", updatedDoc);
+  audio.release();
+  await pending;
+  const line = await loadLine(f.store, "s4", "p0");
+  assert.ok(line?.takes.length === 1);
+  assert.equal(line?.selected, null);
+});

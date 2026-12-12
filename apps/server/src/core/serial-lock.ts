@@ -103,3 +103,145 @@ export class ScopedSerialLock<Scope extends object, Key> {
     return this.#locks.get(scope)?.has(key) ?? false;
   }
 }
+
+interface RwWaiter {
+  mode: "read" | "write";
+  cancelled: boolean;
+  grant: () => void;
+}
+
+interface RwSlot {
+  activeReaders: number;
+  activeWriter: boolean;
+  queue: RwWaiter[];
+}
+
+/** 读写锁：允许多个共享读并发进入，写操作独占并按先来先服务排队，防止写饥饿。 */
+export class ReadWriteLock<Key> {
+  readonly #slots = new Map<Key, RwSlot>();
+
+  private slotFor(key: Key): RwSlot {
+    let slot = this.#slots.get(key);
+    if (!slot) {
+      slot = { activeReaders: 0, activeWriter: false, queue: [] };
+      this.#slots.set(key, slot);
+    }
+    return slot;
+  }
+
+  private drain(key: Key, slot: RwSlot): void {
+    while (slot.queue.length > 0 && slot.queue[0]!.cancelled) slot.queue.shift();
+    if (slot.activeWriter) return;
+    if (slot.queue.length === 0) {
+      if (slot.activeReaders === 0 && this.#slots.get(key) === slot) this.#slots.delete(key);
+      return;
+    }
+    if (slot.queue[0]!.mode === "write") {
+      if (slot.activeReaders === 0) {
+        const next = slot.queue.shift()!;
+        slot.activeWriter = true;
+        next.grant();
+      }
+      return;
+    }
+    while (slot.queue.length > 0 && slot.queue[0]!.mode === "read") {
+      const next = slot.queue.shift()!;
+      if (next.cancelled) continue;
+      slot.activeReaders += 1;
+      next.grant();
+    }
+  }
+
+  private acquire(key: Key, mode: "read" | "write", signal?: AbortSignal): Promise<RwSlot> {
+    if (signal?.aborted) return Promise.reject(abortError(signal));
+    const slot = this.slotFor(key);
+    if (mode === "read" && !slot.activeWriter && slot.queue.length === 0) {
+      slot.activeReaders += 1;
+      return Promise.resolve(slot);
+    }
+    if (mode === "write" && !slot.activeWriter && slot.activeReaders === 0 && slot.queue.length === 0) {
+      slot.activeWriter = true;
+      return Promise.resolve(slot);
+    }
+    return new Promise<RwSlot>((resolve, reject) => {
+      const waiter: RwWaiter = {
+        mode,
+        cancelled: false,
+        grant: () => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve(slot);
+        },
+      };
+      const onAbort = () => {
+        waiter.cancelled = true;
+        this.drain(key, slot);
+        reject(abortError(signal!));
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      slot.queue.push(waiter);
+    });
+  }
+
+  async runRead<T>(key: Key, operation: () => Promise<T>, options: SerialLockOptions = {}): Promise<T> {
+    const slot = await this.acquire(key, "read", options.signal);
+    try {
+      return await operation();
+    } finally {
+      slot.activeReaders -= 1;
+      this.drain(key, slot);
+    }
+  }
+
+  async runWrite<T>(key: Key, operation: () => Promise<T>, options: SerialLockOptions = {}): Promise<T> {
+    const slot = await this.acquire(key, "write", options.signal);
+    try {
+      return await operation();
+    } finally {
+      slot.activeWriter = false;
+      this.drain(key, slot);
+    }
+  }
+
+  has(key: Key): boolean {
+    return this.#slots.has(key);
+  }
+
+  get idle(): boolean {
+    return this.#slots.size === 0;
+  }
+}
+
+export class ScopedReadWriteLock<Scope extends object, Key> {
+  readonly #locks = new WeakMap<Scope, ReadWriteLock<Key>>();
+
+  private lockFor(scope: Scope): ReadWriteLock<Key> {
+    let lock = this.#locks.get(scope);
+    if (!lock) {
+      lock = new ReadWriteLock<Key>();
+      this.#locks.set(scope, lock);
+    }
+    return lock;
+  }
+
+  async runRead<T>(scope: Scope, key: Key, operation: () => Promise<T>, options: SerialLockOptions = {}): Promise<T> {
+    const lock = this.lockFor(scope);
+    try {
+      return await lock.runRead(key, operation, options);
+    } finally {
+      if (lock.idle && this.#locks.get(scope) === lock) this.#locks.delete(scope);
+    }
+  }
+
+  async runWrite<T>(scope: Scope, key: Key, operation: () => Promise<T>, options: SerialLockOptions = {}): Promise<T> {
+    const lock = this.lockFor(scope);
+    try {
+      return await lock.runWrite(key, operation, options);
+    } finally {
+      if (lock.idle && this.#locks.get(scope) === lock) this.#locks.delete(scope);
+    }
+  }
+
+  has(scope: Scope, key: Key): boolean {
+    return this.#locks.get(scope)?.has(key) ?? false;
+  }
+}

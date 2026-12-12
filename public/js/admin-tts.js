@@ -360,12 +360,13 @@ export function createAdminTts({ $, req, mutate, handle, showStatus, drafts, isD
   let previewRequest;
   let playingLibraryVoiceId = "";
   function syncLibraryPlayButtons() {
+    const byId = new Map(ttsLibraryDraft.map((v) => [v.voiceId, v]));
     for (const row of $("tts-library").querySelectorAll(".voice-lib-row")) {
       const id = row.dataset.voice;
       const play = row.querySelector('[data-control="play"]');
       if (!play) continue;
       const playing = id === playingLibraryVoiceId;
-      const voice = ttsLibraryDraft.find((v) => v.voiceId === id);
+      const voice = byId.get(id);
       const label = voice?.name?.trim() || id;
       play.textContent = playing ? "■" : "▶";
       play.setAttribute("aria-label", playing ? `停止试听 ${label}` : `试听 ${label}`);

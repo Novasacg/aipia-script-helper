@@ -181,7 +181,15 @@ export function createCanvasLayer(layer, { statusOf, paramSummary, fmtTime, fmtD
       }
     }
   }
+  function reset() {
+    signature = undefined;
+    scenes = new Map();
+    lines = new Map();
+    nodes = new Map();
+    groups = new Map();
+  }
   return Object.assign(patch, {
+    reset,
     patchLines,
     patchSceneCounts,
     lineElement: (pid) => lines.get(pid)?.el,

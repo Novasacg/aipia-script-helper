@@ -12,7 +12,7 @@ import { isRetryableLlmReadError, throwIfAborted } from "./llm-stream.ts";
 import type { LlmClient, LlmRequest, LlmResult, LlmUsage } from "./llm-types.ts";
 import { PARSER_VERSION } from "./parser.ts";
 import { buildAnalysisContext } from "./prompt.ts";
-import { readCachedScriptDoc, scriptSnapshotEpoch, ScriptUnavailableError, type ScriptGenerationToken, withCurrentScriptGeneration, withScriptLifecycle } from "./script-lifecycle.ts";
+import { readCachedScriptDoc, scriptSnapshotEpoch, ScriptUnavailableError, type ScriptGenerationToken, withCurrentScriptGeneration, withScriptLifecycle, withScriptRead } from "./script-lifecycle.ts";
 
 /**
  * AI 率与剧本评分(独立按需评估):
@@ -186,24 +186,36 @@ export interface ReviewCacheIdentity {
   key: string;
 }
 
-export async function reviewCacheIdentity(doc: ScriptDoc): Promise<ReviewCacheIdentity> {
-  const inputFingerprint = await sha256Hex(JSON.stringify([buildAnalysisContext(doc), buildReviewInstruction(doc)]));
-  const digest = await sha256Hex(JSON.stringify([
-    doc.contentHash,
-    REVIEW_PROMPT_VERSION,
-    REVIEW_PIPELINE_VERSION,
-    inputFingerprint,
-  ]));
-  return {
-    scriptId: doc.id,
-    contentHash: doc.contentHash,
-    promptVersion: REVIEW_PROMPT_VERSION,
-    pipelineVersion: REVIEW_PIPELINE_VERSION,
-    inputFingerprint,
-    truncated: doc.maybeTruncated,
-    key: `${REVIEW_NAMESPACE}:${doc.id}:v1:${digest}`,
-    epoch: scriptSnapshotEpoch(doc),
-  };
+const reviewIdentityMemo = new WeakMap<ScriptDoc, Promise<ReviewCacheIdentity>>();
+
+export function reviewCacheIdentity(doc: ScriptDoc): Promise<ReviewCacheIdentity> {
+  let cached = reviewIdentityMemo.get(doc);
+  if (!cached) {
+    cached = (async () => {
+      const inputFingerprint = await sha256Hex(JSON.stringify([buildAnalysisContext(doc), buildReviewInstruction(doc)]));
+      const digest = await sha256Hex(JSON.stringify([
+        doc.contentHash,
+        REVIEW_PROMPT_VERSION,
+        REVIEW_PIPELINE_VERSION,
+        inputFingerprint,
+      ]));
+      return {
+        scriptId: doc.id,
+        contentHash: doc.contentHash,
+        promptVersion: REVIEW_PROMPT_VERSION,
+        pipelineVersion: REVIEW_PIPELINE_VERSION,
+        inputFingerprint,
+        truncated: doc.maybeTruncated,
+        key: `${REVIEW_NAMESPACE}:${doc.id}:v1:${digest}`,
+        epoch: scriptSnapshotEpoch(doc),
+      };
+    })().catch((err) => {
+      if (reviewIdentityMemo.get(doc) === cached) reviewIdentityMemo.delete(doc);
+      throw err;
+    });
+    reviewIdentityMemo.set(doc, cached);
+  }
+  return cached;
 }
 
 export function isReviewCacheValid(
@@ -237,20 +249,27 @@ export async function loadReviewCacheState(
   expected: ReviewCacheIdentity,
   options: { migrate?: boolean } = {},
 ): Promise<{ doc: ScriptReviewDoc | null; scriptCurrent: boolean }> {
-  return withScriptLifecycle(store, expected.scriptId, async () => {
+  const result = await withScriptRead(store, expected.scriptId, async () => {
     if (!(await reviewStillCurrent(store, expected))) {
-      return { doc: null, scriptCurrent: false };
+      return { doc: null, scriptCurrent: false, migrateDoc: null as ScriptReviewDoc | null };
     }
     const current = await getJson<ScriptReviewDoc>(store, expected.key);
-    if (isReviewCacheValid(current, expected)) return { doc: current, scriptCurrent: true };
+    if (isReviewCacheValid(current, expected)) return { doc: current, scriptCurrent: true, migrateDoc: null };
     const entries = await listScriptEntries<ScriptReviewDoc>(store, REVIEW_NAMESPACE, expected.scriptId);
     const best = entries
       .filter((entry) => entry.key !== expected.key && isReviewCacheValid(entry.doc, expected))
       .sort(newestFirst)[0];
-    if (!best) return { doc: null, scriptCurrent: true };
-    if (options.migrate !== false) await putJson(store, expected.key, best.doc).catch(() => {});
-    return { doc: best.doc, scriptCurrent: true };
+    if (!best) return { doc: null, scriptCurrent: true, migrateDoc: null };
+    return { doc: best.doc, scriptCurrent: true, migrateDoc: options.migrate !== false ? best.doc : null };
   });
+  if (result.migrateDoc) {
+    await withScriptLifecycle(store, expected.scriptId, async () => {
+      if (await reviewStillCurrent(store, expected) && await store.get(expected.key) === null) {
+        await putJson(store, expected.key, result.migrateDoc!);
+      }
+    }).catch(() => {});
+  }
+  return { doc: result.doc, scriptCurrent: result.scriptCurrent };
 }
 
 export async function persistReviewCache(

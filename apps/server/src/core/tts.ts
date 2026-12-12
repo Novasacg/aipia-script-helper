@@ -600,10 +600,62 @@ export async function ttsCacheKey(scriptId: string, config: AppConfig, request: 
   return `tts:${scriptId}:${digest}`;
 }
 
+const TTS_DECODED_MAX_BYTES = 16 * 1024 * 1024;
+const TTS_DECODED_MAX_ENTRY_BYTES = 2 * 1024 * 1024;
+interface DecodedAudioCache {
+  bytes: number;
+  entries: Map<string, { raw: string; audio: TtsAudio; bytes: number }>;
+}
+const decodedAudioMemo = new WeakMap<KVStore, DecodedAudioCache>();
+
 export async function loadTtsAudio(store: KVStore, key: string): Promise<TtsAudio | null> {
-  const doc = await getJson<TtsCacheDoc>(store, key);
+  const raw = await store.get(key);
+  if (!raw) {
+    const cache = decodedAudioMemo.get(store);
+    const prev = cache?.entries.get(key);
+    if (cache && prev) {
+      cache.entries.delete(key);
+      cache.bytes = Math.max(0, cache.bytes - prev.bytes);
+    }
+    return null;
+  }
+  let cache = decodedAudioMemo.get(store);
+  const hit = cache?.entries.get(key);
+  if (cache && hit && hit.raw === raw) {
+    cache.entries.delete(key);
+    cache.entries.set(key, hit);
+    return hit.audio;
+  }
+  let doc: TtsCacheDoc | null = null;
+  try {
+    doc = JSON.parse(raw) as TtsCacheDoc;
+  } catch {
+    return null;
+  }
   if (!doc || doc.v !== TTS_PIPELINE_VERSION || typeof doc.audio !== "string") return null;
-  return { contentType: doc.contentType, bytes: fromBase64(doc.audio) };
+  const audio: TtsAudio = { contentType: doc.contentType, bytes: fromBase64(doc.audio) };
+  const entryBytes = audio.bytes.byteLength;
+  if (entryBytes <= TTS_DECODED_MAX_ENTRY_BYTES) {
+    if (!cache) {
+      cache = { bytes: 0, entries: new Map() };
+      decodedAudioMemo.set(store, cache);
+    }
+    const prev = cache.entries.get(key);
+    if (prev) {
+      cache.entries.delete(key);
+      cache.bytes = Math.max(0, cache.bytes - prev.bytes);
+    }
+    while (cache.bytes + entryBytes > TTS_DECODED_MAX_BYTES) {
+      const oldest = cache.entries.keys().next().value;
+      if (oldest === undefined) break;
+      const evicted = cache.entries.get(oldest);
+      cache.entries.delete(oldest);
+      if (evicted) cache.bytes = Math.max(0, cache.bytes - evicted.bytes);
+    }
+    cache.entries.set(key, { raw, audio, bytes: entryBytes });
+    cache.bytes += entryBytes;
+  }
+  return audio;
 }
 
 export async function saveTtsAudio(store: KVStore, key: string, config: AppConfig, audio: TtsAudio): Promise<void> {
@@ -727,6 +779,9 @@ export async function synthesizeSpeech(
 }
 
 function toBase64(bytes: Uint8Array): string {
+  if (typeof Buffer !== "undefined") {
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
+  }
   let binary = "";
   for (let i = 0; i < bytes.length; i += 0x8000) {
     binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
@@ -735,6 +790,12 @@ function toBase64(bytes: Uint8Array): string {
 }
 
 function fromBase64(value: string): Uint8Array<ArrayBuffer> {
+  if (typeof Buffer !== "undefined") {
+    const buf = Buffer.from(value, "base64");
+    const out = new Uint8Array(buf.byteLength);
+    out.set(buf);
+    return out;
+  }
   const binary = atob(value);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);

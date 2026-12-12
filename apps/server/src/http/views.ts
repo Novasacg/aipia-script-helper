@@ -48,6 +48,21 @@ export interface ScriptReviewView {
   fromCache?: boolean;
 }
 
+const scriptViewJsonPrefixMemo = new WeakMap<ScriptDoc, string>();
+
+/**
+ * 缓存不可变 ScriptDoc 公开视图的 JSON 前缀(去掉末尾 `}`)，
+ * 供 GET /api/scripts/:id 直接拼接个人阅读进度、标签与折叠信息，跳过重复遍历与全量 JSON.stringify。
+ */
+export function scriptViewJsonPrefix(doc: ScriptDoc): string {
+  const hit = scriptViewJsonPrefixMemo.get(doc);
+  if (hit !== undefined) return hit;
+  const serialized = JSON.stringify(scriptView(doc));
+  const prefix = serialized.slice(0, -1);
+  scriptViewJsonPrefixMemo.set(doc, prefix);
+  return prefix;
+}
+
 export function scriptView(doc: ScriptDoc): ScriptView {
   return {
     id: doc.id,
@@ -74,6 +89,16 @@ export function scriptView(doc: ScriptDoc): ScriptView {
       ...(inlineCues ? { inlineCues } : {}),
     })),
   };
+}
+
+const annotationViewJsonMemo = new WeakMap<AnnotationDoc, string>();
+
+export function annotationViewJson(doc: AnnotationDoc): string {
+  const hit = annotationViewJsonMemo.get(doc);
+  if (hit !== undefined) return hit;
+  const serialized = JSON.stringify(annotationView(doc));
+  annotationViewJsonMemo.set(doc, serialized);
+  return serialized;
 }
 
 export function annotationView(doc: AnnotationDoc): AnnotationView {

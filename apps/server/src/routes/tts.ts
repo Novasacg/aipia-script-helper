@@ -6,7 +6,7 @@ import { annotationCacheIdentity, loadAnnotationCache } from "../core/annotation
 import type { AnnotationJobRegistry } from "../core/annotation-jobs.ts";
 import { consumeQuota, refundQuota } from "../core/quota.ts";
 import { loadScript } from "../core/script-service.ts";
-import { captureScriptGeneration, assertScriptGenerationCurrent, isCurrentScriptGeneration, ScriptUnavailableError, withCurrentScriptGeneration } from "../core/script-lifecycle.ts";
+import { captureScriptGeneration, assertScriptGenerationCurrent, getScriptReadIndex, isCurrentScriptGeneration, ScriptUnavailableError, withCurrentScriptGeneration } from "../core/script-lifecycle.ts";
 import { ScopedSerialLock } from "../core/serial-lock.ts";
 import { getSettings, resolveTaskConfig, resolveTtsConfig } from "../core/settings.ts";
 import {
@@ -168,7 +168,8 @@ export function ttsRoutes(
     };
     if (!doc) return c.json({ error: "未找到该剧本" }, 404);
     const pid = c.req.param("pid");
-    const paragraph = doc.paragraphs.find((p) => p.id === pid);
+    const readIndex = getScriptReadIndex(doc);
+    const paragraph = readIndex.paragraphById.get(pid);
     if (!paragraph || paragraph.type !== "dialogue" || paragraph.voiceEffect) {
       return c.json({ error: "只能朗读角色台词" }, 404);
     }
@@ -186,16 +187,17 @@ export function ttsRoutes(
     const directConfig = resolveTaskConfig(config, settings, "direct");
     const annotated = async (): Promise<Reading | null> => {
       const annId = await annotationCacheIdentity(doc);
-      const { key: annKey, doc: ann } = await loadAnnotationCache(store, doc.id, annId);
+      const { key: annKey, doc: ann, scriptCurrent } = await loadAnnotationCache(store, doc.id, annId);
+      if (!scriptCurrent) throw new ScriptUnavailableError();
       const item = annotationJobs.get(annKey)?.item(pid) ?? ann?.items[pid] ?? null;
-      const previous = doc.paragraphs[doc.paragraphs.indexOf(paragraph) - 1];
+      const offset = readIndex.offsetById.get(pid) ?? -1;
+      const previous = offset > 0 ? doc.paragraphs[offset - 1] : undefined;
       const built = buildTtsRequest(text, item, exchangeAt(paragraph, previous));
       if (!built) return null;
       const request = { ...built, speed: lineSpeed(roleSpeed, built.text) };
       const entry = openingEntry(text) ?? item?.entry;
       // 两处相同的「好」也可能有截然相反的潜台词。首版只给原句兜底，导演版仍按实际合成参数共享。
-      const repeated = ttsConfig.ttsDirector && doc.paragraphs.some(p =>
-        p.id !== pid && p.type === "dialogue" && p.text === paragraph.text);
+      const repeated = ttsConfig.ttsDirector && readIndex.repeatedDialogueTexts.has(paragraph.text);
       const key = await ttsCacheKey(doc.id, lineConfig, request, repeated ? pid : undefined);
       return { request, key, pacing: entry ? { entry, gap: 1 } : undefined };
     };

@@ -2,7 +2,7 @@ import { getJson, putJson } from "../storage/types.ts";
 import { parseMp3Strict } from "./mp3-frames.ts";
 import { getSettings, resolveTaskConfig, resolveTtsConfig } from "./settings.ts";
 import { loadScript } from "./script-loader.ts";
-import { ScriptUnavailableError, type ScriptGenerationToken } from "./script-lifecycle.ts";
+import { readCachedScriptDoc, scriptSnapshotEpoch, ScriptUnavailableError, type ScriptGenerationToken } from "./script-lifecycle.ts";
 import {
   addTakes,
   assertStudioCurrent,
@@ -119,6 +119,16 @@ interface LineSnapshot {
 
 async function stillCurrent(env: StudioEnv, ctx: StudioContext, before: LineSnapshot, line: StudioLine) {
   if (line.locked || line.selected !== before.selected || (line.revision ?? 0) !== before.revision) return false;
+  // 校验最新正文快照：同 ID 剧本刷新/换版后，旧台词生成的音频保留历史记录但不得自动选中。
+  const currentDoc = await readCachedScriptDoc(env.store, ctx.doc.id);
+  if (
+    !currentDoc ||
+    currentDoc.id !== ctx.doc.id ||
+    currentDoc.contentHash !== ctx.doc.contentHash ||
+    scriptSnapshotEpoch(currentDoc) !== scriptSnapshotEpoch(ctx.doc)
+  ) {
+    return false;
+  }
   const project = await loadProject(env.store, ctx.doc.id);
   if (!project || project.source !== ctx.project.source ||
       (project.rolesRev ?? 0) !== (ctx.project.rolesRev ?? 0) ||

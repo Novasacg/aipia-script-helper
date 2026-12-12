@@ -259,8 +259,11 @@ body.reader-bold #reader { -webkit-text-stroke: 0.3px currentColor; }
 .jump-flash { animation: evidence-flash 1.6s ease-out; }
 
 /* ── 正文段落 ── */
-/* 长剧本性能:屏幕外的台词/段落跳过渲染(不支持的浏览器自动降级为正常渲染) */
-#reader .script-cues > li > .line-block, #reader .script-cues > li > .para { content-visibility: auto; contain-intrinsic-size: auto 48px; }
+/* 长剧本性能:屏幕外的台词/段落跳过渲染(不支持的浏览器自动降级为正常渲染)；
+ * overflow-clip-margin 给「我的角色」外扩卡片与阴影留出绘制余量，无需为半数台词关闭 content-visibility。 */
+#reader .script-cues > li > .line-block, #reader .script-cues > li > .para {
+  content-visibility: auto; contain-intrinsic-size: auto 48px; overflow-clip-margin: 18px;
+}
 .para { margin: 0 0 12px; line-height: 1.9; font-size: 1em; overflow-wrap: break-word; }
 .narration { color: var(--ink-soft); line-height: 1.85; }
 /* 居中的署名/鸣谢/版权行:收紧行距,别让开头的制作信息占满一屏 */
@@ -404,8 +407,10 @@ mark {
 .dialogue:is(.mine, .tts-current) .text { font-size: 1.05em; }
 .dialogue:is(.mine, .tts-current) { transition: none; }
 }
-/* content-visibility:auto 自带绘制裁剪,会切掉卡片伸出去的圆角和阴影;高亮台词所在块照常渲染 */
-#reader .script-cues > li > .line-block:is(.is-mine, .is-tts-current) { content-visibility: visible; }
+/* 不支持 overflow-clip-margin 的旧浏览器才对高亮行退回 content-visibility:visible，避免切掉外延阴影 */
+@supports not (overflow-clip-margin: 18px) {
+  #reader .script-cues > li > .line-block:is(.is-mine, .is-tts-current) { content-visibility: visible; }
+}
 /* 「我的下一句」跳到的行:卡片外圈闪一下描边,不盖掉卡片本身 */
 @keyframes mine-flash {
   0% { outline-color: var(--accent); }

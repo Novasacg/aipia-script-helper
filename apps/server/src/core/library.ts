@@ -1,10 +1,14 @@
 import type { KVStore } from "../storage/types.ts";
 import { getJson, putJson } from "../storage/types.ts";
 import type { ReadingPos } from "../types.ts";
-import { ScriptUnavailableError, requireScript, withScriptLifecycle } from "./script-lifecycle.ts";
-import { AccountUnavailableError, withAccountWrite } from "./account-lifecycle.ts";
+import { ScriptUnavailableError, requireScript, scriptSnapshotEpoch, withScriptRead } from "./script-lifecycle.ts";
+import { AccountUnavailableError, withAccountSharedWrite } from "./account-lifecycle.ts";
+import { ScopedSerialLock } from "./serial-lock.ts";
 import { invalidateLibraryReads } from "./script-events.ts";
 import { loadScript } from "./script-loader.ts";
+
+const libraryEntryLocks = new ScopedSerialLock<KVStore, string>();
+const entryLockKey = (slug: string, id: string) => `${slug}\0${id}`;
 
 /**
  * 个人书架:决定每个用户在剧本列表里看到哪些剧本,并承载该用户的云端排序与继续阅读状态。
@@ -116,27 +120,29 @@ async function writeLibraryEntry(
   allowDisabled: boolean,
   snapshot?: RestoreLibSnapshot,
 ): Promise<boolean> {
-  return withAccountWrite(
+  return withAccountSharedWrite(
     store,
     slug,
     () =>
-      withScriptLifecycle(store, id, async () => {
-        await requireScript(store, id);
-        const key = libKey(slug, id);
-        if (await store.get(key)) return false;
-        const nowMs = Date.now();
-        const addedAt = sanitizeIsoTimestamp(snapshot?.addedAt, nowMs) ?? new Date(nowMs).toISOString();
-        const lastReadAt = sanitizeIsoTimestamp(snapshot?.lastReadAt, nowMs);
-        const readPos = sanitizeReadingPos(snapshot?.readPos);
-        await putJson(store, key, {
-          id,
-          addedAt,
-          ...(lastReadAt ? { lastReadAt } : {}),
-          ...(readPos ? { readPos } : {}),
-        });
-        invalidateLibraryReads(store, slug);
-        return true;
-      }),
+      withScriptRead(store, id, () =>
+        libraryEntryLocks.run(store, entryLockKey(slug, id), async () => {
+          await requireScript(store, id);
+          const key = libKey(slug, id);
+          if (await store.get(key)) return false;
+          const nowMs = Date.now();
+          const addedAt = sanitizeIsoTimestamp(snapshot?.addedAt, nowMs) ?? new Date(nowMs).toISOString();
+          const lastReadAt = sanitizeIsoTimestamp(snapshot?.lastReadAt, nowMs);
+          const readPos = sanitizeReadingPos(snapshot?.readPos);
+          await putJson(store, key, {
+            id,
+            addedAt,
+            ...(lastReadAt ? { lastReadAt } : {}),
+            ...(readPos ? { readPos } : {}),
+          });
+          invalidateLibraryReads(store, slug);
+          return true;
+        }),
+      ),
     { allowDisabled },
   );
 }
@@ -155,40 +161,62 @@ export async function restoreToLibrary(
   return writeLibraryEntry(store, slug, id, false, snapshot);
 }
 
+export interface ScriptSnapshotExpectation {
+  epoch: number;
+  contentHash: string;
+}
+
 /**
  * 打开剧本时调用:若未在书架则收入书架,同时刷新云端 lastReadAt(保留既有 addedAt 与 readPos)。
- * 返回最新的书架条目,供 GET /api/scripts/:id 一次性带回云端阅读进度。
+ * 使用共享账号/剧本读锁 + 单条 (slug, id) 写锁,多人并发打开同一剧本不再互相阻塞。
+ * 若传入 expected 快照,在锁内校验同 ID 剧本未被删除重建或换版。
  */
 export async function touchLibraryRead(
   store: KVStore,
   slug: string,
   id: string,
+  expected?: ScriptSnapshotExpectation,
 ): Promise<LibEntry> {
-  return withAccountWrite(store, slug, () =>
-    withScriptLifecycle(store, id, async () => {
-      await requireScript(store, id);
-      const key = libKey(slug, id);
-      const existing = await getJson<StoredLibEntry>(store, key);
-      const now = new Date().toISOString();
-      const readPos = sanitizeReadingPos(existing?.readPos);
-      const seqs = readProgressSeqs(existing);
-      const next: StoredLibEntry = {
-        id,
-        addedAt: typeof existing?.addedAt === "string" && existing.addedAt ? existing.addedAt : now,
-        lastReadAt: now,
-        ...(readPos ? { readPos } : {}),
-        ...(Object.keys(seqs).length ? { progressSeqs: seqs } : {}),
-      };
-      await putJson(store, key, next);
-      invalidateLibraryReads(store, slug);
-      return normalizeEntry(next, id);
-    }),
+  return withAccountSharedWrite(store, slug, () =>
+    withScriptRead(store, id, () =>
+      libraryEntryLocks.run(store, entryLockKey(slug, id), async () => {
+        const current = await requireScript(store, id);
+        if (
+          expected &&
+          (scriptSnapshotEpoch(current) !== expected.epoch || current.contentHash !== expected.contentHash)
+        ) {
+          throw new ScriptUnavailableError();
+        }
+        const key = libKey(slug, id);
+        const existing = await getJson<StoredLibEntry>(store, key);
+        const now = new Date().toISOString();
+        const readPos = sanitizeReadingPos(existing?.readPos);
+        const seqs = readProgressSeqs(existing);
+        const next: StoredLibEntry = {
+          id,
+          addedAt: typeof existing?.addedAt === "string" && existing.addedAt ? existing.addedAt : now,
+          lastReadAt: now,
+          ...(readPos ? { readPos } : {}),
+          ...(Object.keys(seqs).length ? { progressSeqs: seqs } : {}),
+        };
+        await putJson(store, key, next);
+        invalidateLibraryReads(store, slug);
+        return normalizeEntry(next, id);
+      }),
+    ),
   );
+}
+
+/** 只读读取单条书架记录(用于 HEAD 等无副作用路径)。 */
+export async function readLibraryEntry(store: KVStore, slug: string, id: string): Promise<LibEntry | null> {
+  const existing = await getJson<StoredLibEntry>(store, libKey(slug, id));
+  return existing ? normalizeEntry(existing, id) : null;
 }
 
 /**
  * 保存云端阅读进度并刷新 lastReadAt。
  * 若该剧本已从当前用户书架移出,直接返回 null,避免旧标签页延迟上报把已删除的剧本复活回书架。
+ * 同一会话的重复序号(<= prevSeq)严格幂等,既避免重试覆盖另一标签页的新进度,也省去多余落盘。
  */
 export async function updateLibraryProgress(
   store: KVStore,
@@ -199,40 +227,44 @@ export async function updateLibraryProgress(
 ): Promise<LibEntry | null> {
   const clean = sanitizeReadingPos(pos);
   if (!clean) throw new RangeError("无效的阅读进度");
-  return withAccountWrite(store, slug, () =>
-    withScriptLifecycle(store, id, async () => {
-      await requireScript(store, id);
-      const key = libKey(slug, id);
-      const existing = await getJson<StoredLibEntry>(store, key);
-      if (!existing) return null;
-      const existingSeqs = readProgressSeqs(existing);
-      const hasOrder = typeof meta?.session === "string" && meta.session.length > 0 &&
-        typeof meta.seq === "number" && Number.isSafeInteger(meta.seq) && meta.seq > 0;
-      if (hasOrder) {
-        const prevSeq = existingSeqs[meta.session!];
-        if (typeof prevSeq === "number" && meta.seq! < prevSeq) {
-          return normalizeEntry(existing, id);
+  return withAccountSharedWrite(store, slug, () =>
+    withScriptRead(store, id, () =>
+      libraryEntryLocks.run(store, entryLockKey(slug, id), async () => {
+        await requireScript(store, id);
+        const key = libKey(slug, id);
+        const existing = await getJson<StoredLibEntry>(store, key);
+        if (!existing) return null;
+        const existingSeqs = readProgressSeqs(existing);
+        const hasOrder = typeof meta?.session === "string" && meta.session.length > 0 &&
+          typeof meta.seq === "number" && Number.isSafeInteger(meta.seq) && meta.seq > 0;
+        if (hasOrder) {
+          const prevSeq = existingSeqs[meta.session!];
+          if (typeof prevSeq === "number" && meta.seq! <= prevSeq) {
+            return normalizeEntry(existing, id);
+          }
         }
-      }
-      const nextSeqs = hasOrder ? withUpdatedProgressSeq(existingSeqs, meta.session!, meta.seq!) : existingSeqs;
-      const now = new Date().toISOString();
-      const next: StoredLibEntry = {
-        id,
-        addedAt: typeof existing.addedAt === "string" && existing.addedAt ? existing.addedAt : now,
-        lastReadAt: now,
-        readPos: clean,
-        ...(Object.keys(nextSeqs).length ? { progressSeqs: nextSeqs } : {}),
-      };
-      await putJson(store, key, next);
-      invalidateLibraryReads(store, slug);
-      return normalizeEntry(next, id);
-    }),
+        const nextSeqs = hasOrder ? withUpdatedProgressSeq(existingSeqs, meta.session!, meta.seq!) : existingSeqs;
+        const now = new Date().toISOString();
+        const next: StoredLibEntry = {
+          id,
+          addedAt: typeof existing.addedAt === "string" && existing.addedAt ? existing.addedAt : now,
+          lastReadAt: now,
+          readPos: clean,
+          ...(Object.keys(nextSeqs).length ? { progressSeqs: nextSeqs } : {}),
+        };
+        await putJson(store, key, next);
+        invalidateLibraryReads(store, slug);
+        return normalizeEntry(next, id);
+      }),
+    ),
   );
 }
 
 /** 移出书架。只删这一层索引(含该用户对这本的阅读进度),绝不触碰剧本本体(本体留给管理员后台清理)。 */
 export async function removeFromLibrary(store: KVStore, slug: string, id: string): Promise<void> {
-  await withAccountWrite(store, slug, () => store.delete(libKey(slug, id)));
+  await withAccountSharedWrite(store, slug, () =>
+    libraryEntryLocks.run(store, entryLockKey(slug, id), () => store.delete(libKey(slug, id))),
+  );
   invalidateLibraryReads(store, slug);
 }
 

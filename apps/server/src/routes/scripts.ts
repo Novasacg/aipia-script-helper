@@ -4,10 +4,11 @@ import type { AppDeps, AppEnv } from "../http/context.ts";
 import { recordAction } from "../http/audit.ts";
 import { createRateLimitChecker, modelRateLimiter, rateLimitedResponse } from "../http/rate-limit.ts";
 import { prepareBrowserArticle, extractArticleId, MAX_PUBLIC_FETCH_BYTES, PublicFetchError, SCRIPT_ID_RE } from "../core/fetcher.ts";
-import { etagMatches, weakEtag } from "../http/etag.ts";
+import { etagMatches } from "../http/etag.ts";
 import { parseCoverUrl, saveCover } from "../core/covers.ts";
 import {
   addToLibrary,
+  readLibraryEntry,
   removeFromLibrary,
   restoreToLibrary,
   sanitizeReadingPos,
@@ -16,15 +17,15 @@ import {
   type RestoreLibSnapshot,
 } from "../core/library.ts";
 import { loadTags, tagSummary } from "../core/tags.ts";
-import { captureScriptGeneration, ScriptUnavailableError } from "../core/script-lifecycle.ts";
+import { captureScriptGeneration, scriptSnapshotEpoch, ScriptUnavailableError } from "../core/script-lifecycle.ts";
 import {
   ArticleNotFoundError,
   hasScriptBody,
   ingestPublicArticle,
-  libraryScriptsJson,
+  libraryScriptsResponse,
   loadScript,
 } from "../core/script-service.ts";
-import { scriptView } from "../http/views.ts";
+import { scriptView, scriptViewJsonPrefix } from "../http/views.ts";
 import { clutterView } from "../core/clutter.ts";
 import { getJson } from "../storage/types.ts";
 import type { ScriptDoc } from "../types.ts";
@@ -42,8 +43,7 @@ export function scriptRoutes(deps: AppDeps): Hono<AppEnv> {
 
   // 列表只返回当前用户书架里的剧本;全局缓存池留给管理员后台审阅。
   app.get("/", async (c) => {
-    const body = await libraryScriptsJson(store, c.get("identity").slug);
-    const etag = await weakEtag(body);
+    const { body, etag } = await libraryScriptsResponse(store, c.get("identity").slug);
     c.header("cache-control", "private, no-cache");
     c.header("vary", "Authorization, Accept-Encoding");
     c.header("etag", etag);
@@ -134,21 +134,32 @@ export function scriptRoutes(deps: AppDeps): Hono<AppEnv> {
   app.get("/:id", async (c) => {
     const id = c.req.param("id");
     if (!SCRIPT_ID_RE.test(id)) return c.json({ error: "无效的剧本编号" }, 400);
+    c.header("cache-control", "private, no-store");
     try {
       const doc = await loadScript(store, id);
       if (!doc) return c.json({ error: "未找到该剧本" }, 404);
-      // 制作信息只是显示层的折叠提示，单独字段返回，正文和段落编号不变；与入书架、标签并发执行省往返
+      const slug = c.get("identity").slug;
+      const isHead = c.req.method === "HEAD";
+      // 制作信息只是显示层的折叠提示，单独字段返回，正文和段落编号不变；与入书架、标签并发执行省往返。
+      // HEAD 请求只读状态，不产生入架和刷新最近阅读的副作用。
       const [libEntry, clutter, tagDoc] = await Promise.all([
-        touchLibraryRead(store, c.get("identity").slug, id),
+        isHead
+          ? readLibraryEntry(store, slug, id)
+          : touchLibraryRead(store, slug, id, {
+              epoch: scriptSnapshotEpoch(doc),
+              contentHash: doc.contentHash,
+            }),
         clutterView(store, doc),
         loadTags(store, id),
       ]);
-      return c.json({
-        ...scriptView(doc),
+      const tail = JSON.stringify({
         clutter,
         tags: tagSummary(tagDoc) ?? null,
-        lastReadAt: libEntry.lastReadAt ?? null,
-        readPos: libEntry.readPos ?? null,
+        lastReadAt: libEntry?.lastReadAt ?? null,
+        readPos: libEntry?.readPos ?? null,
+      });
+      return c.body(`${scriptViewJsonPrefix(doc)},${tail.slice(1)}`, 200, {
+        "content-type": "application/json; charset=utf-8",
       });
     } catch (err) {
       if (err instanceof ScriptUnavailableError) {

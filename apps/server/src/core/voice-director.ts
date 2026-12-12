@@ -630,19 +630,41 @@ export class VoiceDirector {
     }
   }
 
+  /** 一次遍历同时取出整本排戏进度与已排好的逐句说戏，避免制作台全量加载时对 vdir: 扫描两遍。 */
+  async cachedSnapshot(doc: ScriptDoc, config: AppConfig): Promise<{ progress: DirectProgress; directions: Map<number, LineDirection> }> {
+    const fingerprint = directorConfigFingerprint(config);
+    const { blocks } = directorIndex(doc);
+    const epoch = scriptSnapshotEpoch(doc);
+    const missing: number[] = [];
+    const directions = new Map<number, LineDirection>();
+    let running = this.chains.has(`${epoch}|${doc.id}:${doc.contentHash}:${fingerprint}`);
+    let done = 0;
+    let failed = 0;
+    for (const block of blocks) {
+      const key = await blockKey(doc, block, fingerprint);
+      const direction = await loadDirection(this.store, key);
+      if (direction) {
+        for (const index of block.lines) {
+          const line = direction.lines[String(index)];
+          if (line) directions.set(index, { line, beat: beatOf(direction.beats, index) });
+        }
+      }
+      const gaps = missingLines(block, direction);
+      missing.push(...gaps);
+      const task = epoch + "|" + key;
+      if (!gaps.length) done++;
+      else if (this.running.has(task)) running = true;
+      else if ((this.failedUntil.get(task) ?? 0) > Date.now()) failed++;
+    }
+    return {
+      progress: { total: blocks.length, done, failed, running, missingLines: missing },
+      directions,
+    };
+  }
+
   /** 已排好的各句说戏(按段号),不发导演请求:制作台一次算整本每句的状态用 */
   async cachedDirections(doc: ScriptDoc, config: AppConfig): Promise<Map<number, LineDirection>> {
-    const fingerprint = directorConfigFingerprint(config);
-    const out = new Map<number, LineDirection>();
-    for (const block of directorIndex(doc).blocks) {
-      const direction = await loadDirection(this.store, await blockKey(doc, block, fingerprint));
-      if (!direction) continue;
-      for (const index of block.lines) {
-        const line = direction.lines[String(index)];
-        if (line) out.set(index, { line, beat: beatOf(direction.beats, index) });
-      }
-    }
-    return out;
+    return (await this.cachedSnapshot(doc, config)).directions;
   }
 
   /**

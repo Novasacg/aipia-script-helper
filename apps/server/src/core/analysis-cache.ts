@@ -5,7 +5,7 @@ import { PARSER_VERSION } from "./parser.ts";
 import { ANALYSIS_PROMPT_VERSION, buildAnalysisInstruction } from "./prompt.ts";
 import { getJson, putJson, type KVStore } from "../storage/types.ts";
 import type { AnalysisDoc, ScriptDoc } from "../types.ts";
-import { readCachedScriptDoc, scriptSnapshotEpoch, ScriptUnavailableError, type ScriptGenerationToken, withCurrentScriptGeneration, withScriptLifecycle } from "./script-lifecycle.ts";
+import { readCachedScriptDoc, scriptSnapshotEpoch, ScriptUnavailableError, type ScriptGenerationToken, withCurrentScriptGeneration, withScriptLifecycle, withScriptRead } from "./script-lifecycle.ts";
 
 const ANALYSIS_NAMESPACE = "an";
 
@@ -59,8 +59,19 @@ export async function legacyVersionedAnalysisCacheKey(
   return `${ns}:${id}:${contentHash.slice(0, 8)}:${identity.slice(0, 12)}`;
 }
 
-async function analysisInputFingerprint(doc: ScriptDoc): Promise<string> {
-  return sha256Hex(JSON.stringify([buildAnalysisContext(doc), buildAnalysisInstruction(doc)]));
+const analysisInputFpMemo = new WeakMap<ScriptDoc, Promise<string>>();
+const analysisIdentityMemo = new WeakMap<ScriptDoc, Promise<AnalysisCacheIdentity>>();
+
+function analysisInputFingerprint(doc: ScriptDoc): Promise<string> {
+  let cached = analysisInputFpMemo.get(doc);
+  if (!cached) {
+    cached = sha256Hex(JSON.stringify([buildAnalysisContext(doc), buildAnalysisInstruction(doc)])).catch((err) => {
+      if (analysisInputFpMemo.get(doc) === cached) analysisInputFpMemo.delete(doc);
+      throw err;
+    });
+    analysisInputFpMemo.set(doc, cached);
+  }
+  return cached;
 }
 
 /** 按模型区分的身份:评估脚本比较不同模型时用(eval-an:),正式缓存用 analysisCacheIdentity。 */
@@ -102,26 +113,36 @@ export async function versionedAnalysisCacheIdentity(
 }
 
 /** 正式缓存身份:不含模型,v3 键;内容、提示词、流水线版本或实际输入变了才失效。 */
-export async function analysisCacheIdentity(doc: ScriptDoc): Promise<AnalysisCacheIdentity> {
-  const inputFingerprint = await analysisInputFingerprint(doc);
-  const digest = await sha256Hex(JSON.stringify([
-    doc.contentHash,
-    ANALYSIS_PROMPT_VERSION,
-    ANALYSIS_PIPELINE_VERSION,
-    inputFingerprint,
-  ]));
-  return {
-    scriptId: doc.id,
-    epoch: scriptSnapshotEpoch(doc),
-    contentHash: doc.contentHash,
-    promptVersion: ANALYSIS_PROMPT_VERSION,
-    pipelineVersion: ANALYSIS_PIPELINE_VERSION,
-    configFingerprint: null,
-    inputFingerprint,
-    truncated: doc.maybeTruncated,
-    key: `${ANALYSIS_NAMESPACE}:${doc.id}:v3:${digest}`,
-    legacyKey: null,
-  };
+export function analysisCacheIdentity(doc: ScriptDoc): Promise<AnalysisCacheIdentity> {
+  let cached = analysisIdentityMemo.get(doc);
+  if (!cached) {
+    cached = (async () => {
+      const inputFingerprint = await analysisInputFingerprint(doc);
+      const digest = await sha256Hex(JSON.stringify([
+        doc.contentHash,
+        ANALYSIS_PROMPT_VERSION,
+        ANALYSIS_PIPELINE_VERSION,
+        inputFingerprint,
+      ]));
+      return {
+        scriptId: doc.id,
+        epoch: scriptSnapshotEpoch(doc),
+        contentHash: doc.contentHash,
+        promptVersion: ANALYSIS_PROMPT_VERSION,
+        pipelineVersion: ANALYSIS_PIPELINE_VERSION,
+        configFingerprint: null,
+        inputFingerprint,
+        truncated: doc.maybeTruncated,
+        key: `${ANALYSIS_NAMESPACE}:${doc.id}:v3:${digest}`,
+        legacyKey: null,
+      };
+    })().catch((err) => {
+      if (analysisIdentityMemo.get(doc) === cached) analysisIdentityMemo.delete(doc);
+      throw err;
+    });
+    analysisIdentityMemo.set(doc, cached);
+  }
+  return cached;
 }
 
 function sameGenerator(cachedFingerprint: string | undefined, expected: AnalysisCacheIdentity): boolean {
@@ -215,14 +236,16 @@ export async function loadAnalysisCacheState(
   expected: AnalysisCacheIdentity,
   options: { migrate?: boolean; currentOnly?: boolean } = {},
 ): Promise<{ doc: AnalysisDoc | null; scriptCurrent: boolean; sourceKey: string | null }> {
-  return withScriptLifecycle(store, expected.scriptId, async () => {
+  const result = await withScriptRead(store, expected.scriptId, async () => {
     if (!(await analysisStillCurrent(store, expected))) {
-      return { doc: null, scriptCurrent: false, sourceKey: null };
+      return { doc: null, scriptCurrent: false, sourceKey: null, migrateDoc: null as (AnalysisDoc & { inputFingerprint: string }) | null };
     }
     const current = await getJson<AnalysisDoc>(store, expected.key);
-    if (isAnalysisCacheValid(current, expected)) return { doc: current, scriptCurrent: true, sourceKey: expected.key };
+    if (isAnalysisCacheValid(current, expected)) {
+      return { doc: current, scriptCurrent: true, sourceKey: expected.key, migrateDoc: null };
+    }
 
-    if (options.currentOnly) return { doc: null, scriptCurrent: true, sourceKey: null };
+    if (options.currentOnly) return { doc: null, scriptCurrent: true, sourceKey: null, migrateDoc: null };
     let found: CacheEntry<AnalysisDoc> | null = null;
     if (expected.legacyKey !== null) {
       const legacy = await getJson<AnalysisDoc>(store, expected.legacyKey);
@@ -230,17 +253,27 @@ export async function loadAnalysisCacheState(
     } else {
       found = await bestLegacyAnalysis(store, expected);
     }
-    if (!found) return { doc: null, scriptCurrent: true, sourceKey: null };
+    if (!found) return { doc: null, scriptCurrent: true, sourceKey: null, migrateDoc: null };
     const migrated: AnalysisDoc & { inputFingerprint: string } = {
       ...found.doc,
       inputFingerprint: expected.inputFingerprint,
     };
-    // 迁移是 best-effort：新键暂时不可写时，仍应返回已校验的旧缓存。
-    if (options.migrate !== false && await store.get(expected.key) === null) {
-      await putJson(store, expected.key, migrated).catch(() => {});
-    }
-    return { doc: migrated, scriptCurrent: true, sourceKey: found.key };
+    return {
+      doc: migrated,
+      scriptCurrent: true,
+      sourceKey: found.key,
+      migrateDoc: options.migrate !== false ? migrated : null,
+    };
   });
+  // 迁移是 best-effort：仅在命中旧键时才短持独占锁回写新键，普通读取全程共享读锁。
+  if (result.migrateDoc) {
+    await withScriptLifecycle(store, expected.scriptId, async () => {
+      if (await analysisStillCurrent(store, expected) && await store.get(expected.key) === null) {
+        await putJson(store, expected.key, result.migrateDoc!);
+      }
+    }).catch(() => {});
+  }
+  return { doc: result.doc, scriptCurrent: result.scriptCurrent, sourceKey: result.sourceKey };
 }
 
 export async function loadAnalysisCache(

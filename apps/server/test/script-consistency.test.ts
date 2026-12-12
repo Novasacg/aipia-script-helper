@@ -4,7 +4,7 @@ import { createApp } from "../src/app.ts";
 import { loadConfig } from "../src/config.ts";
 import { consolidateGeneratedCaches } from "../src/core/cache-cleanup.ts";
 import { ruleFlags, validateClutter } from "../src/core/clutter.ts";
-import { addToLibrary, removeFromLibrary } from "../src/core/library.ts";
+import { addToLibrary, readLibraryEntry, removeFromLibrary, touchLibraryRead, updateLibraryProgress } from "../src/core/library.ts";
 import { captureScriptGeneration, readCachedScriptDoc, ScriptUnavailableError } from "../src/core/script-lifecycle.ts";
 import { loadScriptMeta } from "../src/core/script-meta.ts";
 import { groundReviewCues, persistReviewCache, reviewCacheIdentity, reviewScript } from "../src/core/script-review.ts";
@@ -264,4 +264,91 @@ test("旧三参数评审提交也区分同本同正文重建前后的快照，�
   assert.equal(await store.get(after.key), raw);
   assert.equal(Object.hasOwn(JSON.parse(raw!), "epoch"), false);
   assert.equal(Object.hasOwn(JSON.parse((await store.get("script:1"))!), "epoch"), false);
+});
+
+test("多用户并发打开同一本走共享读锁，不相互串行阻塞", async () => {
+  const store = new MemoryStore();
+  await seed(store, "1");
+  const slugs = Array.from({ length: 8 }, (_, i) => `user-${i}`);
+  for (const s of slugs) await putJson(store, `user:${s}`, { enabled: true, credentialVersion: 0 });
+  const origPut = store.put.bind(store);
+  let active = 0;
+  let peak = 0;
+  vi.spyOn(store, "put").mockImplementation(async (key, value) => {
+    if (key.startsWith("lib:")) {
+      active += 1;
+      peak = Math.max(peak, active);
+      await new Promise((r) => setTimeout(r, 15));
+      try {
+        return await origPut(key, value);
+      } finally {
+        active -= 1;
+      }
+    }
+    return origPut(key, value);
+  });
+  await Promise.all(slugs.map((s) => touchLibraryRead(store, s, "1")));
+  assert.ok(peak > 1, `期望多用户并发打开并行落盘，但 peak=${peak}`);
+});
+
+test("同序号离线重放幂等跳过，不覆盖其他标签页较新进度也不产生磁盘写入", async () => {
+  const store = new MemoryStore();
+  await seed(store, "1");
+  await addToLibrary(store, slug, "1");
+  const first = await updateLibraryProgress(store, slug, "1", { i: 10, p: 20 }, { session: "tab-a", seq: 1 });
+  assert.equal(first?.readPos?.i, 10);
+  const second = await updateLibraryProgress(store, slug, "1", { i: 80, p: 65 }, { session: "tab-b", seq: 1 });
+  assert.equal(second?.readPos?.i, 80);
+
+  const puts = vi.spyOn(store, "put");
+  const replay = await updateLibraryProgress(store, slug, "1", { i: 10, p: 20 }, { session: "tab-a", seq: 1 });
+  assert.equal(replay?.readPos?.i, 80);
+  assert.equal(replay?.readPos?.p, 65);
+  assert.equal(puts.mock.calls.length, 0);
+});
+
+test("同号删后重建拒绝旧快照写回书架；HEAD /api/scripts/:id 不产生副作用", async () => {
+  const store = new MemoryStore();
+  const app = createApp({ store, config });
+  const headers = { authorization: "Bearer local" };
+  const doc1 = await seed(store, "1", "旧版");
+  const gen1 = await captureScriptGeneration(store, "1");
+
+  const head = await app.request("/api/scripts/1", { method: "HEAD", headers });
+  assert.equal(head.status, 200);
+  assert.equal(await readLibraryEntry(store, slug, "1"), null);
+
+  await deleteScript(store, "1");
+  await seed(store, "1", "新版");
+  await assert.rejects(
+    touchLibraryRead(store, slug, "1", { epoch: gen1.epoch, contentHash: doc1.contentHash }),
+    ScriptUnavailableError,
+  );
+  assert.equal(await readLibraryEntry(store, slug, "1"), null);
+});
+
+test("书架列表响应缓存命中 304 零 store 读取，写入后立即失效", async () => {
+  const store = new MemoryStore();
+  const app = createApp({ store, config });
+  const headers = { authorization: "Bearer local" };
+  await seed(store, "1", "初始标题");
+  await addToLibrary(store, slug, "1");
+
+  const first = await app.request("/api/scripts", { headers });
+  assert.equal(first.status, 200);
+  const etag = first.headers.get("etag")!;
+  assert.ok(etag);
+
+  const gets = vi.spyOn(store, "get");
+  const lists = vi.spyOn(store, "list");
+  const hit = await app.request("/api/scripts", { headers: { ...headers, "if-none-match": etag } });
+  assert.equal(hit.status, 304);
+  assert.equal(gets.mock.calls.length, 0);
+  assert.equal(lists.mock.calls.length, 0);
+
+  await seed(store, "2", "新加剧本");
+  await addToLibrary(store, slug, "2");
+  const miss = await app.request("/api/scripts", { headers: { ...headers, "if-none-match": etag } });
+  assert.equal(miss.status, 200);
+  assert.equal((await miss.json()).length, 2);
 });

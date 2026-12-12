@@ -250,7 +250,11 @@ export class TtsJobRegistry {
   issueTicket(store: KVStore, key: string, now = Date.now(), generation?: ScriptGenerationToken): string {
     if (generation && !isCurrentScriptGeneration(store, generation)) throw new ScriptUnavailableError();
     if (this.tickets.size >= MAX_TICKETS) {
-      for (const [id, ticket] of this.tickets) if (ticket.expiresAt <= now) this.tickets.delete(id);
+      // TTL 固定，Map 按插入顺序排列：从头部清理过期项，遇到首个未过期项即可停止。
+      for (const [id, ticket] of this.tickets) {
+        if (ticket.expiresAt > now) break;
+        this.tickets.delete(id);
+      }
       // 仍满:丢最早发的(Map 按插入顺序)
       for (const id of this.tickets.keys()) {
         if (this.tickets.size < MAX_TICKETS) break;

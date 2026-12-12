@@ -6,7 +6,7 @@ import { ANNOTATION_PIPELINE_VERSION } from "./annotator.ts";
 import { PARSER_VERSION } from "./parser.ts";
 import { type CacheEntry, listScriptEntries, newestFirst, pipelineVersionOf, pruneOtherEntries } from "./latest-cache.ts";
 import { buildScriptContext, PROMPT_VERSION } from "./prompt.ts";
-import { readCachedScriptDoc, requireScript, scriptSnapshotEpoch, ScriptUnavailableError, type ScriptGenerationToken, withCurrentScriptGeneration, withScriptLifecycle } from "./script-lifecycle.ts";
+import { getScriptReadIndex, readCachedScriptDoc, requireScript, scriptSnapshotEpoch, ScriptUnavailableError, type ScriptGenerationToken, withCurrentScriptGeneration, withScriptLifecycle, withScriptRead } from "./script-lifecycle.ts";
 
 export type AnnotationCacheOutcome = "checkpoint" | "failed" | "completed";
 export type AnnotationCacheDecision = "preserve" | "save-partial" | "commit-final";
@@ -43,10 +43,19 @@ export const legacyAnnotationKey = (id: string, contentHash: string): string =>
 const INPUT_FP_CACHE_MAX = 1000;
 const ANN_META_MEMO_MAX = 4_000;
 const inputFingerprintMemo = new Map<string, string>();
+const annIdentityMemo = new WeakMap<ScriptDoc, Promise<AnnotationCacheIdentity>>();
 const ANN_VALID_MAX_BYTES = 16 * 1024 * 1024;
+interface AnnotationMemoEntry {
+  raw: string;
+  identityKey: string;
+  valid: boolean;
+  checkedIds: boolean;
+  doc: AnnotationDoc | null;
+  bytes: number;
+}
 interface AnnotationMemo {
   bytes: number;
-  entries: Map<string, { raw: string; identityKey: string; valid: boolean; bytes: number }>;
+  entries: Map<string, AnnotationMemoEntry>;
 }
 const annValidMemo = new WeakMap<KVStore, AnnotationMemo>();
 const annMetaMemo = new WeakMap<KVStore, Map<string, { raw: string; meta: AnnotationMetaRecord }>>();
@@ -114,6 +123,17 @@ async function writeAnnotationMeta(
 ): Promise<void> {
   const pipelineVersion = pipelineVersionOf(doc.configFingerprint);
   if (pipelineVersion === null || !doc.inputFingerprint) return;
+  const existing = await loadAnnotationMeta(store, id);
+  if (
+    existing &&
+    existing.key === key &&
+    existing.contentHash === doc.contentHash &&
+    existing.promptVersion === doc.promptVersion &&
+    existing.pipelineVersion === pipelineVersion &&
+    existing.inputFingerprint === doc.inputFingerprint
+  ) {
+    return;
+  }
   await putJson(store, annMetaKey(id), {
     v: ANN_META_VERSION,
     key,
@@ -154,16 +174,24 @@ export async function annotationInputFingerprint(doc: ScriptDoc): Promise<string
  * 生成身份不含模型:换标注模型后旧标注照常可读,重新标注时原地覆盖。
  * 新生成的结果按当前版本写入；兼容的旧提示词结果在读取时复用。
  */
-export async function annotationCacheIdentity(doc: ScriptDoc): Promise<AnnotationCacheIdentity> {
-  return {
-    scriptId: doc.id,
-    epoch: scriptSnapshotEpoch(doc),
-    dialogueIds: new Set(doc.paragraphs.filter(p => p.type === "dialogue" && !p.voiceEffect).map(p => p.id)),
-    contentHash: doc.contentHash,
-    promptVersion: PROMPT_VERSION,
-    pipelineVersion: ANNOTATION_PIPELINE_VERSION,
-    inputFingerprint: await annotationInputFingerprint(doc),
-  };
+export function annotationCacheIdentity(doc: ScriptDoc): Promise<AnnotationCacheIdentity> {
+  let cached = annIdentityMemo.get(doc);
+  if (!cached) {
+    cached = (async () => ({
+      scriptId: doc.id,
+      epoch: scriptSnapshotEpoch(doc),
+      dialogueIds: getScriptReadIndex(doc).dialogueIds,
+      contentHash: doc.contentHash,
+      promptVersion: PROMPT_VERSION,
+      pipelineVersion: ANNOTATION_PIPELINE_VERSION,
+      inputFingerprint: await annotationInputFingerprint(doc),
+    }))().catch((err) => {
+      if (annIdentityMemo.get(doc) === cached) annIdentityMemo.delete(doc);
+      throw err;
+    });
+    annIdentityMemo.set(doc, cached);
+  }
+  return cached;
 }
 
 /** v4 键:不含模型;v3/v2 键按模型分开存,只在读取未命中时扫描、迁移。 */
@@ -232,8 +260,10 @@ async function bestLegacyAnnotation(
   identity: AnnotationCacheIdentity,
   skipKey: string,
 ): Promise<AnnotationDoc | null> {
-  const valid = (await listScriptEntries<AnnotationDoc>(store, NAMESPACE, id))
-    .filter((entry) => entry.key !== skipKey && isAnnotationCacheValid(entry.doc, identity))
+  const keys = (await store.list(`${NAMESPACE}:${id}:`)).filter((k) => k !== skipKey);
+  if (!keys.length) return null;
+  const valid = (await listScriptEntries<AnnotationDoc>(store, NAMESPACE, id, keys))
+    .filter((entry) => isAnnotationCacheValid(entry.doc, identity))
     .sort(preferAnnotation);
   return valid[0]?.doc ?? null;
 }
@@ -264,26 +294,36 @@ export async function loadAnnotationCache(
   { currentOnly = false } = {},
 ): Promise<{ key: string; doc: AnnotationDoc | null; scriptCurrent: boolean }> {
   const key = await annotationCacheKey(id, identity);
-  return withScriptLifecycle(store, id, async () => {
+  const identityKey = `${identity.contentHash}|${identity.promptVersion}|${identity.pipelineVersion}|${identity.inputFingerprint}`;
+  const result = await withScriptRead(store, id, async () => {
     if (id !== identity.scriptId || !(await currentScriptMatches(store, identity))) {
-      return { key, doc: null, scriptCurrent: false };
+      return { key, doc: null as AnnotationDoc | null, scriptCurrent: false, migrate: null as { doc: AnnotationDoc; expectedRaw: string | null } | null };
     }
-    const current = await getJson<AnnotationDoc>(store, key);
-    const validCurrent = isAnnotationCacheValid(current, identity) ? current : null;
-    if (validCurrent) Object.setPrototypeOf(validCurrent.items, null);
-    if (currentOnly || isAnnotationDocComplete(validCurrent)) return { key, doc: validCurrent, scriptCurrent: true };
+    const checked = await validateStoredAnnotation(store, key, identity, identityKey);
+    const validCurrent = checked.valid ? checked.doc : null;
+    if (currentOnly || isAnnotationDocComplete(validCurrent)) {
+      return { key, doc: validCurrent, scriptCurrent: true, migrate: null };
+    }
     const legacy = await bestLegacyAnnotation(store, id, identity, key);
     if (!legacy || (validCurrent && preferAnnotation({ key, doc: validCurrent }, { key, doc: legacy }) <= 0)) {
-      return { key, doc: validCurrent, scriptCurrent: true };
+      return { key, doc: validCurrent, scriptCurrent: true, migrate: null };
     }
     Object.setPrototypeOf(legacy.items, null);
-    // 迁移只是读取旁路的优化；新键暂时不可写时仍返回已验证旧缓存。旧代键由启动清理删除。
-    if (validCurrent || await store.get(key) === null) {
-      evictAnnotationMemo(store, id);
-      await putJson(store, key, legacy).then(() => syncAnnotationMeta(store, id, key, legacy)).catch(() => {});
-    }
-    return { key, doc: legacy, scriptCurrent: true };
+    return { key, doc: legacy, scriptCurrent: true, migrate: { doc: legacy, expectedRaw: checked.raw } };
   });
+  // 迁移只是读取旁路的优化；仅在需要写入新键时短暂获取独占锁，常规读取全程共享读锁。
+  if (result.migrate) {
+    const { doc: legacy, expectedRaw } = result.migrate;
+    await withScriptLifecycle(store, id, async () => {
+      if (!(await currentScriptMatches(store, identity))) return;
+      if ((await store.get(key)) === expectedRaw) {
+        evictAnnotationMemo(store, id);
+        await putJson(store, key, legacy);
+        await syncAnnotationMeta(store, id, key, legacy);
+      }
+    }).catch(() => {});
+  }
+  return { key: result.key, doc: result.doc, scriptCurrent: result.scriptCurrent };
 }
 
 async function syncAnnotationMeta(store: KVStore, id: string, key: string, doc: AnnotationDoc): Promise<void> {
@@ -302,9 +342,31 @@ async function validateStoredAnnotation(
 ): Promise<{ valid: boolean; doc: AnnotationDoc | null; raw: string | null }> {
   const raw = await store.get(key);
   if (!raw) return { valid: false, doc: null, raw: null };
+  const needIds = Boolean(identity.dialogueIds);
   let memo = annValidMemo.get(store);
   const hit = memo?.entries.get(key);
-  if (hit && hit.raw === raw && hit.identityKey === identityKey) return { valid: hit.valid, doc: null, raw };
+  if (hit && hit.raw === raw && hit.identityKey === identityKey) {
+    if (!hit.valid) {
+      memo!.entries.delete(key);
+      memo!.entries.set(key, hit);
+      return { valid: false, doc: null, raw };
+    }
+    if (!needIds || hit.checkedIds) {
+      if (hit.doc || !needIds) {
+        memo!.entries.delete(key);
+        memo!.entries.set(key, hit);
+        return { valid: true, doc: hit.doc, raw };
+      }
+    } else if (hit.doc) {
+      const valid = validItems(hit.doc, identity.dialogueIds);
+      hit.valid = valid;
+      hit.checkedIds = true;
+      if (!valid) hit.doc = null;
+      memo!.entries.delete(key);
+      memo!.entries.set(key, hit);
+      return { valid, doc: hit.doc, raw };
+    }
+  }
   let parsed: AnnotationDoc | null = null;
   try {
     parsed = JSON.parse(raw) as AnnotationDoc;
@@ -312,20 +374,24 @@ async function validateStoredAnnotation(
     parsed = null;
   }
   const valid = isAnnotationCacheValid(parsed, identity);
+  if (valid && parsed?.items) Object.setPrototypeOf(parsed.items, null);
+  const validDoc = valid ? parsed : null;
   if (!memo) {
     memo = { entries: new Map(), bytes: 0 };
     annValidMemo.set(store, memo);
   }
   evictValidation(memo, key);
-  const bytes = (key.length + identityKey.length + raw.length) * 2;
+  const bytes = (key.length + identityKey.length) * 2 + raw.length * (validDoc ? 4 : 2);
   if (bytes <= ANN_VALID_MAX_BYTES) {
     while (memo.entries.size >= INPUT_FP_CACHE_MAX || memo.bytes + bytes > ANN_VALID_MAX_BYTES) {
-      evictValidation(memo, memo.entries.keys().next().value!);
+      const oldest = memo.entries.keys().next().value;
+      if (oldest === undefined) break;
+      evictValidation(memo, oldest);
     }
-    memo.entries.set(key, { raw, identityKey, valid, bytes });
+    memo.entries.set(key, { raw, identityKey, valid, checkedIds: needIds, doc: validDoc, bytes });
     memo.bytes += bytes;
   }
-  return { valid, doc: valid ? parsed : null, raw };
+  return { valid, doc: validDoc, raw };
 }
 
 async function backfillAnnotationMeta(
@@ -531,7 +597,8 @@ export async function persistAnnotationCache(
       if (input.beginCommit && !input.beginCommit()) throw new DOMException("标注已取消", "AbortError");
       await putJson(store, cacheKey, savedDoc);
       evictAnnotationMemo(store, doc.scriptId);
-      invalidateLibraryReads(store);
+      // 只有首次出现有效标注或正式提交时才失效书架列表快照，避免长本检查点反复清空全站书架缓存。
+      if (!existing || decision === "commit-final") invalidateLibraryReads(store);
       await syncAnnotationMeta(store, doc.scriptId, cacheKey, savedDoc);
     }
     // 每本只留最新一份:标完才删别的(旧模型、旧提示词的),续标进度不删,中途放弃时旧标注还在。

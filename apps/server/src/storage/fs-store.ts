@@ -20,6 +20,7 @@ function splitKey(key: string): { ns: string; name: string } {
  */
 export class FsStore implements KVStore {
   private rootDir: string;
+  private knownDirs = new Set<string>();
 
   constructor(rootDir: string) {
     this.rootDir = rootDir;
@@ -81,10 +82,16 @@ export class FsStore implements KVStore {
     }
   }
 
+  private async ensureDir(dir: string): Promise<void> {
+    if (this.knownDirs.has(dir)) return;
+    await mkdir(dir, { recursive: true });
+    this.knownDirs.add(dir);
+  }
+
   async put(key: string, value: string): Promise<void> {
     const file = this.fileFor(key);
     const dir = dirname(file);
-    await mkdir(dir, { recursive: true });
+    await this.ensureDir(dir);
     // 同目录 tmp + rename:崩溃/杀进程不会留下半截 JSON(同文件系统上 rename 原子)。
     // 进程内自增序号:同毫秒并发写同一 key 时 tmp 名也不撞(否则一方 rename 报 ENOENT 或内容交错)。
     const tmp = join(dir, `.${encodeURIComponent(key)}.${process.pid}.${Date.now()}.${++tmpSeq}.tmp`);
@@ -92,6 +99,13 @@ export class FsStore implements KVStore {
       await writeFile(tmp, value, "utf8");
       await rename(tmp, file);
     } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT" && this.knownDirs.has(dir)) {
+        this.knownDirs.delete(dir);
+        await this.ensureDir(dir);
+        await writeFile(tmp, value, "utf8");
+        await rename(tmp, file);
+        return;
+      }
       await unlink(tmp).catch(() => {});
       throw err;
     }

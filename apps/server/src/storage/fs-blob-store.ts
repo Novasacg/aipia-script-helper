@@ -82,7 +82,10 @@ export class FsBlobStore implements BlobStore {
   async get(key: string): Promise<{ bytes: Uint8Array<ArrayBuffer>; contentType: string } | null> {
     try {
       const data = await readFile(this.fileFor(key));
-      return { bytes: new Uint8Array(data), contentType: contentTypeOf(key) };
+      const bytes = data.buffer instanceof ArrayBuffer
+        ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+        : new Uint8Array(data);
+      return { bytes, contentType: contentTypeOf(key) };
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
       throw err;

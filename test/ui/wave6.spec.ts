@@ -685,3 +685,48 @@ test("多块标注模拟只返回本次任务行号，忽略全文、首组复�
     expect(indices).toEqual([1]);
   }
 });
+
+test("Studio 草稿未保存时双击重生成，延迟 PATCH 期间不并发触发多次合成", async ({ page }) => {
+  const { path, read } = await project(page, "965007");
+  const view = await read();
+  view.tts.enabled = true;
+  const pid = view.lines[0].pid as string;
+  let releasePatch!: () => void;
+  const patchGate = new Promise<void>((resolve) => {
+    releasePatch = resolve;
+  });
+  let patchCount = 0;
+  let takesCount = 0;
+  await page.route("**" + path, (r) => r.fulfill({ json: view }));
+  await page.route("**" + path + "/lines", async (r) => {
+    if (r.request().method() === "PATCH") {
+      patchCount += 1;
+      await patchGate;
+      view.lines[0].overrides.text = "改过的台词";
+      return r.fulfill({ json: { lines: [view.lines[0]], skipped: [] } });
+    }
+    return r.continue();
+  });
+  await page.route(`**${path}/lines/${pid}/takes`, (r) => {
+    takesCount += 1;
+    return r.fulfill({ json: { added: [{ id: "tk-1", current: true }] } });
+  });
+
+  await page.goto("/studio.html?id=965007");
+  await page.locator(`.line[data-pid="${pid}"] .line-main`).click();
+  const textInput = page.locator('#inspector [data-field="text"]');
+  await textInput.fill("改过的台词");
+  const regenBtn = page.locator('#inspector [data-act="regen"]').first();
+  await regenBtn.evaluate((btn: HTMLButtonElement) => {
+    btn.click();
+    btn.click();
+  });
+  await expect.poll(() => patchCount).toBe(1);
+  // S.busy 在 saveLine 发出前已锁定该句，面板立即进入合成中状态并隐藏/禁用重生成按钮
+  await expect(page.locator('#inspector [data-act="regen"]')).toHaveCount(0);
+  releasePatch();
+  await expect.poll(() => takesCount).toBe(1);
+  await page.waitForTimeout(150);
+  expect(patchCount).toBe(1);
+  expect(takesCount).toBe(1);
+});

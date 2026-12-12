@@ -68,7 +68,7 @@
 .cover:has(.bar) .cover-badges { bottom: 9px; }
 #script-list .cover-badges > span {
   padding: 1px 6px; border-radius: 6px; font: 500 10.5px/1.55 var(--font); white-space: nowrap;
-  background: rgba(255, 254, 251, 0.92); backdrop-filter: blur(6px);
+  background: rgba(255, 254, 251, 0.94);
   box-shadow: 0 1px 3px rgba(40, 30, 20, 0.16), inset 0 0 0 1px color-mix(in srgb, var(--ink) 8%, transparent);
 }
 :root[data-theme="dark"] #script-list .cover-badges > span {
@@ -92,7 +92,7 @@
 /* 移出:悬停才出现的小圆钮,半透明纸色底 */
 #script-list[data-view="cover"] li .del {
   position: absolute; z-index: 3; top: 6px; right: 6px; opacity: 0; width: 28px; height: 28px; margin: 0; border-radius: 50%;
-  background: color-mix(in srgb, var(--surface) 86%, transparent); backdrop-filter: blur(6px);
+  background: color-mix(in srgb, var(--surface) 92%, transparent);
   box-shadow: 0 1px 3px rgba(40, 30, 20, 0.18); color: var(--ink-soft);
 }
 #script-list[data-view="cover"] li:focus-within .del { opacity: 1; }
