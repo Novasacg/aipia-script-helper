@@ -5,7 +5,7 @@ import { expect, test, type Page } from "@playwright/test";
 const id = "965001";
 const saved = { i: 180, p: 50 };
 
-async function openWithPendingAnnotations(page: Page) {
+async function openWithPendingAnnotations(page: Page, entry: "direct" | "shelf" = "direct") {
   const paragraphs = Array.from({ length: 360 }, (_, index) => ({
     id: "p" + index,
     index,
@@ -54,7 +54,12 @@ async function openWithPendingAnnotations(page: Page) {
     await held;
     await route.fulfill({ status: 404, json: {} });
   });
-  await page.goto(`/#${id}`);
+  if (entry === "shelf") {
+    await page.goto("/");
+    await page.locator("#script-list a.grow").first().click();
+  } else {
+    await page.goto(`/#${id}`);
+  }
   await expect(page.locator("#reader .dialogue")).toHaveCount(paragraphs.length);
   return { writes, release };
 }
@@ -87,6 +92,15 @@ test("直达剧本不等标注和分析就续读，迟到的标注不会改变�
   await page.waitForTimeout(900);
   await expectAligned(page);
   expect(writes).toEqual([]);
+});
+
+test("浏览器缺少 AbortSignal.any 时仍能加载剧本标注", async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(AbortSignal, "any", { value: undefined });
+  });
+  const { release } = await openWithPendingAnnotations(page, "shelf");
+  release();
+  await expect(page.locator("#reader .ann-bar")).toHaveCount(360);
 });
 
 test("用户已从头读时，迟到的标注不会再次跳回原段落", async ({ page }) => {

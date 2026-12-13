@@ -1,3 +1,4 @@
+import { timeoutSignal } from "./request-signal.js?v=1";
 import { closeModal, openModal, wireModalDialog } from "./dialog.js?v=6";
 
 /**
@@ -150,7 +151,7 @@ export function openTagDialog({ vocab, title, current, mode = "suggest", onSubmi
       setSubmitting(true);
       try {
         request = new AbortController();
-        const signal = AbortSignal.any([request.signal, AbortSignal.timeout(20_000)]);
+        const signal = timeoutSignal(20_000, request.signal);
         const submitted = await onSubmit(value, { signal });
         if (closed || request.signal.aborted) return;
         result = submitted === undefined ? value : submitted;

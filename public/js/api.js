@@ -1,3 +1,4 @@
+import { timeoutSignal } from "./request-signal.js?v=1";
 import { getToken } from "./settings.js?v=10";
 import { HttpError } from "./http.js?v=2";
 export { HttpError };
@@ -135,21 +136,19 @@ export const api = {
   restoreScripts: (ids, entries) =>
     req("/api/scripts/restore", { method: "POST", body: entries?.length ? { ids, entries } : { ids } }),
   getAnnotations(id, opts = {}) {
-    const timeout = AbortSignal.timeout(20_000);
-    const signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
+    const signal = timeoutSignal(20_000, opts.signal);
     return req(`/api/annotations/${encodeURIComponent(id)}`, { cache: "no-store", ...opts, signal });
   },
   // 暂停后台标注任务(只有发起人/管理员可以);结果通过标注流里的 cancelled 事件送达
   cancelAnnotation: (id, jobId) => req(`/api/annotations/${encodeURIComponent(id)}/cancel`, {
-    method: "POST", body: jobId ? { jobId } : undefined, signal: AbortSignal.timeout(20_000),
+    method: "POST", body: jobId ? { jobId } : undefined, signal: timeoutSignal(20_000),
   }),
   // 剧本分析:一次生成简介、人物小传、演绎建议。
   getAnalysis: (id, opts = {}) => req(`/api/analysis/${encodeURIComponent(id)}`, opts),
   async generateAnalysis(id, force = false, { signal, onPreview } = {}) {
     const path = `/api/analysis/${encodeURIComponent(id)}`;
     if (!onPreview) {
-      const timeout = AbortSignal.timeout(45_000);
-      return req(path, { method: "POST", body: { force }, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+      return req(path, { method: "POST", body: { force }, signal: timeoutSignal(45_000, signal) });
     }
     const headers = { "content-type": "application/json", accept: "text/event-stream" };
     let result;
@@ -407,13 +406,12 @@ export async function fetchVoiceSample(voiceId, opts = {}) {
  * 返回上游 JSON 的 data,原样交给 api.addScriptFromBrowser,由服务器校验入库。
  */
 async function fetchAipiaxiResponse(id, signal, opts = {}) {
-  const timeout = AbortSignal.timeout(20_000);
   try {
     return await fetch(`https://api.aipiaxi.com/article/v2/${encodeURIComponent(id)}/detail?preview=0`, {
       headers: { accept: "application/json" },
       credentials: "omit",
       referrerPolicy: "no-referrer",
-      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      signal: timeoutSignal(20_000, signal),
       ...(opts.priority ? { priority: opts.priority } : {}),
     });
   } catch (error) {

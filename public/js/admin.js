@@ -1,3 +1,4 @@
+import { combineSignals, timeoutSignal } from "./request-signal.js?v=1";
 import { isSessionStorageKey, logoutAllSessions, getAdminToken, getStoredAdminSessionOnly, setAdminToken, setReaderToken } from "./session.js?v=4";
 import { HttpError, readJsonResponse } from "./http.js?v=2";
 import { initThemeToggle } from "./theme.js?v=7";
@@ -48,7 +49,7 @@ function enterAdminAuthRequired(message = "管理员会话已失效,请重新登
 }
 
 async function request(path, opts = {}, signal = session.signal) {
-  if (opts.signal) signal = AbortSignal.any([signal, opts.signal]);
+  if (opts.signal) signal = combineSignals(signal, opts.signal);
   signal.throwIfAborted();
   const token = getAdminToken();
   const fromReader = !getStoredAdminSessionOnly();
@@ -152,7 +153,7 @@ async function doLogin() {
     const result = await request("/api/login", {
       method: "POST",
       body: { username: name, password: pass },
-      signal: AbortSignal.timeout(20_000),
+      signal: timeoutSignal(20_000),
     });
     if (!result.isAdmin) {
       // 这个会话后台用不上:当场注销,不在服务端留一个没人用的 90 天令牌

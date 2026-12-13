@@ -1,3 +1,4 @@
+import { timeoutSignal } from "./request-signal.js?v=1";
 // 公开网页详情含 bgm; /article/v2/:id/detail 没有, /bgmlist?download=1 则要求原站登录。
 // 播放地址带有效期,仅在本次打开期间保留,刷新列表重新获取;不改剧本正文或标注缓存。
 const AUDIO_ORIGIN = "https://xaudio.aipiaxi.com";
@@ -172,7 +173,7 @@ export function createBgmPlayer(panel, { onTracksChange } = {}) {
       const response = await fetch(`https://api.aipiaxi.com/article/v1/web/${encodeURIComponent(scriptId)}/detail?preview=0`, {
         headers: { accept: "application/json" },
         credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store",
-        signal: AbortSignal.any([pending.signal, AbortSignal.timeout(20_000)]),
+        signal: timeoutSignal(20_000, pending.signal),
       });
       if (!response.ok) throw new Error("upstream unavailable");
       const result = await response.json();
